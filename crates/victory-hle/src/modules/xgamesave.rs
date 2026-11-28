@@ -1150,7 +1150,7 @@ extern "system" fn initialize(
     }
 }
 extern "system" fn quota(_: This, provider: *const Provider, out: *mut i64) -> HRESULT {
-    get(provider).map_or(E_INVALIDARG, |p| put(out, p.remaining() as i64))
+    get(provider).map_or(E_INVALIDARG, |p| put(out, remaining(&p.root) as i64))
 }
 extern "system" fn delete_container(_: This, provider: *const Provider, name: *const c_char) -> HRESULT {
     match (get(provider), text(name)) {
@@ -1596,7 +1596,7 @@ mod tests {
                 name: name.into(),
                 dir: container_dir(&get(provider).unwrap().root, name),
                 display: None,
-                changes: vec![("a".into(), Some(b"aa".to_vec())), ("b".into(), Some(b"b".to_vec()))],
+                changes: Arc::new(vec![("a".into(), Some(b"aa".to_vec())), ("b".into(), Some(b"b".to_vec()))]),
             });
             assert_eq!(method::<Submit>(&OBJECT, 0xd8)(this, update), S_OK);
             close_update(this, update);

@@ -2648,10 +2648,85 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
 /// Every caller uses it at once, within the title's call.
 /// Called before a submission starts, by the thread that submits.
 /// `VICTORY_TEXTURE_SWEEP=0` lets nothing go.
+const IDLE_FRAMES: u64 = 4;
+
+/// The idle gate the census uses for a host copy whose title memory is
+/// unmapped: 30 s and 60 frames. The sweep's unmapped arm borrows exactly
+/// this window (one constant, two readers: the census counts the state, the
+/// sweep acts on it).
+const UNMAPPED_IDLE_MS: u64 = 30_000;
+const UNMAPPED_IDLE_FRAMES: u64 = 60;
+
+/// The ranges the title unmapped since the sweep last looked. Recorded on
+/// the unmapping thread in O(1); the sweep drains and walks them. Bounded:
+/// with the sweep off (`VICTORY_TEXTURE_SWEEP=0`) entries age out oldest
+/// first rather than growing without end.
+static UNMAPPED: std::sync::Mutex<Vec<(u64, u64)>> = std::sync::Mutex::new(Vec::new());
+const UNMAPPED_RANGES_CAP: usize = 4096;
+
+/// The title unmapped `[at, at + len)`: placed host copies whose bytes live
+/// in that range have lost their source. O(1) -- the walk is the sweep's.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn unmapped(at: u64, len: u64) {
+    if len == 0 {
+        return;
+    }
+    let mut ranges = UNMAPPED.lock().unwrap_or_else(|e| e.into_inner());
+    push_bounded(&mut ranges, (at, at.saturating_add(len)), UNMAPPED_RANGES_CAP);
+}
+
+/// The title mapped `[at, at + len)` back: recorded ranges under it say the
+/// opposite of what is now true, so they go.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn remapped(at: u64, len: u64) {
+    if len == 0 {
+        return;
+    }
+    let (start, end) = (at, at.saturating_add(len));
+    let mut ranges = UNMAPPED.lock().unwrap_or_else(|e| e.into_inner());
+    ranges.retain(|&(r, r_end)| !overlap_any(r, r_end - r, &[(start, end)]));
+}
+
+#[cfg(windows)]
+fn drain_unmapped() -> Vec<(u64, u64)> {
+    let mut ranges = UNMAPPED.lock().unwrap_or_else(|e| e.into_inner());
+    std::mem::take(&mut *ranges)
+}
+
+/// Keep `ranges` at `cap`: oldest first go when full. Pure, for testing.
+fn push_bounded(ranges: &mut Vec<(u64, u64)>, range: (u64, u64), cap: usize) {
+    ranges.push(range);
+    if ranges.len() > cap {
+        ranges.drain(..ranges.len() - cap);
+    }
+}
+
+/// Whether `[at, at + len)` overlaps any recorded range. Half-open, both
+/// ends; a zero-length range overlaps nothing. Pure, for testing.
+fn overlap_any(at: u64, len: u64, ranges: &[(u64, u64)]) -> bool {
+    len != 0
+        && ranges
+            .iter()
+            .any(|&(r, r_end)| at < r_end && r < at.saturating_add(len))
+}
+
+/// The idle gate for a texture's host copy, as (milliseconds, frames): the
+/// VRAM-pressure line for a texture whose source is mapped, and the
+/// census's window for one whose title memory is unmapped -- its source is
+/// gone, the copy can never be refreshed from it, so it waits for no
+/// pressure line its deadness does not need. Pure, for testing.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn idle_gate(unmapped: bool, idle_ms: u64) -> (u64, u64) {
+    if unmapped {
+        (UNMAPPED_IDLE_MS, UNMAPPED_IDLE_FRAMES)
+    } else {
+        (idle_ms, IDLE_FRAMES)
+    }
+}
+
 #[cfg(windows)]
 pub(crate) fn let_go_idle() {
     use std::sync::atomic::Ordering::Relaxed;
-    const IDLE_FRAMES: u64 = 4;
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_none_or(|v| v != "0")) {
         return;
@@ -2691,7 +2766,9 @@ pub(crate) fn let_go_idle() {
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
+    let mut unmapped_went = 0u64;
     let all = textures();
+    let unmapped_now = drain_unmapped();
     // With a limit, the longest idle first.
     let mut by_age: Vec<(u64, usize)> = Vec::new();
     if most != u64::MAX {
@@ -2735,10 +2812,16 @@ pub(crate) fn let_go_idle() {
         let r = unsafe { &*(at as *const Resource) };
         // (Without its lock first: most were used lately or have none.)
         let used = r.host.used.load(Relaxed);
-        if used == 0 || !fills(&r.desc) || !crate::host::long_ago(used, idle_ms, IDLE_FRAMES) || crate::texture::host_wrote(at) {
+        if used == 0 || !fills(&r.desc) || crate::texture::host_wrote(at) {
             continue;
         }
-        if host_idle.is_some() {
+        let unmapped_recorded = r.host.placed.load(Relaxed)
+            && overlap_any(r.data() as u64, footprint(&r.desc).map_or(0, |f| f.size), &unmapped_now);
+        let (gate_ms, gate_frames) = idle_gate(unmapped_recorded, idle_ms);
+        if !crate::host::long_ago(used, gate_ms, gate_frames) {
+            continue;
+        }
+        if host_idle.is_some() && !unmapped_recorded {
             // All of the placed texture's range, not just its first page:
             // a smaller-but-mapped part would be lost with the copy. With
             // neither end committed this is two queries and no walk
@@ -2756,7 +2839,7 @@ pub(crate) fn let_go_idle() {
         let gone = {
             let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
             let idle = made.as_ref().is_some_and(|(host, _)| {
-                crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES)
+                crate::host::long_ago(r.host.used.load(Relaxed), gate_ms, gate_frames)
                     && std::sync::Arc::strong_count(host) == 1
                     && crate::host::references(&host.texture) == 1
             });
@@ -2782,6 +2865,9 @@ pub(crate) fn let_go_idle() {
             KINDS[3].fetch_add(host.bytes, Relaxed);
             went += 1;
             bytes += host.bytes;
+            if unmapped_recorded {
+                unmapped_went += 1;
+            }
             if first.is_none() {
                 first = Some(at);
             }
@@ -2809,6 +2895,13 @@ pub(crate) fn let_go_idle() {
                 "sweep: {went} host copies of textures the title fills let go ({} KiB), each held by its title texture alone (no list, no slot); the first: title texture {:#x}",
                 bytes >> 10,
                 first.unwrap_or(0)
+            )
+        });
+    }
+    if unmapped_went > 0 {
+        crate::host::trail(|| {
+            format!(
+                "sweep: {unmapped_went} of those had the title's memory unmapped: their source is gone, so they waited for the census's window and no pressure line"
             )
         });
     }
@@ -3126,7 +3219,7 @@ pub(crate) fn targets_census() -> [u64; 16] {
         let placed = r.host.placed.load(Relaxed);
         // Its first page: what is there of a texture starts there.
         let unmapped = placed && !crate::texture::committed(r.data().cast_const(), 1);
-        let idle = crate::host::long_ago(r.host.used.load(Relaxed), 30_000, 60)
+        let idle = crate::host::long_ago(r.host.used.load(Relaxed), UNMAPPED_IDLE_MS, UNMAPPED_IDLE_FRAMES)
             && std::sync::Arc::strong_count(host) == 1
             && crate::host::references(&host.texture) == 1;
         if unmapped {
@@ -4302,6 +4395,46 @@ pub(crate) fn test_buffer(width: u64) -> This {
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    #[test]
+    fn overlap_any_is_half_open_on_both_ends() {
+        let ranges = [(0x1000, 0x2000)];
+        assert!(!overlap_any(0x0F00, 0x100, &ranges), "ends at the range's start");
+        assert!(overlap_any(0x0F00, 0x101, &ranges), "one byte shared");
+        assert!(overlap_any(0x1800, 0x100, &ranges), "ends inside it");
+        assert!(overlap_any(0x1000, 0x1000, &ranges), "exactly contained");
+        assert!(overlap_any(0x0800, 0x4000, &ranges), "contains it whole");
+        assert!(!overlap_any(0x2000, 0x100, &ranges), "starts at its end");
+        assert!(!overlap_any(0x3000, 0x100, &ranges), "after it");
+        assert!(!overlap_any(0x1000, 0, &ranges), "zero length is nothing");
+        assert!(
+            overlap_any(u64::MAX - 4, 8, &[(u64::MAX - 2, u64::MAX)]),
+            "clamped range contains the recorded one"
+        );
+    }
+
+    #[test]
+    fn the_unmapped_record_is_bounded_oldest_first() {
+        let mut ranges = Vec::new();
+        for i in 0..(UNMAPPED_RANGES_CAP as u64 + 8) {
+            push_bounded(&mut ranges, (i * 0x1000, i * 0x1000 + 0x800), UNMAPPED_RANGES_CAP);
+        }
+        assert_eq!(ranges.len(), UNMAPPED_RANGES_CAP);
+        assert_eq!(ranges[0].0, 8 * 0x1000);
+        assert_eq!(ranges.last().unwrap().0, (UNMAPPED_RANGES_CAP as u64 + 7) * 0x1000);
+    }
+
+    #[test]
+    fn the_idle_gate_borrows_the_census_window_only_for_an_unmapped_source() {
+        assert_eq!(idle_gate(true, 300_000), (UNMAPPED_IDLE_MS, UNMAPPED_IDLE_FRAMES));
+        assert_eq!(idle_gate(false, 45_000), (45_000, IDLE_FRAMES));
+    }
+
+    #[test]
+    fn the_unmapped_window_is_the_census_window() {
+        assert_eq!(UNMAPPED_IDLE_MS, 30_000);
+        assert_eq!(UNMAPPED_IDLE_FRAMES, 60);
+    }
 
     #[test]
     fn unregistering_page_pools_reclaims_their_records() {
