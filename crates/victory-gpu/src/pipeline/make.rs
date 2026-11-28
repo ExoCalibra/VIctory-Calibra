@@ -35,6 +35,8 @@ pub(crate) struct Pending {
     shaders: Vec<Arc<Shader>>,
     pub(crate) graphics: Option<Box<GraphicsState>>,
     queue_state: AtomicU8,
+    /// True while a thread is actively executing [`Pending::make_with`].
+    making_now: AtomicBool,
     /// Taken by a worker from [`Queue::slow`].
     was_slow: AtomicBool,
     made: OnceLock<Option<HostPipeline>>,
@@ -314,6 +316,7 @@ impl Pending {
             shaders,
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
+            making_now: AtomicBool::new(false),
             was_slow: AtomicBool::new(false),
             asked_frame: AtomicU64::new(0),
             made: OnceLock::new(),
@@ -336,6 +339,17 @@ impl Pending {
     }
 
     fn make_with(&self, build: impl FnOnce() -> Option<HostPipeline>) {
+        struct Finish<'a>(&'a Pending);
+        impl Drop for Finish<'_> {
+            fn drop(&mut self) {
+                self.0.making_now.store(false, Ordering::Release);
+                let (lock, done) = &DONE;
+                let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+                done.notify_all();
+            }
+        }
+        self.making_now.store(true, Ordering::Release);
+        let _finish = Finish(self);
         self.made.get_or_init(|| {
             // A failed translation must complete this queue entry and wake its waiters:
             // a panic left `made` empty for ever and the worker thread gone with it.
@@ -347,9 +361,6 @@ impl Pending {
                 }
             }
         });
-        let (lock, done) = &DONE;
-        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-        done.notify_all();
     }
 }
 
@@ -447,6 +458,71 @@ pub(crate) fn waiting() -> u64 {
     WAITING.load(Ordering::Relaxed)
 }
 
+/// Hard wall-clock ceiling per presented title frame across all pipeline waits
+/// (`VICTORY_FRAME_PIPELINE_CAP_MS`, default 8,000 ms; 0: uncapped). RAGE's
+/// `CrossQueueBarrier` watchdog terminates the title at 30.0 s; capping total
+/// pipeline wait per frame at 8.0 s leaves >20 s of margin for uploads, command
+/// submission and Present even on a completely cold shader/PSO cache.
+fn frame_watchdog_budget() -> Duration {
+    static BUDGET: OnceLock<Duration> = OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let millis = std::env::var("VICTORY_FRAME_PIPELINE_CAP_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(8_000);
+        Duration::from_millis(millis)
+    })
+}
+
+fn frame_watchdog_left(frame: u64) -> Duration {
+    let cap = frame_watchdog_budget();
+    if frame == 0 || cap.is_zero() {
+        return Duration::from_secs(30);
+    }
+    static WATCHDOG: Mutex<(u64, Option<Instant>, bool)> = Mutex::new((u64::MAX, None, false));
+    let mut state = WATCHDOG.lock().unwrap_or_else(|e| e.into_inner());
+    if state.0 != frame {
+        *state = (frame, Some(Instant::now()), false);
+    }
+    let started = *state.1.get_or_insert_with(Instant::now);
+    let left = cap.saturating_sub(started.elapsed());
+    if left.is_zero() && !state.2 {
+        state.2 = true;
+        tracing::warn!(
+            frame,
+            cap_ms = cap.as_millis() as u64,
+            "per-frame pipeline compilation cap reached; deferring remaining cold pipelines to workers to avoid GPU watchdog"
+        );
+    }
+    left
+}
+
+fn claim_unqueued(p: &Pending) -> bool {
+    let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    if p.queue_state.load(Ordering::Relaxed) == NOT_QUEUED {
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+        true
+    } else {
+        false
+    }
+}
+
+fn wait_until_made_or(p: &Pending, limit: Duration) {
+    if limit.is_zero() {
+        return;
+    }
+    let started = Instant::now();
+    let (lock, done) = &DONE;
+    let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while p.made.get().is_none() {
+        let rest = limit.saturating_sub(started.elapsed());
+        if rest.is_zero() {
+            break;
+        }
+        held = done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0;
+    }
+}
+
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
@@ -462,12 +538,23 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if p.made.get().is_none() {
         let frame = crate::frame::current();
         p.asked_frame.store(frame, Ordering::Relaxed);
-        start(p, REQUESTED);
         if p.graphics.is_none() && compute_waits() {
-            // Made here, or waited for while a worker makes it.
-            p.make();
+            let left = frame_watchdog_left(frame);
+            if left.is_zero() {
+                start(p, REQUESTED);
+            } else if claim_unqueued(p) {
+                p.make();
+            } else {
+                start(p, REQUESTED);
+                if p.making_now.load(Ordering::Acquire) {
+                    wait_until_made_or(p, left);
+                } else {
+                    p.make();
+                }
+            }
         } else {
-            wait(p, crate::frame::current());
+            start(p, REQUESTED);
+            wait(p, frame);
         }
     }
     p.made.get()?.as_ref()
@@ -608,12 +695,16 @@ fn wait(p: &Pending, frame: u64) {
     static SPENT: [Mutex<(u64, Duration)>; 2] = [const { Mutex::new((u64::MAX, Duration::ZERO)) }; 2];
     let spent_of = &SPENT[usize::from(screen)];
     let shared = shared_budget();
+    let cap_left = frame_watchdog_left(frame);
+    if cap_left.is_zero() {
+        return;
+    }
     let left = {
         let mut spent = spent_of.lock().unwrap_or_else(|e| e.into_inner());
         if spent.0 != frame {
             *spent = (frame, Duration::ZERO);
         }
-        let left = budget.saturating_sub(spent.1);
+        let left = budget.saturating_sub(spent.1).min(cap_left);
         if shared {
             spent.1 += left;
         }
@@ -864,7 +955,25 @@ fn workers() -> bool {
                     }
                     loop {
                         let p = next(screens_only);
+                        // Avoid priority inversion when a live frame has requested `p`:
+                        // raise from THREAD_PRIORITY_LOWEST to NORMAL for this build,
+                        // then drop back to LOWEST for unrequested background work.
+                        let boost = lowest && p.asked_frame.load(Ordering::Relaxed) > 0;
+                        if boost {
+                            // SAFETY: setting our own worker thread's priority.
+                            unsafe {
+                                use windows::Win32::System::Threading::*;
+                                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+                            }
+                        }
                         p.make();
+                        if boost {
+                            // SAFETY: restoring our own worker thread's background priority.
+                            unsafe {
+                                use windows::Win32::System::Threading::*;
+                                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+                            }
+                        }
                         if p.was_slow.load(Ordering::Relaxed) {
                             let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
                             queue.slow_now -= 1;
@@ -1302,5 +1411,27 @@ mod tests {
             default_off,
         );
         assert_eq!(rt_skin_default.left_out, None);
+    }
+
+    #[test]
+    fn slow_worker_build_respects_watchdog_timeout_and_claim_is_exclusive() {
+        let p = Arc::new(Pending::new(Vec::new(), None));
+        assert!(claim_unqueued(&p));
+        assert!(!claim_unqueued(&p));
+        assert_eq!(p.queue_state.load(Ordering::Relaxed), MAKING);
+
+        // While a worker is actively inside `make_with` (`making_now == true`),
+        // `wait_until_made_or` must bound caller wait to the supplied timeout
+        // instead of blocking uninterruptibly inside `OnceLock::initialize`.
+        p.making_now.store(true, Ordering::Release);
+        let started = Instant::now();
+        wait_until_made_or(&p, Duration::from_millis(25));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(p.made.get().is_none());
+
+        // Once the worker completes `make_with`, `making_now` clears and `made` is populated.
+        p.make_with(|| None);
+        assert!(!p.making_now.load(Ordering::Acquire));
+        assert!(matches!(p.made.get(), Some(None)));
     }
 }

@@ -22,7 +22,7 @@ param(
     # the title; 4k: the stock Series X output (3840x2160).
     [ValidateSet('1440', '1080to1440', '4k')][string]$Res = '1440',
     # DLSS Super Resolution in place of the title's upscaling; needs NVIDIA Streamline (README).
-    [ValidateSet('off', 'dlaa', 'quality', 'balanced', 'performance')][string]$Dlss = 'quality',
+    [ValidateSet('off', 'dlaa', 'quality', 'balanced', 'performance', 'ultraperformance')][string]$Dlss = 'quality',
     # DLSS Frame Generation (RTX 40 or later, hardware-accelerated GPU scheduling on); needs DLSS.
     [switch]$FrameGen,
     # Frames shown for each one rendered with -FrameGen: 2 to 6 (more than 2 needs an RTX 50; the layer asks the
@@ -66,7 +66,12 @@ if (Test-Path -LiteralPath $menuFile) {
 $fpsWanted = $Fps
 if ($menu.Contains('VICTORY_MENU_CONSOLE')) { $SeriesS = $menu['VICTORY_MENU_CONSOLE'] -eq 'series-s' }
 if ($menu['VICTORY_MENU_RES'] -in '1440', '1080to1440', '4k') { $Res = $menu['VICTORY_MENU_RES'] }
-if ($menu['VICTORY_MENU_DLSS'] -in 'off', 'dlaa', 'quality', 'balanced', 'performance') { $Dlss = $menu['VICTORY_MENU_DLSS'] }
+if ($menu['VICTORY_MENU_DLSS'] -in 'off', 'dlaa', 'quality', 'balanced', 'performance', 'ultraperformance') { $Dlss = $menu['VICTORY_MENU_DLSS'] }
+$sSizes = [ordered]@{'1080' = 'dlaa'; '720' = 'quality'; '626' = 'balanced'; '540' = 'performance'; '360' = 'ultraperformance'}
+$sRes = if ($menu['VICTORY_MENU_S_RES'] -and $sSizes.Contains($menu['VICTORY_MENU_S_RES'])) { $menu['VICTORY_MENU_S_RES'] }
+        elseif ($sSizes.Values -contains $Dlss) { ($sSizes.GetEnumerator() | Where-Object Value -eq $Dlss | Select-Object -First 1).Key }
+        else { '720' }
+if ($SeriesS -and $Dlss -ne 'off' -and $sSizes.Contains($sRes)) { $Dlss = $sSizes[$sRes] }
 $timesWanted = $FrameGenX
 if ($menu.Contains('VICTORY_MENU_FRAMEGEN')) {
     # 0: off; 2 to 6: that many frames shown for each one rendered (1, from an older file: 2).
@@ -82,6 +87,7 @@ $settings = @{
     VICTORY_CARD_BUFFERS_MIN_KB = '64'; VICTORY_INDIRECT_WINDOW = '1'; VICTORY_INDIRECT_BATCH = '2'
     VICTORY_UPLOAD_AHEAD = '1'; VICTORY_SHOW_AFTER = '1'; VICTORY_MAP_THREADS = '1'
     VICTORY_WIDE_CHUNK = '32'; VICTORY_ASK_FIRST = '1'
+    VICTORY_TEXSPK_PASS_MS = '8'; VICTORY_PASSES_HOT = '1'; VICTORY_HELPER_PRIORITY = '1'
     # Shader writes into big write-combined copies stay on the card (-5 ms a frame)
     VICTORY_WC_NO_BACK = '1'; VICTORY_WC_NO_BACK_MIN_KB = '1024'
     # The title's page-mapping copies kept without Windows views (no cutscene freezes at scene cuts)
@@ -100,9 +106,9 @@ $settings = @{
     VICTORY_EARLY_DEPTH = '1'
     # Left out: the face-relocation compute and the heat-haze pass
     VICTORY_LEAVE_OUT = '02384a60fda6f2d0,731a39171b568298'
-    # Pipelines the title makes are written down; background PSO workers stay at THREAD_PRIORITY_LOWEST in-world
-    # so they never starve game/submission threads while compiling.
-    VICTORY_PIPELINE_BOOK = '1'
+    # Pipelines the title makes are written down; current-frame requests jump ahead of stale ones;
+    # background PSO workers stay at THREAD_PRIORITY_LOWEST for early work and boost for active requests.
+    VICTORY_PIPELINE_BOOK = '1'; VICTORY_PIPELINE_NOW_FIRST = '1'
     # Memory stack (skornuta): unused texture slots given back, old allocators taken anew, small buffers packed
     VICTORY_SLOT_EVICT = '1'
     VICTORY_ALLOCATOR_TRIM = '1'
@@ -166,6 +172,7 @@ $console = if ($SeriesS) { 'series-s' } else { 'series-x' }
 # (-More is not carried over a restart from the menu).
 $settings.VICTORY_MENU_CONSOLE = $console
 $settings.VICTORY_MENU_RES = $Res
+$settings.VICTORY_MENU_S_RES = if ($settings.VICTORY_DLSS -eq '1') { $sRes } else { '720' }
 $settings.VICTORY_MENU_DLSS = if ($settings.VICTORY_DLSS -eq '1') { $Dlss } else { 'off' }
 $settings.VICTORY_MENU_FRAMEGEN = if ($settings.VICTORY_FRAMEGEN -eq '1' -or $settings.VICTORY_FSR_FRAMEGEN -eq '1') { [string]$settings.VICTORY_FRAMEGEN_X } else { '0' }
 $settings.VICTORY_MENU_FG_TYPE = $FgType

@@ -192,6 +192,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
 /// all the known ones: one process holding the compiler's memory for 88,000
 /// pipelines is what `AT_ONCE` keeps `run` from.
 pub fn into_library(jobs: Option<usize>) -> Result<()> {
+    apply_play_shader_env();
     let dir = folder()?;
     let cfg = victory_core::Config::load()?;
     known::use_library(cfg.cache_subdir("shaders")?);
@@ -238,6 +239,22 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
     Ok(())
 }
 
+/// Runs [`into_library`] in a fresh child process so [`victory_gpu::pipeline::samplers::prime`]
+/// sees every static sampler discovered during [`run`] before building `host-pipelines.bin`.
+pub fn spawn_into_library(jobs: Option<usize>) -> Result<()> {
+    let exe = std::env::current_exe().context("locating current executable for --library-only")?;
+    let mut cmd = Command::new(exe);
+    cmd.arg("warm").arg("--library-only");
+    if let Some(n) = jobs {
+        cmd.arg("--jobs").arg(n.to_string());
+    }
+    let status = cmd.status().context("running warm --library-only")?;
+    if !status.success() {
+        anyhow::bail!("warm --library-only exited with {status}");
+    }
+    Ok(())
+}
+
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -248,12 +265,17 @@ fn child(these: &[usize], mut each: impl FnMut(usize, f64, bool)) -> (usize, Opt
     let spawned = std::env::current_exe().and_then(|exe| {
         use std::os::windows::process::CommandExt;
         const IDLE_PRIORITY_CLASS: u32 = 0x40;
+        let flags = if std::env::var_os("VICTORY_WARM_FAST").is_some_and(|v| v == "1") {
+            0
+        } else {
+            IDLE_PRIORITY_CLASS
+        };
         Command::new(exe)
             .args(["warm", "--these", &list.join(",")])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .creation_flags(IDLE_PRIORITY_CLASS)
+            .creation_flags(flags)
             .spawn()
     });
     let Ok(mut process) = spawned else { return (these.len(), None) };

@@ -306,6 +306,12 @@ enum Command {
         /// Only the pipelines earlier runs drew with.
         #[arg(long)]
         used: bool,
+        /// Also pack the early and slow pipelines into `host-pipelines.bin` afterwards.
+        #[arg(long)]
+        library: bool,
+        /// Only pack the early and slow pipelines into `host-pipelines.bin` (fresh process).
+        #[arg(long)]
+        library_only: bool,
         /// (What the processes it starts are given.)
         #[arg(long, hide = true)]
         these: Option<String>,
@@ -517,7 +523,24 @@ fn main() -> Result<()> {
         }
         Command::Shaders { paths, jobs } => translate::precompile(paths, jobs),
         #[cfg(windows)]
-        Command::Warm { jobs, limit, again, used, these } => warm::run(jobs, limit, again, used, these),
+        Command::Warm {
+            jobs,
+            limit,
+            again,
+            used,
+            library,
+            library_only,
+            these,
+        } => {
+            if library_only {
+                return warm::into_library(jobs);
+            }
+            warm::run(jobs, limit, again, used, these)?;
+            if library {
+                warm::spawn_into_library(jobs)?;
+            }
+            Ok(())
+        }
         #[cfg(windows)]
         Command::Preload { paths, jobs } => {
             // The launcher and the F1 menu's restart pass it as a switch.
@@ -530,7 +553,7 @@ fn main() -> Result<()> {
             play::explain_preload();
             translate::precompile(paths, jobs)?;
             warm::run(jobs, None, false, false, None)?;
-            warm::into_library(jobs)
+            warm::spawn_into_library(jobs)
         }
         #[cfg(windows)]
         Command::Play(_) => unreachable!("handled above"),
