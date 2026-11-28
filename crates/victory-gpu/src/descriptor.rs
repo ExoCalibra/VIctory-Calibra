@@ -1699,6 +1699,12 @@ pub(crate) fn texture_made(resource: usize) {
     HAS_MADE_LATE.store(true, std::sync::atomic::Ordering::Release);
 }
 
+/// Drops any slots waiting on `resource` when the title releases it.
+#[cfg(windows)]
+pub(crate) fn forget_waiting(resource: usize) {
+    WAITING.lock().unwrap_or_else(|e| e.into_inner()).remove(&resource);
+}
+
 /// The slot at `handle` was written with a view of texture `resource`,
 /// which has no host copy: it waits for one.
 #[cfg(windows)]

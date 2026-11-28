@@ -19,6 +19,9 @@ fn memory_status() -> Option<MEMORYSTATUSEX> {
 /// under the system's commit limit now, plus what its pagefiles may still
 /// grow by ([`commit_growth`]).
 fn available_commit(status: &MEMORYSTATUSEX) -> u64 {
+    if status.ullAvailPhys < 6 * GIB {
+        return status.ullAvailPageFile;
+    }
     status.ullAvailPageFile.saturating_add(commit_growth(status))
 }
 
