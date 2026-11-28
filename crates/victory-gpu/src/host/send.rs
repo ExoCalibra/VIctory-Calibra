@@ -190,7 +190,7 @@ pub(super) struct Own {
 const RUNS_AT_A_TIME: usize = 4096;
 
 /// Takes what `dirty` sends up out of the CPU sides.
-pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)]) -> Option<Own> {
+pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow::DirtyRanges)]) -> Option<Own> {
     let began = std::time::Instant::now();
     pass(host)?;
     // Runs of whole words of the copy: only those are pairs. (A byte beside
@@ -198,13 +198,38 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     let short = |&(a, b): &(usize, usize)| short(a, b - a);
     let mut at = 0u64;
     let mut copies = Vec::with_capacity(dirty.len());
-    for (_, ranges) in dirty {
+    let mut chunk_plans: Vec<(usize, usize, usize, u64)> = Vec::new();
+    let mut total_move_bytes = 0u64;
+    let mut total_moves = 0usize;
+    let mut total_words = 0u64;
+    for (dirty_idx, (_, ranges)) in dirty.iter().enumerate() {
         let mut runs = Vec::new();
-        for &(a, b) in ranges.iter().filter(|r| !short(r)) {
-            runs.push((a, at, b - a));
-            at += ((b - a) as u64).next_multiple_of(16);
+        let mut words = 0usize;
+        let mut chunk_start = 0usize;
+        let mut chunk_words = 0usize;
+        let mut chunk_rel_words = 0usize;
+        for (idx, &(a, b)) in ranges.iter().enumerate() {
+            let len = b - a;
+            if short(&(a, b)) {
+                let w = len / 4;
+                words += w;
+                chunk_words += w;
+            } else {
+                runs.push((a, at, len));
+                at += (len as u64).next_multiple_of(16);
+                total_move_bytes += len as u64;
+            }
+            if idx + 1 - chunk_start == RUNS_AT_A_TIME || idx + 1 == ranges.len() {
+                if chunk_words > 0 {
+                    chunk_plans.push((dirty_idx, chunk_start, idx + 1, (chunk_rel_words * 8) as u64));
+                    chunk_rel_words += chunk_words;
+                    chunk_words = 0;
+                }
+                chunk_start = idx + 1;
+            }
         }
-        let words: usize = ranges.iter().filter(|r| short(r)).map(|r| (r.1 - r.0) / 4).sum();
+        total_moves += runs.len();
+        total_words += words as u64;
         copies.push(Copy { runs, pairs: (at, words as u32) });
         at += (words as u64 * 8).next_multiple_of(16);
     }
@@ -212,43 +237,48 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
         return None;
     }
     let memory = memory(host, at)?;
-    let mut moves: Vec<(usize, usize, usize)> = Vec::new();
-    let mut work: Vec<(usize, &[(usize, usize)], usize)> = Vec::new();
-    for ((shadow, ranges), copy) in dirty.iter().zip(&copies) {
-        let from = shadow.card_data() as usize;
-        moves.extend(copy.runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
-        // (80,000 runs of some words a frame: in pieces of work.)
-        let mut to = memory.data + copy.pairs.0 as usize;
-        for ranges in ranges.chunks(RUNS_AT_A_TIME) {
-            let words: usize = ranges.iter().filter(|r| short(r)).map(|r| (r.1 - r.0) / 4).sum();
-            if words > 0 {
-                work.push((from, ranges, to));
-                to += words * 8;
-            }
+    let mut moves: Vec<(usize, usize, usize)> = Vec::with_capacity(total_moves);
+    for ((shadow, _), copy) in dirty.iter().zip(&copies) {
+        if !copy.runs.is_empty() {
+            let from = shadow.card_data() as usize;
+            moves.extend(copy.runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
         }
     }
-    let one = |i: usize| {
-        let (from, ranges, to) = work[i];
-        let mut to = to as *mut [u32; 2];
-        for &(a, b) in ranges.iter().filter(|r| short(r)) {
-            for offset in (a..b).step_by(4) {
-                // SAFETY: inside the copy's mapping (its CPU side, which
-                // the thread that asked, and waits, alone writes in these
-                // ranges) and inside the memory, which has room for every
-                // pair, a piece of work's behind the last one's.
-                unsafe {
-                    let word = ((from + offset) as *const u32).read_unaligned();
-                    to.write([offset as u32, word]);
-                    to = to.add(1);
+    let work: Vec<(usize, &[(usize, usize)], usize)> = chunk_plans
+        .into_iter()
+        .map(|(dirty_idx, start, end, rel_bytes)| {
+            let (shadow, ranges) = &dirty[dirty_idx];
+            let from = shadow.card_data() as usize;
+            let to = memory.data + copies[dirty_idx].pairs.0 as usize + rel_bytes as usize;
+            (from, &ranges[start..end], to)
+        })
+        .collect();
+    if !work.is_empty() {
+        let one = |i: usize| {
+            let (from, ranges, to) = work[i];
+            let mut to = to as *mut [u32; 2];
+            for &(a, b) in ranges.iter().filter(|r| short(r)) {
+                for offset in (a..b).step_by(4) {
+                    // SAFETY: inside the copy's mapping (its CPU side, which
+                    // the thread that asked, and waits, alone writes in these
+                    // ranges) and inside the memory, which has room for every
+                    // pair, a piece of work's behind the last one's.
+                    unsafe {
+                        let word = ((from + offset) as *const u32).read_unaligned();
+                        to.write([offset as u32, word]);
+                        to = to.add(1);
+                    }
                 }
             }
-        }
-    };
-    crate::land::each_under(work.len(), &one);
-    STATS[0].fetch_add(moves.iter().map(|m| m.2 as u64).sum(), Ordering::Relaxed);
+        };
+        crate::land::each_under(work.len(), &one);
+    }
+    STATS[0].fetch_add(total_move_bytes, Ordering::Relaxed);
     STATS[1].fetch_add(moves.len() as u64, Ordering::Relaxed);
-    STATS[2].fetch_add(copies.iter().map(|c| u64::from(c.pairs.1)).sum(), Ordering::Relaxed);
-    crate::shadow::copy_all(moves);
+    STATS[2].fetch_add(total_words, Ordering::Relaxed);
+    if !moves.is_empty() {
+        crate::shadow::copy_all(moves);
+    }
     STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
     Some(Own { memory, copies })
 }
@@ -264,7 +294,7 @@ impl Own {
         &self,
         host: &Host,
         list: &ID3D12GraphicsCommandList,
-        dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)],
+        dirty: &[(std::sync::Arc<Shadow>, crate::shadow::DirtyRanges)],
         looked: impl Fn(&Shadow) -> bool,
     ) {
         let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;

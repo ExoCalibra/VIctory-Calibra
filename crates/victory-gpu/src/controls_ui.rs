@@ -28,6 +28,7 @@ pub struct Snapshot {
     pub y_scale: f32,
     pub deadzone: f32,
     pub curve: f32,
+    pub carry: bool,
     pub invert_y: bool,
     pub on_foot: Vec<BindingEntry>,
     pub vehicle_binds: Vec<BindingEntry>,
@@ -45,6 +46,7 @@ pub enum Command {
     StepYScale(i8),
     StepDeadzone(i8),
     StepCurve(i8),
+    ToggleCarry,
     ToggleInvertY,
     Rebind {
         vehicle: bool,

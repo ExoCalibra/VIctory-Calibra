@@ -934,16 +934,28 @@ pub(crate) fn with_heap<T>(heap: usize, f: impl FnOnce(&Heap) -> T) -> Option<T>
     heaps.iter().any(|&(_, _, h)| h == heap).then(|| f(unsafe { &*(heap as *const Heap) }))
 }
 
-/// Gives back dynamic slots of the host heap behind the title heap at
-/// `heap`, if that host heap instance (`id`) still exists.
+/// Gives back dynamic slot ranges recorded on `entries` (`(heap, id, first, n)`),
+/// taking `SHADER_HEAPS` once and batching consecutive entries per `(heap, id)`.
 #[cfg(windows)]
-pub(crate) fn release_dynamic(heap: usize, id: u64, first: u32, n: u32) {
+pub(crate) fn release_dynamic_many(entries: &[(usize, u64, u32, u32)]) {
+    if entries.is_empty() {
+        return;
+    }
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    if heaps.iter().any(|&(_, _, h)| h == heap)
-        // SAFETY: registered heaps are live (removed when dropped).
-        && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
-    {
-        host.release(id, first, n);
+    let mut i = 0;
+    while i < entries.len() {
+        let (heap, id, _, _) = entries[i];
+        let mut j = i + 1;
+        while j < entries.len() && entries[j].0 == heap && entries[j].1 == id {
+            j += 1;
+        }
+        if heaps.iter().any(|&(_, _, h)| h == heap)
+            // SAFETY: registered heaps are live (removed when dropped).
+            && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
+        {
+            host.release_many(id, entries[i..j].iter().map(|&(_, _, first, n)| (first, n)));
+        }
+        i = j;
     }
 }
 

@@ -36,7 +36,7 @@ const RIM: u32 = 4;
 const UPLOADS: usize = 4;
 
 /// Top quick-setting rows before the binding list.
-const SETTINGS_COUNT: usize = 8;
+const SETTINGS_COUNT: usize = 9;
 /// Bottom action rows after the binding list.
 const ACTIONS: [&str; 3] = ["SAVE TO VICTORY.TOML", "RESET DEFAULTS (LIVE)", "CLOSE"];
 
@@ -401,6 +401,11 @@ impl ControlsMenu {
                         "STICK DEADZONE", snap.deadzone
                     ),
                     6 => format!("{cursor} {:<26} < {:.2} > LIVE", "STICK CURVE", snap.curve),
+                    7 => format!(
+                        "{cursor} {:<26} < {} > LIVE",
+                        "MOUSE CARRY",
+                        if snap.carry { "ON" } else { "OFF" }
+                    ),
                     _ => format!(
                         "{cursor} {:<26} < {} > LIVE",
                         "INVERT MOUSE Y",
@@ -571,6 +576,7 @@ impl ControlsMenu {
             4 => controls_ui::push(Command::StepYScale(dir)),
             5 => controls_ui::push(Command::StepDeadzone(dir)),
             6 => controls_ui::push(Command::StepCurve(dir)),
+            7 => controls_ui::push(Command::ToggleCarry),
             _ => controls_ui::push(Command::ToggleInvertY),
         }
     }
@@ -714,6 +720,7 @@ mod tests {
             y_scale: 1.0,
             deadzone: 0.30,
             curve: 1.40,
+            carry: true,
             invert_y: false,
             on_foot: vec![
                 BindingEntry {

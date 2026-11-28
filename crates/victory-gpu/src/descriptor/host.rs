@@ -3947,20 +3947,35 @@ impl HostHeap {
     /// returned), only if `id` matches this host heap.
     ///
     /// [`dynamic`]: HostHeap::dynamic
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn release(&self, id: u64, first: u32, n: u32) {
+        self.release_many(id, std::iter::once((first, n)));
+    }
+
+    /// Gives back multiple `(first, n)` dynamic slot ranges under one lock.
+    pub(crate) fn release_many(&self, id: u64, ranges: impl Iterator<Item = (u32, u32)>) {
         if id != self.id {
             return;
         }
-        let Some(at) = first.checked_sub(self.count) else {
-            return;
-        };
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let end = (at + n).min(self.dynamic) as usize;
-        if let Some(slots) = guard.1.get_mut(at as usize..end) {
-            let given = slots.iter().filter(|taken| **taken).count() as u32;
-            self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
+        let mut total_given = 0u32;
+        let mut released_any = false;
+        for (first, n) in ranges {
+            let Some(at) = first.checked_sub(self.count) else {
+                continue;
+            };
+            let end = (at + n).min(self.dynamic) as usize;
+            if let Some(slots) = guard.1.get_mut(at as usize..end) {
+                total_given += slots.iter().filter(|taken| **taken).count() as u32;
+                slots.fill(false);
+                released_any = true;
+            }
+        }
+        if released_any {
+            if total_given > 0 {
+                self.free.fetch_add(total_given, std::sync::atomic::Ordering::Relaxed);
+            }
             self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
-            slots.fill(false);
         }
     }
 
@@ -7689,6 +7704,28 @@ mod tests {
         let last = first + heap.dynamic - 1;
         heap.release(heap.id(), last, 1);
         assert_eq!(heap.dynamic(2), None);
+    }
+
+    #[test]
+    fn dynamic_release_many_frees_disjoint_ranges_and_ignores_wrong_id() {
+        let Some(heap) = HostHeap::new(false, 4) else {
+            eprintln!("no host descriptor heap; skipped");
+            return;
+        };
+        let a = heap.dynamic(3).unwrap();
+        let b = heap.dynamic(2).unwrap();
+        let c = heap.dynamic(4).unwrap();
+        let rest = heap.dynamic(heap.dynamic - 9).unwrap();
+        assert_eq!(heap.free.load(std::sync::atomic::Ordering::Relaxed), 0);
+        heap.release_many(heap.id().wrapping_add(1), [(a, 3), (c, 4)].into_iter());
+        assert_eq!(heap.free.load(std::sync::atomic::Ordering::Relaxed), 0);
+        heap.release_many(heap.id(), [(a, 3), (c, 4), (a, 3)].into_iter());
+        assert_eq!(heap.free.load(std::sync::atomic::Ordering::Relaxed), 7);
+        assert_eq!(heap.dynamic(3), Some(a));
+        assert_eq!(heap.dynamic(4), Some(c));
+        assert_eq!(heap.dynamic(1), None);
+        heap.release_many(heap.id(), [(a, 3), (b, 2), (c, 4), (rest, heap.dynamic - 9)].into_iter());
+        assert_eq!(heap.free.load(std::sync::atomic::Ordering::Relaxed), heap.dynamic);
     }
 
     #[test]

@@ -14,7 +14,7 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ops::Deref;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
@@ -877,6 +877,96 @@ pub(crate) mod cursor {
     }
 }
 
+/// Native 1:1 mouse radian-hook bridge (`crate::mousehook`, PR #1356).
+/// Enabled by default (`VICTORY_NATIVE_MOUSE=0` disables and falls back to
+/// our `[controls]` stick mapper). Sensitivity, Y-scale and Invert-Y follow
+/// `victory.toml` + live `F2` overlay tuning unless explicitly overridden via
+/// `VICTORY_MOUSE_SENS` / `VICTORY_MOUSE_INVERT_Y`.
+const DEFAULT_NATIVE_SENS: f32 = 0.0015;
+const MIN_NATIVE_SENS: f32 = 0.00005;
+const MAX_NATIVE_SENS: f32 = 0.05;
+
+static NATIVE_MOUSE_ON: LazyLock<bool> =
+    LazyLock::new(|| std::env::var_os("VICTORY_NATIVE_MOUSE").is_none_or(|v| v != "0"));
+static ENV_NATIVE_SENS: LazyLock<Option<f32>> = LazyLock::new(|| {
+    std::env::var("VICTORY_MOUSE_SENS")
+        .ok()
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+        .map(|v| v.clamp(MIN_NATIVE_SENS, MAX_NATIVE_SENS))
+});
+static ENV_INVERT_Y: LazyLock<bool> =
+    LazyLock::new(|| std::env::var_os("VICTORY_MOUSE_INVERT_Y").is_some_and(|v| v == "1"));
+static NATIVE_RAW_DX: AtomicI32 = AtomicI32::new(0);
+static NATIVE_RAW_DY: AtomicI32 = AtomicI32::new(0);
+static BLEND_LATCH: LazyLock<Mutex<(usize, u64, i32, i32)>> =
+    LazyLock::new(|| Mutex::new((0, 0, 0, 0)));
+
+pub fn native_mouse_enabled() -> bool {
+    *NATIVE_MOUSE_ON
+}
+
+pub fn native_mouse_active() -> bool {
+    #[cfg(windows)]
+    {
+        native_mouse_enabled() && crate::mousehook::is_installed()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+pub fn mouse_sensitivity() -> f32 {
+    if let Some(env_sens) = *ENV_NATIVE_SENS {
+        return env_sens;
+    }
+    (DEFAULT_NATIVE_SENS * super::controls::live_sensitivity())
+        .clamp(MIN_NATIVE_SENS, MAX_NATIVE_SENS)
+}
+
+pub fn mouse_y_scale() -> f32 {
+    super::controls::live_y_scale()
+}
+
+pub fn mouse_invert_y() -> bool {
+    *ENV_INVERT_Y || super::controls::live_invert_y()
+}
+
+/// Drains raw `(dx, dy)` counts once per frame tick for `mousehook`'s
+/// `look_pull_140e4e3d0` return hook, sharing the exact same delta if a second
+/// blending camera reads a different `LookInputBlock` within 1.5 ms.
+pub fn take_mouse_delta_for_block(block_addr: usize) -> (i32, i32) {
+    if !(cursor::FOCUSED.load(Ordering::Relaxed)
+        && cursor::captured()
+        && !victory_gpu::overlay_open())
+    {
+        NATIVE_RAW_DX.store(0, Ordering::Relaxed);
+        NATIVE_RAW_DY.store(0, Ordering::Relaxed);
+        return (0, 0);
+    }
+    #[cfg(windows)]
+    if crate::mousehook::is_radial_wheel_active() {
+        NATIVE_RAW_DX.store(0, Ordering::Relaxed);
+        NATIVE_RAW_DY.store(0, Ordering::Relaxed);
+        return (0, 0);
+    }
+    let now_us = now();
+    let mut latch = lock(&BLEND_LATCH);
+    let (last_block, last_us, last_dx, last_dy) = *latch;
+    if block_addr != 0
+        && last_block != 0
+        && block_addr != last_block
+        && now_us.saturating_sub(last_us) < 1_500
+    {
+        return (last_dx, last_dy);
+    }
+    let dx = NATIVE_RAW_DX.swap(0, Ordering::AcqRel);
+    let dy = NATIVE_RAW_DY.swap(0, Ordering::AcqRel);
+    *latch = (block_addr, now_us, dx, dy);
+    (dx, dy)
+}
+
 type This = *const Object;
 type Out = *mut *const c_void;
 
@@ -1571,7 +1661,8 @@ mod host {
         /// when it loses it or the F1 settings menu opens, and holds a
         /// captured one 16 px inside the client area.
         fn cursor(&mut self, focus: bool) {
-            let menu_open = victory_gpu::overlay_open();
+            let menu_open = victory_gpu::overlay_open()
+                || (super::native_mouse_active() && crate::mousehook::is_menu_or_paused());
             let active = focus && !menu_open;
             cursor::FOCUSED.store(active, Ordering::Relaxed);
             if !active {
@@ -1766,7 +1857,12 @@ mod host {
         // SAFETY: a mouse event, so the mouse member is the one written.
         let mouse = unsafe { raw.data.mouse };
         if mouse.usFlags & MOUSE_MOVE_ABSOLUTE == 0 {
-            counts.add(i64::from(mouse.lLastX), i64::from(mouse.lLastY));
+            if super::native_mouse_active() && !crate::mousehook::is_radial_wheel_active() {
+                super::NATIVE_RAW_DX.fetch_add(mouse.lLastX, Ordering::Relaxed);
+                super::NATIVE_RAW_DY.fetch_add(mouse.lLastY, Ordering::Relaxed);
+            } else {
+                counts.add(i64::from(mouse.lLastX), i64::from(mouse.lLastY));
+            }
         }
         // SAFETY: both members of the button union are plain integers.
         let buttons = unsafe { mouse.Anonymous.Anonymous };

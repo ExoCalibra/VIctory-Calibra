@@ -13,7 +13,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicI32, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, Ordering};
 
 use serde::Deserialize;
 use victory_core::pad::{
@@ -459,6 +459,27 @@ impl Settings {
 static SETTINGS: OnceLock<Settings> = OnceLock::new();
 static CONFIG_PATH: OnceLock<PathBuf> = OnceLock::new();
 static SNAPSHOT_GEN: AtomicU64 = AtomicU64::new(1);
+static LIVE_SENS_BITS: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
+static LIVE_Y_SCALE_BITS: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
+static LIVE_INVERT_Y: AtomicBool = AtomicBool::new(false);
+
+fn sync_live_mouse(s: &Settings) {
+    LIVE_SENS_BITS.store(s.sensitivity.to_bits(), Ordering::Relaxed);
+    LIVE_Y_SCALE_BITS.store(s.y_scale.to_bits(), Ordering::Relaxed);
+    LIVE_INVERT_Y.store(s.invert_y, Ordering::Relaxed);
+}
+
+pub(super) fn live_sensitivity() -> f32 {
+    f32::from_bits(LIVE_SENS_BITS.load(Ordering::Relaxed))
+}
+
+pub(super) fn live_y_scale() -> f32 {
+    f32::from_bits(LIVE_Y_SCALE_BITS.load(Ordering::Relaxed))
+}
+
+pub(super) fn live_invert_y() -> bool {
+    LIVE_INVERT_Y.load(Ordering::Relaxed)
+}
 
 /// Takes `[controls]` from the config file (none: the defaults). Call it
 /// before the title starts; later calls change nothing.
@@ -492,6 +513,7 @@ pub fn configure_with_path(table: Option<&toml::Table>, path: Option<&Path>) -> 
         show_badge = s.show_badge,
         "keyboard and mouse controls"
     );
+    sync_live_mouse(&s);
     controls_ui::publish(build_snapshot(&s, false, String::new()));
     let _ = SETTINGS.set(s);
     Ok(())
@@ -583,6 +605,7 @@ fn build_snapshot(s: &Settings, vehicle: bool, note: String) -> OverlaySnapshot 
         y_scale: s.y_scale,
         deadzone: s.deadzone,
         curve: s.curve,
+        carry: s.carry,
         invert_y: s.invert_y,
         on_foot: layout_entries(&s.on_foot, ON_FOOT_ROWS),
         vehicle_binds: layout_entries(&s.vehicle, VEHICLE_ROWS),
@@ -891,6 +914,14 @@ struct Look {
 
 impl Look {
     fn take(&mut self, now: u64, (dx, dy): (i64, i64), s: &Settings) -> (f32, f32) {
+        // Cancel opposing leftover carry immediately when direction reverses
+        // so sharp counter-flicks never fight old momentum.
+        if (self.pending.0 > 0.0 && dx < 0) || (self.pending.0 < 0.0 && dx > 0) {
+            self.pending.0 = 0.0;
+        }
+        if (self.pending.1 > 0.0 && dy < 0) || (self.pending.1 < 0.0 && dy > 0) {
+            self.pending.1 = 0.0;
+        }
         self.pending.0 += dx as f64;
         self.pending.1 += dy as f64;
         if let Some(last) = self.last_take
@@ -1084,6 +1115,13 @@ impl Controls {
                 self.s.curve = (next * 100.0).round() / 100.0;
                 should_save = true;
             }
+            OverlayCommand::ToggleCarry => {
+                self.s.carry = !self.s.carry;
+                if !self.s.carry {
+                    self.look.pending = (0.0, 0.0);
+                }
+                should_save = true;
+            }
             OverlayCommand::ToggleInvertY => {
                 self.s.invert_y = !self.s.invert_y;
                 should_save = true;
@@ -1147,6 +1185,7 @@ impl Controls {
                 should_save = true;
             }
         }
+        sync_live_mouse(&self.s);
         if should_save && persist {
             let path = CONFIG_PATH
                 .get()
