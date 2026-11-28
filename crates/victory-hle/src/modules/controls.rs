@@ -1,4 +1,4 @@
-﻿//! Keyboard and mouse played the way PC games are: keys to pad buttons and
+//! Keyboard and mouse played the way PC games are: keys to pad buttons and
 //! sticks, the mouse to the right stick, mouse buttons to the triggers.
 //!
 //! The title reads gamepads and keyboards only (it registers no
@@ -1171,8 +1171,7 @@ impl Controls {
             }
             OverlayCommand::ResetDefaults => {
                 let prompts = self.s.prompts;
-                let mut reset = Settings::default();
-                reset.prompts = prompts;
+                let mut reset = Settings { prompts, ..Settings::default() };
                 // Keep F = "Y" only on foot so on-foot Y interactions don't toggle vehicle mode.
                 let _ = reset.on_foot.bind("F", &["Y"]);
                 self.s = reset;

@@ -1024,7 +1024,7 @@ fn complete_call(call: &Call, block: *mut AsyncBlock, result: HRESULT, required_
         // provider runs, then publish and remove it under the registry lock.
         *done = Some(result);
         drop(done);
-        call.provider(OP_CLEANUP, block, 0, std::ptr::null_mut());
+        call.cleanup(block);
         let mut calls = lock(&CALLS);
         publish();
         calls.remove(&(block as usize));
