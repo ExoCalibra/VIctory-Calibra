@@ -81,27 +81,31 @@ if ($menu.Contains('VICTORY_MENU_FRAMEGEN')) {
 if ($menu['VICTORY_MENU_FG_TYPE'] -in 'auto', 'dlss', 'fsr') { $FgType = $menu['VICTORY_MENU_FG_TYPE'] }
 if ($menu['VICTORY_MENU_FPS'] -match '^\d+$' -and [int]$menu['VICTORY_MENU_FPS'] -ge 1 -and [int]$menu['VICTORY_MENU_FPS'] -le 1000) { $fpsWanted = [int]$menu['VICTORY_MENU_FPS'] }
 $settings = @{
-    # Submission and copy machinery (wide chunking & parallel write-watch asking cut CPU prep time)
-    VICTORY_THIN = '1'; VICTORY_JOIN_PARTS = '8'; VICTORY_RELAY = '2'; VICTORY_RELAY_COPY = '1'; VICTORY_WIDE_BACK = '1'
+    # Submission and copy machinery (wide chunking, coalesced joins, indirect merge & wait-spin cut CPU prep)
+    VICTORY_THIN = '1'; VICTORY_JOIN_PARTS = '16'; VICTORY_JOIN_LISTS = '96'
+    VICTORY_RELAY = '2'; VICTORY_RELAY_COPY = '1'; VICTORY_WIDE_BACK = '1'
     VICTORY_CARD_REHASH_RUNS = '1'; VICTORY_JOIN_COPIES = '1'; VICTORY_CARD_STEPS = '2'; VICTORY_CARD_AWAKE = '1'
-    VICTORY_CARD_BUFFERS_MIN_KB = '64'; VICTORY_INDIRECT_WINDOW = '1'; VICTORY_INDIRECT_BATCH = '2'
+    VICTORY_CARD_BUFFERS_MIN_KB = '64'; VICTORY_INDIRECT_WINDOW = '1'; VICTORY_INDIRECT_BATCH = '2'; VICTORY_INDIRECT_MERGE = '1'
     VICTORY_UPLOAD_AHEAD = '1'; VICTORY_SHOW_AFTER = '1'; VICTORY_MAP_THREADS = '1'
-    VICTORY_WIDE_CHUNK = '32'; VICTORY_ASK_FIRST = '1'
-    VICTORY_TEXSPK_PASS_MS = '8'; VICTORY_PASSES_HOT = '1'; VICTORY_HELPER_PRIORITY = '1'
+    VICTORY_WIDE_CHUNK = '64'; VICTORY_ASK_FIRST = '1'; VICTORY_WAIT_SPIN = '250'
+    VICTORY_TEXSPK_PASS_MS = '8'; VICTORY_HELPER_PRIORITY = '1'
+    # Wait residency on texture heaps/textures only (eliminates ~30 s of synchronous buffer MakeResident stalls)
+    VICTORY_WAIT_RESIDENT = 'textures'
     # Shader writes into big write-combined copies stay on the card (-5 ms a frame)
     VICTORY_WC_NO_BACK = '1'; VICTORY_WC_NO_BACK_MIN_KB = '1024'
     # The title's page-mapping copies kept without Windows views (no cutscene freezes at scene cuts)
     VICTORY_SOFT_VIEWS = 'copies'
-    # Textures: pool with no blocks made ahead, 16 ms steady pass, no 72 ms catch-up stalls, sharp levels
+    # Textures: keep 12 GB VRAM safely below DXGI budget (no WDDM paging or refused 64 KB card buffer copies!)
     VICTORY_TEXTURE_POOL = '1'; VICTORY_RIPE_BLOCKS = '0'; VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_TEXTURE_CATCHUP = '0'
-    VICTORY_TEXTURE_STAGE_MS = '16'; VICTORY_LEVELS_ON_DEMAND = '0'
+    VICTORY_TEXTURE_STAGE_MS = '12'; VICTORY_LEVELS_ON_DEMAND = '0'; VICTORY_TEXTURE_ROOM_PERCENT = '78'
     VICTORY_PRELUDE_UPLOADS = '1'; VICTORY_SHOW_NEW_LATER = '1'; VICTORY_POOL_SMALL = '0'; VICTORY_TABLED_REREAD = '1'
     VICTORY_QUEUE_HOST_TEXTURES = '0'
-    # Descriptor heaps' records and generous 458K dynamic slot pool on 1M NVIDIA heap
-    VICTORY_HEAP_SYNC_FIRST = '1'; VICTORY_SYNC_IN_PLACE = '1'; VICTORY_SPANS_QUICK = '1'; VICTORY_SYNC_FINE = '1'
+    # Descriptor heaps' records (8-page batches instead of 360+ tiny 2-page jobs) and 458K dynamic slots
+    VICTORY_HEAP_SYNC_FIRST = '1'; VICTORY_SYNC_IN_PLACE = '1'; VICTORY_SPANS_QUICK = '1'; VICTORY_SYNC_FINE = '0'
     VICTORY_HEAP_SYNC_AT_SUBMIT = '1'; VICTORY_DYNAMIC_SLOTS = '458752'
-    # Light without the title's ray tracing: an estimate of indirect light and of reflections
+    # Light without the title's ray tracing, plus skip dead BVH-only compute passes while BVH builder is off
     VICTORY_AMBIENT = '0.8'; VICTORY_AMBIENT_AIR = '1.5'; VICTORY_AMBIENT_SPECULAR = '1'
+    VICTORY_RT_SKIP_DEAD = '1'; VICTORY_RT_SKIP_GATHER_COPY = '1'
     # Pixel programs keep the console's early depth test
     VICTORY_EARLY_DEPTH = '1'
     # Left out: the face-relocation compute and the heat-haze pass
@@ -131,7 +135,7 @@ if ($Dlss -ne 'off') {
         # to nine tenths of its budget (on a 12 GB card it then ran out: no generated frames). On from the start, it
         # is left a fifth of the budget; ready but off, a little less is held back.
         if ($settings.VICTORY_FRAMEGEN -eq '1') {
-            $settings.VICTORY_TEXTURE_ROOM_PERCENT = if ($FrameGen -and $timesWanted -gt 2) { '74' } elseif ($FrameGen) { '80' } else { '86' }
+            $settings.VICTORY_TEXTURE_ROOM_PERCENT = if ($FrameGen -and $timesWanted -gt 2) { '72' } elseif ($FrameGen) { '76' } else { '78' }
         }
     } else {
         Write-Host "No NVIDIA files in ${sl}: running without DLSS and frame generation. Get-NVIDIA-DLSS.cmd in the"
@@ -153,7 +157,7 @@ if ($FgType -ne 'dlss' -and ($FrameGen -or ($FrameGenReady -and -not $NoFrameGen
     }
     if ($FgType -eq 'fsr') { $settings.Remove('VICTORY_FRAMEGEN') }
     if (-not $settings.VICTORY_FRAMEGEN_X) { $settings.VICTORY_FRAMEGEN_X = if ($FrameGen) { [string]$timesWanted } else { '0' } }
-    if (-not $settings.VICTORY_TEXTURE_ROOM_PERCENT) { $settings.VICTORY_TEXTURE_ROOM_PERCENT = if ($FrameGen) { '80' } else { '86' } }
+    $settings.VICTORY_TEXTURE_ROOM_PERCENT = if ($FrameGen) { '76' } else { '78' }
 }
 if ($FixedStep) { $settings.VICTORY_FRAME_INTERVAL_US = [string][int][math]::Round(1000000 / $fpsWanted) }
 elseif ($fpsWanted -ge 1000) {

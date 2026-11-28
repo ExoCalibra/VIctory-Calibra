@@ -9803,50 +9803,107 @@ impl Batch {
         let before = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed));
         let many = self.front_spans.len() > FEW;
         let (mut all, mut skipped) = (0u64, 0u64);
-        let mut spans = Vec::new();
-        for (key, from, to) in self.front_spans.drain(..) {
-            let Some(&idx) = self.spans_at.get(&key) else { continue };
-            let Some((shadow, _, _)) = self.spans.get(idx) else { continue };
-            all += 1;
-            self.ahead.insert(std::sync::Arc::as_ptr(shadow) as usize, (from, to));
-            if !many && shadow.nothing_new(from, to - from) {
-                skipped += 1;
-                continue;
+        let mut work_spans: Vec<(u32, usize, usize)> = Vec::with_capacity(self.front_spans.len());
+        if !many {
+            let j = crate::watch::read_journal();
+            for (key, from, to) in self.front_spans.drain(..) {
+                let Some(&idx) = self.spans_at.get(&key) else { continue };
+                let Some((shadow, _, _)) = self.spans.get(idx) else { continue };
+                all += 1;
+                self.ahead.insert(std::sync::Arc::as_ptr(shadow) as usize, (from, to));
+                if shadow.nothing_new_with(from, to - from, &j) {
+                    skipped += 1;
+                    continue;
+                }
+                work_spans.push((idx as u32, from, to));
             }
-            spans.push((shadow.clone(), from, to));
+        } else {
+            for (key, from, to) in self.front_spans.drain(..) {
+                let Some(&idx) = self.spans_at.get(&key) else { continue };
+                let Some((shadow, _, _)) = self.spans.get(idx) else { continue };
+                all += 1;
+                self.ahead.insert(std::sync::Arc::as_ptr(shadow) as usize, (from, to));
+                work_spans.push((idx as u32, from, to));
+            }
         }
         FLUSHES[0].fetch_add(1, Ordering::Relaxed);
         FLUSHES[1].fetch_add(all, Ordering::Relaxed);
         FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
-        let ahead = spans.len() > 1 && !crate::watch::ask_once_active();
+        let ahead = work_spans.len() > 1 && !crate::watch::ask_once_active();
         if ahead {
-            let ranges: Vec<(usize, usize)> = spans.iter().filter(|r| r.0.asked_ahead()).map(|r| (r.1, r.2)).collect();
+            let ranges: Vec<(usize, usize)> = work_spans
+                .iter()
+                .filter(|&&(idx, _, _)| self.spans[idx as usize].0.asked_ahead())
+                .map(|&(_, from, to)| (from, to))
+                .collect();
             crate::watch::ask_ahead(&ranges);
         }
-        FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
-        if due.is_empty() && spans.len() < 4 {
-            for (shadow, from, to) in &spans {
-                if many && shadow.nothing_new(*from, *to - *from) {
+        FLUSHES[3].fetch_add(work_spans.len() as u64, Ordering::Relaxed);
+        let due_len = due.len();
+        if due_len == 0 && work_spans.len() < 4 {
+            for &(idx, from, to) in &work_spans {
+                let shadow = &self.spans[idx as usize].0;
+                if many && shadow.nothing_new(from, to - from) {
                     FLUSHES[2].fetch_add(1, Ordering::Relaxed);
                     continue;
                 }
-                Self::update(shadow, *from, *to);
+                Self::update(shadow, from, to);
             }
         } else {
-            // (The textures one to a thread; the copies as `VICTORY_WIDE_CHUNK` says.)
-            crate::shadow::wide_each_from(spans.len() + due.len(), due.len(), crate::shadow::wide_chunk(), move |i| {
-                // The textures first: they are the longer pieces.
-                let Some(i) = i.checked_sub(due.len()) else {
-                    due[i].refresh();
-                    return;
-                };
-                let (shadow, from, to) = &spans[i];
-                if many && shadow.nothing_new(*from, *to - *from) {
-                    FLUSHES[2].fetch_add(1, Ordering::Relaxed);
-                    return;
-                }
-                Self::update(shadow, *from, *to);
-            });
+            // Share `self.spans` behind a single Arc so thousands of per-copy
+            // Arc::clone/drop refcount bounces never hit the submitting thread.
+            let shared_spans = std::sync::Arc::new(std::mem::take(&mut self.spans));
+            let spans_ref = shared_spans.clone();
+            crate::shadow::wide_chunks_from(
+                work_spans.len() + due_len,
+                due_len,
+                crate::shadow::wide_chunk(),
+                move |start_idx, end_idx| {
+                    if start_idx < due_len {
+                        for item in &due[start_idx..end_idx.min(due_len)] {
+                            item.refresh();
+                        }
+                    }
+                    let copy_from = start_idx.saturating_sub(due_len);
+                    let copy_to = end_idx.saturating_sub(due_len);
+                    if copy_from >= copy_to {
+                        return;
+                    }
+                    let mut local_skipped = 0u64;
+                    let mut cur = copy_from;
+                    while cur < copy_to {
+                        let sub_end = (cur + 16).min(copy_to);
+                        if many {
+                            let mut indices = [0usize; 16];
+                            let mut count = 0usize;
+                            {
+                                let j = crate::watch::read_journal();
+                                for (offset, &(idx, from, to)) in work_spans[cur..sub_end].iter().enumerate() {
+                                    if spans_ref[idx as usize].0.nothing_new_with(from, to - from, &j) {
+                                        local_skipped += 1;
+                                    } else {
+                                        indices[count] = cur + offset;
+                                        count += 1;
+                                    }
+                                }
+                            }
+                            for &pos in &indices[..count] {
+                                let (idx, from, to) = work_spans[pos];
+                                Self::update(&spans_ref[idx as usize].0, from, to);
+                            }
+                        } else {
+                            for &(idx, from, to) in &work_spans[cur..sub_end] {
+                                Self::update(&spans_ref[idx as usize].0, from, to);
+                            }
+                        }
+                        cur = sub_end;
+                    }
+                    if local_skipped > 0 {
+                        FLUSHES[2].fetch_add(local_skipped, Ordering::Relaxed);
+                    }
+                },
+            );
+            self.spans = std::sync::Arc::try_unwrap(shared_spans).unwrap_or_else(|arc| (*arc).clone());
         }
         if ahead {
             crate::watch::ask_ahead_done();
@@ -9971,7 +10028,9 @@ impl Batch {
         if light && self.refreshes.len() <= FEW {
             let started = std::time::Instant::now();
             let all = self.refreshes.len();
-            self.refreshes.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+            let j = crate::watch::read_journal();
+            self.refreshes.retain(|(shadow, from, to)| !shadow.nothing_new_with(*from, *to - *from, &j));
+            drop(j);
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
             FLUSHES[2].fetch_add((all - self.refreshes.len()) as u64, Ordering::Relaxed);
         }
@@ -9997,16 +10056,47 @@ impl Batch {
             let before = PREPARING[0].load(Ordering::Relaxed);
             FLUSHES[3].fetch_add(self.refreshes.len() as u64, Ordering::Relaxed);
             if light {
-                // A number to a free thread, not a job to each copy.
-                let refreshes = std::mem::take(&mut self.refreshes);
-                crate::shadow::wide_each_from(refreshes.len(), 0, crate::shadow::wide_chunk(), move |i| {
-                    let (shadow, from, to) = &refreshes[i];
-                    if refreshes.len() > FEW && shadow.nothing_new(*from, *to - *from) {
-                        FLUSHES[2].fetch_add(1, Ordering::Relaxed);
-                        return;
+                let many = self.refreshes.len() > FEW;
+                let shared = std::sync::Arc::new(std::mem::take(&mut self.refreshes));
+                let refs = shared.clone();
+                crate::shadow::wide_chunks_from(refs.len(), 0, crate::shadow::wide_chunk(), move |from_i, to_i| {
+                    let mut local_skipped = 0u64;
+                    let mut cur = from_i;
+                    while cur < to_i {
+                        let sub_end = (cur + 16).min(to_i);
+                        if many {
+                            let mut indices = [0usize; 16];
+                            let mut count = 0usize;
+                            {
+                                let j = crate::watch::read_journal();
+                                for (offset, (shadow, from, to)) in refs[cur..sub_end].iter().enumerate() {
+                                    if shadow.nothing_new_with(*from, *to - *from, &j) {
+                                        local_skipped += 1;
+                                    } else {
+                                        indices[count] = cur + offset;
+                                        count += 1;
+                                    }
+                                }
+                            }
+                            for &idx in &indices[..count] {
+                                let (shadow, from, to) = &refs[idx];
+                                Self::update(shadow, *from, *to);
+                            }
+                        } else {
+                            for (shadow, from, to) in &refs[cur..sub_end] {
+                                Self::update(shadow, *from, *to);
+                            }
+                        }
+                        cur = sub_end;
                     }
-                    Self::update(shadow, *from, *to);
+                    if local_skipped > 0 {
+                        FLUSHES[2].fetch_add(local_skipped, Ordering::Relaxed);
+                    }
                 });
+                if let Ok(mut vec) = std::sync::Arc::try_unwrap(shared) {
+                    vec.clear();
+                    self.refreshes = vec;
+                }
             } else {
                 let jobs: Vec<Box<dyn FnOnce() + Send>> = self
                     .refreshes

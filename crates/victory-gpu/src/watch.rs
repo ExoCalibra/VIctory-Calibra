@@ -58,6 +58,7 @@ impl Journal {
     /// Page `page` was found written by asking `now`: the parts in `parts`
     /// (a bit each). The asking that found it written before (0: none).
     fn note(&mut self, page: usize, parts: u16, now: u64) -> u64 {
+        self.last_note = self.last_note.max(now);
         let before = self.written.insert(page, now).unwrap_or(0);
         if parts == WHOLE || !parts_on() {
             self.parts.remove(&page);
@@ -130,6 +131,9 @@ struct Journal {
     /// from the journal, without another kernel call.
     ahead: Vec<(usize, usize)>,
     ahead_asked: u64,
+    /// Highest `now` ever passed to [`Journal::note`]: a copy taken at or
+    /// after this asking needs no `BTreeMap` lookup in `written`.
+    last_note: u64,
     /// The ahead asking stands for a whole submission ([`ask_once`]): no
     /// other ahead asking is made, and `ahead` stays, until
     /// [`ask_once_end`].
@@ -147,6 +151,7 @@ static JOURNAL: RwLock<Journal> = RwLock::new(Journal {
     parts: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
     ahead: Vec::new(),
     ahead_asked: 0,
+    last_note: 0,
     kept: false,
 });
 
@@ -1076,6 +1081,43 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     Some(answer)
 }
 
+/// Held across a small slice of [`nothing_new`] checks so worker threads do
+/// not bounce `JOURNAL`'s global `SRWLOCK` cache line twice per buffer copy.
+pub(crate) struct JournalRead(std::sync::RwLockReadGuard<'static, Journal>);
+
+pub(crate) fn read_journal() -> JournalRead {
+    JournalRead(journal())
+}
+
+impl JournalRead {
+    #[inline]
+    pub(crate) fn nothing_new(&self, start: usize, end: usize, base: usize, copied: &[u64], ranged: u64) -> bool {
+        let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+        let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
+            return false;
+        };
+        if ranged == 0 && taken.contains(&0) {
+            return false;
+        }
+        let known = published(start, end);
+        #[cfg(feature = "diagnostics")]
+        if known {
+            crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
+        }
+        let j = &*self.0;
+        if !known && !covered_by(&j.ahead, first, last) {
+            return false;
+        }
+        if last == first + 1 {
+            let since = taken[0].max(ranged);
+            j.last_note <= since || j.written.get(&first).is_none_or(|&write| write <= since)
+        } else {
+            (ranged >= j.last_note && j.last_note > 0)
+                || j.written.range(first..last).all(|(&page, &write)| write <= taken[page - first].max(ranged))
+        }
+    }
+}
+
 /// Whether nothing of `[start, end)` was written that a copy with the notes
 /// `copied` (the asking after which each page from page `base` on was taken)
 /// and `ranged` (the asking after which a range that holds this one was
@@ -1090,7 +1132,6 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
     if ranged == 0 && taken.contains(&0) {
         return false;
     }
-    // The bits first, then the journal, as in `writes`.
     let known = published(start, end);
     #[cfg(feature = "diagnostics")]
     if known {
@@ -1101,9 +1142,11 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
         return false;
     }
     if last == first + 1 {
-        j.written.get(&first).is_none_or(|&write| write <= taken[0].max(ranged))
+        let since = taken[0].max(ranged);
+        j.last_note <= since || j.written.get(&first).is_none_or(|&write| write <= since)
     } else {
-        j.written.range(first..last).all(|(&page, &write)| write <= taken[page - first].max(ranged))
+        (ranged >= j.last_note && j.last_note > 0)
+            || j.written.range(first..last).all(|(&page, &write)| write <= taken[page - first].max(ranged))
     }
 }
 
@@ -3601,6 +3644,7 @@ mod parts_tests {
             parts: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
             ahead: Vec::new(),
             ahead_asked: 0,
+            last_note: 0,
             kept: false,
         };
         assert_eq!(j.parts_since(7, 0), WHOLE);

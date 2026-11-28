@@ -301,7 +301,13 @@ pub(crate) fn keep_submit_core(what: &str) {
     keep_on_fast_cores(what);
     let prio = match std::env::var("VICTORY_SUBMIT_PRIORITY").ok().and_then(|v| v.trim().parse::<i32>().ok()) {
         Some(p) => p.clamp(-2, 2),
-        None => if PLACED.load(std::sync::atomic::Ordering::Acquire) { THREAD_PRIORITY_HIGHEST } else { THREAD_PRIORITY_ABOVE_NORMAL },
+        None => {
+            if PLACED.load(std::sync::atomic::Ordering::Acquire) || helpers_raised() {
+                THREAD_PRIORITY_HIGHEST
+            } else {
+                THREAD_PRIORITY_ABOVE_NORMAL
+            }
+        }
     };
     // SAFETY: our own thread.
     unsafe { SetThreadPriority(GetCurrentThread(), prio) };
@@ -353,7 +359,14 @@ fn helper_priority() -> Option<i32> {
 
 fn ask(what: &str, from: u32) {
     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, SetThreadSelectedCpuSets};
-    if let Some(priority) = helper_priority() {
+    // Only direct frame-submission helpers (`from <= 2`: `victory-submit`,
+    // `victory-wide`, `victory-ask`, `victory-land`, `victory-records`) take
+    // `VICTORY_HELPER_PRIORITY`; `victory-list` (`from == 3`) stays at normal
+    // priority so 8 list-translation threads never starve `victory-submit` or
+    // its synchronous refresh helpers on 8-core CPUs.
+    if from <= 2
+        && let Some(priority) = helper_priority()
+    {
         // SAFETY: this thread's own priority.
         let set = unsafe { SetThreadPriority(GetCurrentThread(), priority) } != 0;
         tracing::debug!(what, priority, set, "the thread's priority (VICTORY_HELPER_PRIORITY)");

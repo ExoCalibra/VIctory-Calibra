@@ -1989,10 +1989,46 @@ pub(crate) fn wide_chunk() -> usize {
     })
 }
 
+/// As [`wide_each_from`], handing each claimed `[from, to)` slice to `work`
+/// as a range so callers can batch shared read locks and atomic counters across
+/// the chunk instead of per item.
+pub(crate) fn wide_chunks_from(n: usize, single: usize, chunk: usize, work: impl Fn(usize, usize) + Send + Sync + 'static) {
+    let (single, chunk) = (single.min(n), chunk.max(1));
+    if n == 0 {
+        return;
+    }
+    let threads = (wide_threads() + 1).min(shares(n, single, chunk));
+    if threads < 2 {
+        if single > 0 {
+            for i in 0..single {
+                work(i, i + 1);
+            }
+        }
+        if single < n {
+            work(single, n);
+        }
+        return;
+    }
+    let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let work = Arc::new(work);
+    let jobs = (0..threads)
+        .map(|_| {
+            let (next, work) = (next.clone(), work.clone());
+            Box::new(move || {
+                while let Some((from, to)) = claim(&next, n, single, chunk) {
+                    work(from, to);
+                }
+            }) as Job
+        })
+        .collect();
+    wide(jobs);
+}
+
 /// [`wide_each`] for many small pieces behind a few long ones: the numbers
 /// under `single` go one at a time (the long pieces: each may be a thread's
 /// whole share), the others `chunk` at a time, and no more threads take part
 /// than there are such shares. With `chunk` 1 it is [`wide_each`].
+#[cfg(test)]
 pub(crate) fn wide_each_from(n: usize, single: usize, chunk: usize, work: impl Fn(usize) + Send + Sync + 'static) {
     let (single, chunk) = (single.min(n), chunk.max(1));
     if chunk == 1 {
@@ -4745,6 +4781,15 @@ impl Shadow {
     /// nothing, and knows it without asking anything
     /// (`crate::watch::nothing_new`). `false` if it would have to ask.
     pub(crate) fn nothing_new(&self, address: usize, len: usize) -> bool {
+        self.nothing_new_inner(address, len, None)
+    }
+
+    /// As [`Shadow::nothing_new`], reusing a caller-held [`crate::watch::JournalRead`].
+    pub(crate) fn nothing_new_with(&self, address: usize, len: usize, journal: &crate::watch::JournalRead) -> bool {
+        self.nothing_new_inner(address, len, Some(journal))
+    }
+
+    fn nothing_new_inner(&self, address: usize, len: usize, journal: Option<&crate::watch::JournalRead>) -> bool {
         if self.place.is_some() {
             return true;
         }
@@ -4763,7 +4808,11 @@ impl Shadow {
             return false;
         }
         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-        let same = crate::watch::nothing_new(from, to, start / PAGE, &copied.pages, copied.ranged(from, to));
+        let ranged = copied.ranged(from, to);
+        let same = match journal {
+            Some(j) => j.nothing_new(from, to, start / PAGE, &copied.pages, ranged),
+            None => crate::watch::nothing_new(from, to, start / PAGE, &copied.pages, ranged),
+        };
         #[cfg(feature = "diagnostics")]
         if same {
             use crate::copystat::{C, add};
