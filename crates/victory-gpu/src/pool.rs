@@ -383,7 +383,6 @@ impl<B: Clone> Pool<B> {
         }
         let again = start < block.used_to;
         block.used_to = block.used_to.max(start + len);
-        self.free_bytes -= len;
         Some((Piece { block: i, start, len }, block.memory.clone(), again))
     }
 
@@ -395,7 +394,6 @@ impl<B: Clone> Pool<B> {
                 self.blocks.len() - 1
             }
         };
-        self.free_bytes += BLOCK;
         self.blocks[i] = Some(Block { memory, free: Ranges::new(BLOCK), used_to: 0, made, since: crate::host::now_ms() });
         self.free_bytes += BLOCK;
         i

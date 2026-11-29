@@ -390,8 +390,19 @@ impl Module {
                     Bin::Shl => a.wrapping_shl(b),
                     Bin::LShr => a.wrapping_shr(b),
                     Bin::And => a & b,
+                    Bin::Or => a | b,
                     _ => return None,
                 })
+            }
+            Op::Cast(Cast::ZExt, a) => eval(*a),
+            Op::Cmp(p, a, b) => {
+                let (a, b) = (eval(*a)?, eval(*b)?);
+                match *p {
+                    pred::EQ => Some(u32::from(a == b)),
+                    pred::NE => Some(u32::from(a != b)),
+                    pred::IULT => Some(u32::from(a < b)),
+                    _ => None,
+                }
             }
             Op::Extract(V::Inst(i), dword) => {
                 let Op::Call(f, args) = &self.insts[*i as usize].op else {

@@ -171,6 +171,11 @@ pub fn run(exe: &Path, launch: &Launch) -> Result<()> {
     // FidelityFX path, which DLSS takes over (`native_1440p::prepare_upscaler`).
     let mut asked = victory_hle::streamline::Asked::from_env().map_err(anyhow::Error::msg)?;
     asked.series_s = matches!(console, Console::SeriesS);
+    // No DLAA on Series S (`Mode::on_console`): the scene stays the title's own 1280x720,
+    // also when frame generation alone would keep it at the picture's size.
+    if asked.fit_console() {
+        println!("upscaling      no DLAA on Series S: its 1920x1080 scene stops the game at the start; the game's 1280x720 (quality) instead");
+    }
     let available = victory_hle::streamline::init(&asked);
     // `VICTORY_FSR_PATH=1`: the title's FidelityFX path at VICTORY_DLSS_MODE's
     // scale with its own FidelityFX upscaling (no Streamline): DLSS's
@@ -182,6 +187,14 @@ pub fn run(exe: &Path, launch: &Launch) -> Result<()> {
     // What this card does for frame generation (also on the picture for the first seconds).
     for (i, line) in victory_hle::streamline::notice_at_start().iter().enumerate() {
         println!("{}{line}", if i == 0 { "frame gen      " } else { "               " });
+    }
+    // Without a playback device the title freezes at the story's loading screen (issue #305).
+    if victory_hle::modules::audio::output::has_playback_device() == Some(false) {
+        use victory_hle::modules::audio::output::NO_OUTPUT_NOTICE;
+        for (i, line) in NO_OUTPUT_NOTICE.iter().enumerate() {
+            println!("{}{line}", if i == 0 { "audio          " } else { "               " });
+        }
+        victory_hle::start_notice::add(&NO_OUTPUT_NOTICE);
     }
     if fsr_path && !asked.any() {
         println!("upscaling      the title's own FidelityFX at the {} scale (VICTORY_FSR_PATH=1)", asked.mode.name());

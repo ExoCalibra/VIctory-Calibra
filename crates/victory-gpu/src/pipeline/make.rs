@@ -204,15 +204,13 @@ fn leave_out() -> &'static [String] {
 /// boats, along shores and under bridges, and take about 15 ms of the card a frame (RTX 5070,
 /// runs r_water1 and r_water3 of 2026-11-26: 25 fps with them, 30 without, the blocks gone;
 /// fxceless/victory-fork's README of 2026-11-27 names the same two programs and form). Left
-/// out there, the water has no light of its own depth (darker, bluer) and no blocks.
-/// foxhound 0.2.0-pre.3 fixed the blocks (64-lane programs on 32-lane waves:
-/// `VICTORY_LOOPS_WAVE`, `VICTORY_LDS_FIRST_INIT`), so they run now unless
-/// `VICTORY_WATER_LIGHT=0` (an empty value, an earlier version's saved OFF, runs them too).
+/// out there, the water has no light of its own depth (darker, bluer) and no blocks (#739);
+/// `VICTORY_WATER_LIGHT=1` (or WATER LIGHT in the F1 menu) runs them again.
 const WATER_LIGHT: [&str; 2] = ["5dc3b25986622949", "6f225b641c5b0708"];
 
 fn water_light_left_out(shaders: &[Arc<Shader>]) -> bool {
     static ASKED: OnceLock<bool> = OnceLock::new();
-    *ASKED.get_or_init(|| std::env::var_os("VICTORY_WATER_LIGHT").is_some_and(|v| v == "0"))
+    !*ASKED.get_or_init(|| std::env::var_os("VICTORY_WATER_LIGHT").is_some_and(|v| v == "1"))
         && victory_shader::emit::host_settings()[0] == 32
         && shaders.iter().any(|s| WATER_LIGHT.contains(&s.hash.as_str()))
 }
@@ -222,7 +220,7 @@ fn left_out(shaders: &[Arc<Shader>], dead_rt: DeadRtPolicy) -> Option<&'static s
         return Some("named in VICTORY_LEAVE_OUT, left out");
     }
     if water_light_left_out(shaders) {
-        return Some("the water's tiled light on a host of 32-lane waves, left out (VICTORY_WATER_LIGHT=0)");
+        return Some("the water's tiled light on a host of 32-lane waves (dark blocks; VICTORY_WATER_LIGHT=1 runs it), left out");
     }
     static SKIP_RT_RESOLVE: OnceLock<bool> = OnceLock::new();
     let skip_rt = *SKIP_RT_RESOLVE.get_or_init(|| {
@@ -610,31 +608,35 @@ fn compute_waits_most() -> Duration {
 /// for their compute pipelines so far.
 static COMPUTE_SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
 
+/// A delayed request or completion must leave a newer frame's budget intact.
+fn compute_time_for_frame(spent: &mut (u64, Duration), frame: u64) -> Option<&mut Duration> {
+    if spent.0 == u64::MAX || frame > spent.0 {
+        *spent = (frame, Duration::ZERO);
+    }
+    (spent.0 == frame).then_some(&mut spent.1)
+}
+
 /// Whether a dispatch of `frame` may still wait for its compute pipeline
-/// until it is made: a frame waits at most [`compute_waits_most`] for all of
-/// them together (`VICTORY_PIPELINE_COMPUTE_WAIT_MS`, 3000), then within the
-/// ordinary budget. On a first run, with nothing in the pipeline library,
+/// until it is made: after completed waits reach [`compute_waits_most`]
+/// (`VICTORY_PIPELINE_COMPUTE_WAIT_MS`, 3000), later dispatches use the ordinary
+/// budget. An inline call can still run over the remaining time. On a first
+/// run, with nothing in the pipeline library,
 /// one frame of the prologue met dozens of compute programs and made them
 /// one after the other for over 30 s; the title's own watchdog ends the game
 /// when its frames stop that long (the access violation at
 /// `+0x23cf683`, #1031, #1428).
 fn compute_room(frame: u64) -> bool {
     let mut spent = COMPUTE_SPENT.lock().unwrap_or_else(|e| e.into_inner());
-    if spent.0 != frame {
-        *spent = (frame, Duration::ZERO);
-    }
-    spent.1 < compute_waits_most()
+    compute_time_for_frame(&mut spent, frame).is_some_and(|time| *time < compute_waits_most())
 }
 
 /// `took` was waited by a dispatch of `frame` for its compute pipeline.
 fn compute_spent(frame: u64, took: Duration) {
     let mut spent = COMPUTE_SPENT.lock().unwrap_or_else(|e| e.into_inner());
-    if spent.0 != frame {
-        *spent = (frame, Duration::ZERO);
-    }
-    spent.1 += took;
-    if spent.1 >= compute_waits_most() && spent.1 - took < compute_waits_most() {
-        tracing::info!(frame, waited_ms = spent.1.as_millis() as u64, "compute pipelines: this frame waited its most for them; the rest are made by the workers");
+    let Some(time) = compute_time_for_frame(&mut spent, frame) else { return };
+    *time += took;
+    if *time >= compute_waits_most() && *time - took < compute_waits_most() {
+        tracing::info!(frame, waited_ms = time.as_millis() as u64, "compute pipelines: this frame waited its most for them; the rest are made by the workers");
     }
 }
 
@@ -1093,6 +1095,17 @@ mod tests {
         let ready = adopt(Pending::new(Vec::new(), graphics()));
         let title = adopt(Pending::new(Vec::new(), graphics()));
         assert!(Arc::ptr_eq(&ready, &title), "on the early list: one for its key");
+    }
+
+    #[test]
+    fn compute_budget_ignores_older_frames() {
+        let mut spent = (u64::MAX, Duration::ZERO);
+        assert_eq!(compute_time_for_frame(&mut spent, 41).copied(), Some(Duration::ZERO));
+        let exhausted = Duration::from_secs(3);
+        *compute_time_for_frame(&mut spent, 42).unwrap() = exhausted;
+        assert!(compute_time_for_frame(&mut spent, 41).is_none());
+        assert_eq!(compute_time_for_frame(&mut spent, 42).copied(), Some(exhausted));
+        assert_eq!(compute_time_for_frame(&mut spent, 43).copied(), Some(Duration::ZERO));
     }
 
     #[test]
