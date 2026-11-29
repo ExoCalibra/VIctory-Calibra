@@ -174,31 +174,41 @@ unsafe extern "C" fn look_entered(regs: *mut Regs) {
     regs.ret = AFTER.load(Ordering::Relaxed) as u64;
 }
 
-unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
-    let Some((ret, block)) = LOOK_CALLS.with(|c| c.borrow_mut().pop()) else {
-        std::process::abort();
-    };
-    // SAFETY: `after_code`'s return-address slot on the stack.
-    unsafe { *slot = ret };
-
-    if is_radial_wheel_active() {
+/// Applies raw mouse deltas `(dx, dy)` to a `LookInputBlock` populated by
+/// `look_pull_140e4e3d0`.
+///
+/// When `replace_stick` is `true` (the mouse owns the virtual `GameInput` right
+/// stick, which is dual-fed so car hijacking, focus-on-nearby-locations
+/// break-contact, and scripts see live right-stick input), `[block + 0x00]` and
+/// `[block + 0x04]` are overwritten with pure 1:1 mouse radian deltas (including
+/// `0.0, 0.0` when stationary) so stick curves/carry never double-rotate or
+/// drift the camera. When `replace_stick` is `false` (physical gamepad or
+/// keyboard right-stick keys), mouse deltas are added on top so controller
+/// input passes through untouched.
+#[allow(clippy::too_many_arguments)]
+unsafe fn apply_look_delta(
+    block: u64,
+    base: usize,
+    dx: i32,
+    dy: i32,
+    sens: f32,
+    y_scale: f32,
+    invert_y: bool,
+    replace_stick: bool,
+) {
+    if !replace_stick && dx == 0 && dy == 0 {
         return;
     }
+    // SAFETY: `block` is the live `LookInputBlock` whose callee just populated
+    // `+0x00..+0x98`; `base + ENGINE_TIME_MS` lies inside mapped `.data` when
+    // `base != 0`.
+    unsafe {
+        let heading_ptr = (block as *mut u8).cast::<f32>();
+        let pitch_ptr = (block as *mut u8).add(0x04).cast::<f32>();
 
-    let (dx, dy) = gameinput::take_mouse_delta_for_block(block as usize);
-    if dx == 0 && dy == 0 {
-        return;
-    }
-
-    let _ = std::panic::catch_unwind(|| {
-        let base = BASE.load(Ordering::Relaxed);
-        let sens = gameinput::mouse_sensitivity();
-        let y_scale = gameinput::mouse_y_scale();
-        let invert_y = gameinput::mouse_invert_y();
-
-        // SAFETY: `block` is the live `LookInputBlock` whose callee just
-        // populated `+0x00..+0x38`; `base + ENGINE_TIME_MS` lies inside mapped `.data`.
-        unsafe {
+        let (dh, dp) = if dx == 0 && dy == 0 {
+            (0.0f32, 0.0f32)
+        } else {
             let zoom_x = (block as *const u8).add(0x30).cast::<f32>().read_unaligned();
             let zoom_y = (block as *const u8).add(0x34).cast::<f32>().read_unaligned();
             let sx = if zoom_x.is_finite() && (0.02..=2.0).contains(&zoom_x) {
@@ -217,20 +227,60 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
             // moving mouse up (-dy) increases elevation (+Pitch).
             let dh = -(dx as f32) * sens * sx;
             let dp = if invert_y { dy as f32 } else { -(dy as f32) } * sens * y_scale * sy;
+            (dh, dp)
+        };
 
-            let heading_ptr = (block as *mut u8).cast::<f32>();
-            let pitch_ptr = (block as *mut u8).add(0x04).cast::<f32>();
+        let (new_h, new_p) = if replace_stick {
+            (dh, dp)
+        } else {
             let cur_h = heading_ptr.read_unaligned();
             let cur_p = pitch_ptr.read_unaligned();
-            let new_h = if cur_h.is_finite() { cur_h + dh } else { dh };
-            let new_p = if cur_p.is_finite() { cur_p + dp } else { dp };
-            heading_ptr.write_unaligned(new_h);
-            pitch_ptr.write_unaligned(new_p);
+            (
+                if cur_h.is_finite() { cur_h + dh } else { dh },
+                if cur_p.is_finite() { cur_p + dp } else { dp },
+            )
+        };
+        heading_ptr.write_unaligned(new_h);
+        pitch_ptr.write_unaligned(new_p);
 
-            let now_ms = ((base + ENGINE_TIME_MS) as *const u32).read_unaligned();
+        if dx != 0 || dy != 0 {
+            if base != 0 {
+                let now_ms = ((base + ENGINE_TIME_MS) as *const u32).read_unaligned();
+                (block as *mut u8).add(0x90).cast::<u32>().write_unaligned(now_ms);
+            }
             (block as *mut u8).add(0x8c).cast::<f32>().write_unaligned(1.0);
-            (block as *mut u8).add(0x90).cast::<u32>().write_unaligned(now_ms);
             (block as *mut u8).add(0x94).write(1);
+        }
+    }
+}
+
+unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
+    let Some((ret, block)) = LOOK_CALLS.with(|c| c.borrow_mut().pop()) else {
+        std::process::abort();
+    };
+    // SAFETY: `after_code`'s return-address slot on the stack.
+    unsafe { *slot = ret };
+
+    if is_radial_wheel_active() {
+        return;
+    }
+
+    let (dx, dy) = gameinput::take_mouse_delta_for_block(block as usize);
+    let replace_stick = gameinput::mouse_owns_right_stick();
+    if !replace_stick && dx == 0 && dy == 0 {
+        return;
+    }
+
+    let _ = std::panic::catch_unwind(|| {
+        let base = BASE.load(Ordering::Relaxed);
+        let sens = gameinput::mouse_sensitivity();
+        let y_scale = gameinput::mouse_y_scale();
+        let invert_y = gameinput::mouse_invert_y();
+
+        // SAFETY: `block` was validated in `look_entered` on this call frame;
+        // `base` is non-zero only after matching `game_scarlett_master.exe` 1.0.2.1.
+        unsafe {
+            apply_look_delta(block, base, dx, dy, sens, y_scale, invert_y, replace_stick);
         }
     });
 }
@@ -1056,5 +1106,58 @@ mod tests {
         let restored = toggle_vehicle_auto_center();
         assert_eq!(restored, initial);
         assert_eq!(vehicle_auto_center_disabled(), initial);
+    }
+
+    #[repr(C, align(16))]
+    struct FakeLookBlock {
+        bytes: [u8; 0xa0],
+    }
+
+    #[test]
+    fn apply_look_delta_replaces_stick_when_mouse_owns_and_preserves_gamepad() {
+        let mut block = FakeLookBlock { bytes: [0; 0xa0] };
+        let ptr = std::ptr::from_mut(&mut block) as u64;
+        let write_f32 = |buf: &mut [u8], off: usize, v: f32| {
+            buf[off..off + 4].copy_from_slice(&v.to_ne_bytes());
+        };
+        let read_f32 = |buf: &[u8], off: usize| {
+            f32::from_ne_bytes(buf[off..off + 4].try_into().unwrap())
+        };
+
+        // Zoom scale 0.5x on both axes (`+0x30`, `+0x34`).
+        write_f32(&mut block.bytes, 0x30, 0.5);
+        write_f32(&mut block.bytes, 0x34, 0.5);
+
+        // 1. Mouse owns right stick + mouse moved: REPLACES stick-derived delta (no double-input).
+        write_f32(&mut block.bytes, 0x00, 0.75);
+        write_f32(&mut block.bytes, 0x04, -0.45);
+        // SAFETY: `ptr` points to a stack-allocated 0xa0-byte `FakeLookBlock`; `base == 0` skips engine time read.
+        unsafe { apply_look_delta(ptr, 0, 10, -20, 0.002, 1.0, false, true) };
+        assert!((read_f32(&block.bytes, 0x00) - (-0.01)).abs() < 1e-6);
+        assert!((read_f32(&block.bytes, 0x04) - 0.02).abs() < 1e-6);
+        assert!((read_f32(&block.bytes, 0x8c) - 1.0).abs() < 1e-6);
+        assert_eq!(block.bytes[0x94], 1);
+
+        // 2. Mouse owns right stick + mouse stationary (dx == 0, dy == 0): zeroes stick carry/hold delta (no drift).
+        write_f32(&mut block.bytes, 0x00, 0.33);
+        write_f32(&mut block.bytes, 0x04, -0.22);
+        // SAFETY: `ptr` points to a stack-allocated 0xa0-byte `FakeLookBlock`; `base == 0` skips engine time read.
+        unsafe { apply_look_delta(ptr, 0, 0, 0, 0.002, 1.0, false, true) };
+        assert_eq!(read_f32(&block.bytes, 0x00), 0.0);
+        assert_eq!(read_f32(&block.bytes, 0x04), 0.0);
+
+        // 3. Gamepad/keyboard owns right stick + mouse stationary: preserves gamepad delta untouched.
+        write_f32(&mut block.bytes, 0x00, 0.42);
+        write_f32(&mut block.bytes, 0x04, -0.19);
+        // SAFETY: `ptr` points to a stack-allocated 0xa0-byte `FakeLookBlock`; `base == 0` skips engine time read.
+        unsafe { apply_look_delta(ptr, 0, 0, 0, 0.002, 1.0, false, false) };
+        assert!((read_f32(&block.bytes, 0x00) - 0.42).abs() < 1e-6);
+        assert!((read_f32(&block.bytes, 0x04) - (-0.19)).abs() < 1e-6);
+
+        // 4. Gamepad/keyboard owns right stick + simultaneous mouse move: additive blend.
+        // SAFETY: `ptr` points to a stack-allocated 0xa0-byte `FakeLookBlock`; `base == 0` skips engine time read.
+        unsafe { apply_look_delta(ptr, 0, 10, 0, 0.002, 1.0, false, false) };
+        assert!((read_f32(&block.bytes, 0x00) - 0.41).abs() < 1e-6);
+        assert!((read_f32(&block.bytes, 0x04) - (-0.19)).abs() < 1e-6);
     }
 }

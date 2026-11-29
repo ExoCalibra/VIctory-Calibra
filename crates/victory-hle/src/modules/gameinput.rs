@@ -14,7 +14,7 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ops::Deref;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
@@ -680,15 +680,23 @@ impl State {
     ) {
         let pads = self.host_pads;
         let mut values = [None; PADS + 1];
-        if self.one_pad {
+        let mouse_owns_rs = if self.one_pad {
             let base = pads.into_iter().flatten().reduce(merged);
-            values[FALLBACK] = Some(match &mut self.controls {
-                Some(c) => match take {
-                    Some(counts) => c.take(now, base, counts),
-                    None => c.peek(base),
-                },
-                None => base.map_or_else(|| fallback(&self.keys), |b| merged(fallback(&self.keys), b)),
-            });
+            let (pad, owns) = match &mut self.controls {
+                Some(c) => {
+                    let state = match take {
+                        Some(counts) => c.take(now, base, counts),
+                        None => c.peek(base),
+                    };
+                    (state, c.mouse_owns_right_stick())
+                }
+                None => (
+                    base.map_or_else(|| fallback(&self.keys), |b| merged(fallback(&self.keys), b)),
+                    false,
+                ),
+            };
+            values[FALLBACK] = Some(pad);
+            owns
         } else {
             let first = pads.iter().position(Option::is_some);
             values[..PADS].copy_from_slice(&pads);
@@ -700,11 +708,16 @@ impl State {
                         Some(counts) => c.take(now, base, counts),
                         None => c.peek(base),
                     });
+                    c.mouse_owns_right_stick()
                 }
-                None if first.is_none() => values[FALLBACK] = Some(fallback(&self.keys)),
-                None => {}
+                None if first.is_none() => {
+                    values[FALLBACK] = Some(fallback(&self.keys));
+                    false
+                }
+                None => false,
             }
-        }
+        };
+        set_mouse_owns_right_stick(mouse_owns_rs);
         for (index, value) in values.into_iter().enumerate() {
             self.update(devices, index, value.map(Value::Pad), now, events);
         }
@@ -911,8 +924,15 @@ static ENV_INVERT_Y: LazyLock<bool> =
     LazyLock::new(|| std::env::var_os("VICTORY_MOUSE_INVERT_Y").is_some_and(|v| v == "1"));
 static NATIVE_RAW_DX: AtomicI32 = AtomicI32::new(0);
 static NATIVE_RAW_DY: AtomicI32 = AtomicI32::new(0);
+/// Whether the mouse currently owns the virtual `GameInput` right stick (as
+/// opposed to a physical gamepad or keyboard `Right*` bindings).
+static MOUSE_OWNS_RIGHT_STICK: AtomicBool = AtomicBool::new(false);
 static BLEND_LATCH: LazyLock<Mutex<(usize, u64, i32, i32)>> =
     LazyLock::new(|| Mutex::new((0, 0, 0, 0)));
+/// If `look_pull_140e4e3d0` has not run for longer than this (e.g. during a
+/// car-hijacking minigame, cutscene, or radial wheel), discard stale raw deltas
+/// so returning to gameplay never whips the camera.
+const STALE_NATIVE_DELTA_US: u64 = 250_000;
 
 pub fn native_mouse_enabled() -> bool {
     *NATIVE_MOUSE_ON
@@ -927,6 +947,61 @@ pub fn native_mouse_active() -> bool {
     {
         false
     }
+}
+
+pub fn mouse_owns_right_stick() -> bool {
+    MOUSE_OWNS_RIGHT_STICK.load(Ordering::Relaxed)
+}
+
+fn set_mouse_owns_right_stick(owns: bool) {
+    MOUSE_OWNS_RIGHT_STICK.store(owns, Ordering::Relaxed);
+}
+
+/// Routes a relative raw-mouse delta `(dx, dy)` to the virtual right-stick
+/// mapper (`counts`, always) and—when native 1:1 mouse aiming is active outside
+/// the radial wheel—also to `NATIVE_RAW_DX` / `NATIVE_RAW_DY` for `mousehook`.
+fn route_raw_mouse_delta(
+    dx: i32,
+    dy: i32,
+    counts: &Counts,
+    native_active: bool,
+    radial_wheel: bool,
+) {
+    if native_active && radial_wheel {
+        NATIVE_RAW_DX.store(0, Ordering::Relaxed);
+        NATIVE_RAW_DY.store(0, Ordering::Relaxed);
+    }
+    if dx == 0 && dy == 0 {
+        return;
+    }
+    counts.add(i64::from(dx), i64::from(dy));
+    if native_active && !radial_wheel {
+        NATIVE_RAW_DX.fetch_add(dx, Ordering::Relaxed);
+        NATIVE_RAW_DY.fetch_add(dy, Ordering::Relaxed);
+    }
+}
+
+fn drain_native_delta_at(
+    block_addr: usize,
+    now_us: u64,
+    latch: &mut (usize, u64, i32, i32),
+) -> (i32, i32) {
+    let (last_block, last_us, last_dx, last_dy) = *latch;
+    if block_addr != 0
+        && last_block != 0
+        && block_addr != last_block
+        && now_us.saturating_sub(last_us) < 1_500
+    {
+        return (last_dx, last_dy);
+    }
+    let dx = NATIVE_RAW_DX.swap(0, Ordering::AcqRel);
+    let dy = NATIVE_RAW_DY.swap(0, Ordering::AcqRel);
+    if last_us != 0 && now_us.saturating_sub(last_us) > STALE_NATIVE_DELTA_US {
+        *latch = (block_addr, now_us, 0, 0);
+        return (0, 0);
+    }
+    *latch = (block_addr, now_us, dx, dy);
+    (dx, dy)
 }
 
 pub fn mouse_sensitivity() -> f32 {
@@ -963,20 +1038,8 @@ pub fn take_mouse_delta_for_block(block_addr: usize) -> (i32, i32) {
         NATIVE_RAW_DY.store(0, Ordering::Relaxed);
         return (0, 0);
     }
-    let now_us = now();
     let mut latch = lock(&BLEND_LATCH);
-    let (last_block, last_us, last_dx, last_dy) = *latch;
-    if block_addr != 0
-        && last_block != 0
-        && block_addr != last_block
-        && now_us.saturating_sub(last_us) < 1_500
-    {
-        return (last_dx, last_dy);
-    }
-    let dx = NATIVE_RAW_DX.swap(0, Ordering::AcqRel);
-    let dy = NATIVE_RAW_DY.swap(0, Ordering::AcqRel);
-    *latch = (block_addr, now_us, dx, dy);
-    (dx, dy)
+    drain_native_delta_at(block_addr, now(), &mut latch)
 }
 
 type This = *const Object;
@@ -2005,12 +2068,13 @@ mod host {
         // SAFETY: a mouse event, so the mouse member is the one written.
         let mouse = unsafe { raw.data.mouse };
         if mouse.usFlags & MOUSE_MOVE_ABSOLUTE == 0 {
-            if super::native_mouse_active() && !crate::mousehook::is_radial_wheel_active() {
-                super::NATIVE_RAW_DX.fetch_add(mouse.lLastX, Ordering::Relaxed);
-                super::NATIVE_RAW_DY.fetch_add(mouse.lLastY, Ordering::Relaxed);
-            } else {
-                counts.add(i64::from(mouse.lLastX), i64::from(mouse.lLastY));
-            }
+            super::route_raw_mouse_delta(
+                mouse.lLastX,
+                mouse.lLastY,
+                counts,
+                super::native_mouse_active(),
+                crate::mousehook::is_radial_wheel_active(),
+            );
         }
         // SAFETY: both members of the button union are plain integers.
         let buttons = unsafe { mouse.Anonymous.Anonymous };
@@ -3172,5 +3236,61 @@ mod tests {
         rumble(&hub.devices[FALLBACK], &[1.0; 4]);
         rumble(device, std::ptr::null());
         assert_eq!(host.lock().unwrap().rumble, [(2, 32767, 65535), (2, 0, 0)]);
+    }
+
+    #[test]
+    fn route_raw_mouse_delta_dual_feeds_counts_and_native_hook() {
+        let counts = Counts::default();
+        NATIVE_RAW_DX.store(0, Ordering::SeqCst);
+        NATIVE_RAW_DY.store(0, Ordering::SeqCst);
+
+        // Native aiming active outside radial wheel: feeds BOTH counts and native deltas.
+        route_raw_mouse_delta(-18, 7, &counts, true, false);
+        assert_eq!(counts.drain(), (-18, 7));
+        assert_eq!(NATIVE_RAW_DX.swap(0, Ordering::SeqCst), -18);
+        assert_eq!(NATIVE_RAW_DY.swap(0, Ordering::SeqCst), 7);
+
+        // Radial wheel active: feeds counts and clears any queued native camera deltas.
+        NATIVE_RAW_DX.store(42, Ordering::SeqCst);
+        NATIVE_RAW_DY.store(-13, Ordering::SeqCst);
+        route_raw_mouse_delta(9, -4, &counts, true, true);
+        assert_eq!(counts.drain(), (9, -4));
+        assert_eq!(NATIVE_RAW_DX.load(Ordering::SeqCst), 0);
+        assert_eq!(NATIVE_RAW_DY.load(Ordering::SeqCst), 0);
+
+        // Native aiming disabled: feeds only counts.
+        route_raw_mouse_delta(5, 6, &counts, false, false);
+        assert_eq!(counts.drain(), (5, 6));
+        assert_eq!(NATIVE_RAW_DX.load(Ordering::SeqCst), 0);
+        assert_eq!(NATIVE_RAW_DY.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn drain_native_delta_discards_stale_minigame_deltas_and_shares_blend() {
+        let mut latch = (0usize, 0u64, 0i32, 0i32);
+        NATIVE_RAW_DX.store(12, Ordering::SeqCst);
+        NATIVE_RAW_DY.store(-3, Ordering::SeqCst);
+
+        // First gameplay frame drains normally and shares with a second blending block within 1.5 ms.
+        assert_eq!(drain_native_delta_at(0x1000, 1_000_000, &mut latch), (12, -3));
+        assert_eq!(drain_native_delta_at(0x2000, 1_000_500, &mut latch), (12, -3));
+
+        // After > 250 ms without `look_pull` (e.g. car-hijacking minigame), stale motion is discarded.
+        NATIVE_RAW_DX.store(-4000, Ordering::SeqCst);
+        NATIVE_RAW_DY.store(1500, Ordering::SeqCst);
+        assert_eq!(
+            drain_native_delta_at(0x1000, 1_000_000 + STALE_NATIVE_DELTA_US + 1, &mut latch),
+            (0, 0)
+        );
+        assert_eq!(NATIVE_RAW_DX.load(Ordering::SeqCst), 0);
+        assert_eq!(NATIVE_RAW_DY.load(Ordering::SeqCst), 0);
+
+        // Subsequent normal frame immediately resumes 1:1 mouse aiming.
+        NATIVE_RAW_DX.store(8, Ordering::SeqCst);
+        NATIVE_RAW_DY.store(-2, Ordering::SeqCst);
+        assert_eq!(
+            drain_native_delta_at(0x1000, 1_000_000 + STALE_NATIVE_DELTA_US + 16_000, &mut latch),
+            (8, -2)
+        );
     }
 }

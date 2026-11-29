@@ -45,6 +45,14 @@ const FIRST_TAKE_US: u64 = 16_667;
 const MAX_TAKE_US: u64 = 1_000_000;
 /// Counts past a full stick wait at most this long (seconds of full stick).
 const CARRY_S: f64 = 0.1;
+/// When native 1:1 mouse aiming (`mousehook`) owns gameplay camera rotation,
+/// the virtual `GameInput` right stick only serves non-camera consumers (car
+/// hijacking bypass minigame, focus-on-nearby-locations break-contact which
+/// requires 150-200 ms of continuous >0.20 stick deflection without a zero
+/// frame, radial wheels, scripts). Bridging brief inter-packet zero-delta gaps
+/// for 80 ms keeps those consumers continuous while direction changes take
+/// effect immediately and gameplay cameras remain 0 ms 1:1 via `mousehook`.
+const NATIVE_STICK_HOLD_US: u64 = 80_000;
 /// A pad stick past this takes its stick back from the keyboard and mouse.
 /// Detection only: the pad's own value is passed on as it is.
 const PAD_TAKES_OVER: f32 = 0.2;
@@ -863,7 +871,7 @@ impl Counts {
     pub(super) fn add_wheel(&self, steps: i32) {
         self.wheel.fetch_add(steps, Ordering::Relaxed);
     }
-    fn drain(&self) -> (i64, i64) {
+    pub(super) fn drain(&self) -> (i64, i64) {
         (
             self.x.swap(0, Ordering::Relaxed),
             self.y.swap(0, Ordering::Relaxed),
@@ -908,12 +916,16 @@ struct Look {
     /// Counts not yet turned (y as Windows reports it: down positive).
     pending: (f64, f64),
     last_take: Option<u64>,
+    /// Timestamp of the last non-zero mouse look sample (used to bridge brief
+    /// inter-packet gaps on the virtual right stick when native mouse aiming
+    /// owns camera rotation).
+    last_motion: Option<u64>,
     value: (f32, f32),
     moved: bool,
 }
 
 impl Look {
-    fn take(&mut self, now: u64, (dx, dy): (i64, i64), s: &Settings) -> (f32, f32) {
+    fn take(&mut self, now: u64, (dx, dy): (i64, i64), s: &Settings, hold_us: u64) -> (f32, f32) {
         // Cancel opposing leftover carry immediately when direction reverses
         // so sharp counter-flicks never fight old momentum.
         if (self.pending.0 > 0.0 && dx < 0) || (self.pending.0 < 0.0 && dx > 0) {
@@ -939,6 +951,17 @@ impl Look {
         let mut uy = -self.pending.1 * f64::from(s.y_scale) / dt / full;
         let mut m = ux.hypot(uy);
         self.moved = m > 0.0;
+        if m == 0.0 {
+            if hold_us > 0
+                && let Some(last_motion) = self.last_motion
+                && now.saturating_sub(last_motion) < hold_us
+            {
+                return self.value;
+            }
+            self.value = (0.0, 0.0);
+            return self.value;
+        }
+        self.last_motion = Some(now);
         if m <= 1.0 {
             self.pending = (0.0, 0.0);
         } else {
@@ -956,12 +979,10 @@ impl Look {
             uy /= m;
             m = 1.0;
         }
-        if m > 0.0 {
-            let d = f64::from(s.deadzone);
-            let shaped = d + (1.0 - d) * m.powf(1.0 / f64::from(s.curve));
-            ux *= shaped / m;
-            uy *= shaped / m;
-        }
+        let d = f64::from(s.deadzone);
+        let shaped = d + (1.0 - d) * m.powf(1.0 / f64::from(s.curve));
+        ux *= shaped / m;
+        uy *= shaped / m;
         if s.invert_y {
             uy = -uy;
         }
@@ -1287,8 +1308,23 @@ impl Controls {
     /// The pad the title reads now: the mouse counts since its last read
     /// become the right stick, and what it has now seen is let go.
     pub(super) fn take(&mut self, now: u64, pad: Option<PadState>, counts: &Counts) -> PadState {
+        let hold_us = if super::gameinput::native_mouse_active() {
+            NATIVE_STICK_HOLD_US
+        } else {
+            0
+        };
+        self.take_with_hold(now, pad, counts, hold_us)
+    }
+
+    fn take_with_hold(
+        &mut self,
+        now: u64,
+        pad: Option<PadState>,
+        counts: &Counts,
+        hold_us: u64,
+    ) -> PadState {
         let before = self.look.last_take;
-        self.look.take(now, counts.drain(), &self.s);
+        self.look.take(now, counts.drain(), &self.s, hold_us);
         let state = self.merge(pad);
         if self.look.last_take != before {
             self.latched = 0;
@@ -1301,10 +1337,18 @@ impl Controls {
         state
     }
 
+    /// Whether the virtual right stick is currently mouse-driven (rather than
+    /// owned by a physical gamepad or keyboard `Right*` bindings).
+    pub(super) fn mouse_owns_right_stick(&self) -> bool {
+        self.right_owner == Owner::Kbm && !self.derived.right_moved
+    }
+
     fn merge(&mut self, pad: Option<PadState>) -> PadState {
         let kbm = self.kbm();
         let kbm_used = !self.held.is_empty() || self.look.moved || self.pulse != Pulse::Idle;
         let Some(pad) = pad else {
+            self.left_owner = Owner::Kbm;
+            self.right_owner = Owner::Kbm;
             self.used(kbm_used.then_some(Owner::Kbm));
             return kbm;
         };
@@ -1809,5 +1853,67 @@ mod tests {
         assert_eq!(reloaded.on_foot.outputs(b'J'), &[Output::Button(X)]);
         assert!(reloaded.on_foot.outputs(0x20).is_empty());
         assert!(reloaded.on_foot.outputs(b'Q').is_empty());
+    }
+
+    #[test]
+    fn native_stick_hold_bridges_gaps_and_yields_to_pad() {
+        let mut c = controls();
+        let counts = Counts::default();
+        c.take_with_hold(0, None, &counts, NATIVE_STICK_HOLD_US);
+
+        // Initial leftward sweep (e.g. car-hijack bypass or focus break-contact).
+        counts.add(-10, 0);
+        let p1 = c.take_with_hold(10_000, None, &counts, NATIVE_STICK_HOLD_US);
+        assert!((p1.right_x + 0.5).abs() < 1e-6, "got {}", p1.right_x);
+
+        // Zero-delta polling gap within 80 ms keeps the stick steadily deflected.
+        let p2 = c.take_with_hold(40_000, None, &counts, NATIVE_STICK_HOLD_US);
+        assert!((p2.right_x + 0.5).abs() < 1e-6, "got {}", p2.right_x);
+        assert!(!c.look.moved, "hold tail must not block gamepad takeover");
+
+        // Reversing direction overrides the hold immediately with 0 ms lag.
+        counts.add(10, 0);
+        let p3 = c.take_with_hold(50_000, None, &counts, NATIVE_STICK_HOLD_US);
+        assert!((p3.right_x - 0.5).abs() < 1e-6, "got {}", p3.right_x);
+
+        // Physical gamepad right stick takes over immediately during the hold tail.
+        let pad = PadState { right_x: -0.9, right_y: 0.25, ..Default::default() };
+        let p4 = c.take_with_hold(70_000, Some(pad), &counts, NATIVE_STICK_HOLD_US);
+        assert_eq!((p4.right_x, p4.right_y), (-0.9, 0.25));
+        assert!(!c.mouse_owns_right_stick());
+
+        // Once the hold window (>= 80 ms since last motion at t=50_000) expires
+        // without a gamepad, the virtual right stick returns cleanly to 0.
+        let p5 = c.take_with_hold(130_000, None, &counts, NATIVE_STICK_HOLD_US);
+        assert_eq!((p5.right_x, p5.right_y), (0.0, 0.0));
+        assert!(c.mouse_owns_right_stick());
+    }
+
+    #[test]
+    fn mouse_owns_right_stick_tracks_kbm_pad_and_right_keys() {
+        let mut s = linear();
+        s.on_foot.bind("L", &["RightRight"]).unwrap();
+        let mut c = Controls::new(s);
+        let counts = Counts::default();
+
+        // Pure KBM without keyboard Right* keys: mouse owns right stick.
+        c.take(10_000, None, &counts);
+        assert!(c.mouse_owns_right_stick());
+
+        // Holding a keyboard Right* key releases mouse ownership so stick delta passes through.
+        c.feed(&[vk("L")], &counts);
+        c.take(20_000, None, &counts);
+        assert!(!c.mouse_owns_right_stick());
+        c.feed(&[], &counts);
+        c.take(30_000, None, &counts);
+        assert!(c.mouse_owns_right_stick());
+
+        // Physical controller right stick claims ownership; mouse motion reclaims it.
+        let pad = PadState { right_x: 0.8, ..Default::default() };
+        c.take(40_000, Some(pad), &counts);
+        assert!(!c.mouse_owns_right_stick());
+        counts.add(10, 0);
+        c.take(50_000, Some(pad), &counts);
+        assert!(c.mouse_owns_right_stick());
     }
 }
