@@ -47,12 +47,14 @@ pub(crate) fn counts() -> (u64, u64) {
 /// `VICTORY_HDR_CLAMP=0`, `VICTORY_SAMPLED_MARKS=1` or `VICTORY_DEFRAG=0` still
 /// were. The other switches the translator reads are in the key another way or
 /// change no translation: the tests check each of them.
-const KEYED: [&str; 26] = [
+const KEYED: [&str; 31] = [
     "VICTORY_WAVE_WIDE",
     "VICTORY_WATER_VOLUME_PORTALS",
     "VICTORY_WAVE_DEEP_SKIPS",
     "VICTORY_WAVE_OWN_BITS",
     "VICTORY_WAVE_LOCAL",
+    "VICTORY_WAVE_WIDE_FALLBACK",
+    "VICTORY_WAVE_WIDE_FALLBACK_SKIP",
     "VICTORY_F16_NEAREST",
     "VICTORY_FILTER_3D",
     "VICTORY_HELPER_OWN",
@@ -64,6 +66,9 @@ const KEYED: [&str; 26] = [
     "VICTORY_BVH_BOUNDS",
     "VICTORY_BVH_MISS",
     "VICTORY_NAN_SCRUB",
+    "VICTORY_MEMORY_NEAR",
+    "VICTORY_MESH_LINK",
+    "VICTORY_QUAD_DIVERGENT",
     "VICTORY_THREAD_TICKET",
     "VICTORY_LDS_LOOP_ATOMICS",
     "VICTORY_LDS_BOUNDS",
@@ -166,14 +171,68 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
+    shader_variant(container, None)
+}
+
+pub(crate) enum MeshLink<'a> {
+    Pixel,
+    Mesh(Option<&'a [u8]>),
+}
+
+pub(crate) fn linked_shader(container: &[u8], link: MeshLink<'_>) -> Result<HostShader, String> {
+    shader_variant(container, Some(link))
+}
+
+/// The translation of a pixel shader container for draws under the
+/// console's sample mask (`victory_shader::emit::with_pixel_mask`), cached
+/// apart from its plain one.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn host_shader_masked(container: &[u8]) -> Result<HostShader, String> {
+    shader_variant_as(container, None, true)
+}
+
+fn shader_variant(container: &[u8], link: Option<MeshLink<'_>>) -> Result<HostShader, String> {
+    shader_variant_as(container, link, false)
+}
+
+fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool) -> Result<HostShader, String> {
+    use victory_shader::emit;
     // (The container's name as run logs give it, for the settings that name programs.)
     let translate = |c: &[u8]| {
         let hash = blake3::hash(c).to_hex();
-        victory_shader::emit::with_program(&hash[..16], || victory_shader::emit::translate(c))
-            .map_err(|e| e.to_string())
+        let run = || match &link {
+            None => emit::translate(c),
+            Some(MeshLink::Pixel) => emit::link_pixel(c),
+            Some(MeshLink::Mesh(pixel)) => emit::link_mesh(c, *pixel),
+        };
+        emit::with_program(&hash[..16], || if masked { emit::with_pixel_mask(run) } else { run() })
+        .map_err(|e| e.to_string())
     };
+    let mut key = build();
+    if let Some(link) = &link {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&key);
+        match link {
+            MeshLink::Pixel => {
+                hasher.update(b"linked pixel");
+            }
+            MeshLink::Mesh(pixel) => {
+                hasher.update(b"linked mesh");
+                if let Some(pixel) = pixel {
+                    hasher.update(pixel);
+                }
+            }
+        }
+        key = *hasher.finalize().as_bytes();
+    }
+    if masked {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&key);
+        hasher.update(b"pixel-mask");
+        key = *hasher.finalize().as_bytes();
+    }
     let shader = match CACHE.get() {
-        Some(cache) => cached(cache, &build(), container, translate),
+        Some(cache) => cached(cache, &key, container, translate),
         None => translate(container),
     }?;
     // Its static samplers into the list every process makes them from.
@@ -563,6 +622,8 @@ mod tests {
     /// made without it.
     #[test]
     fn every_switch_of_the_translator_is_in_the_key() {
+        // `loop_limit`, `group_sync`, `early_depth`, `shader_opt`, `bvh_no_hit` (which reads
+        // `VICTORY_BVH_BUILDER` too), and `host_settings` (`host_rdna`).
         const ELSEWHERE: &[&str] = &[
             "VICTORY_SHADER_LOOP_LIMIT",
             "VICTORY_GROUP_SYNC",
@@ -572,6 +633,9 @@ mod tests {
             "VICTORY_BVH_BUILDER",
             "VICTORY_RDNA_FLOAT",
         ];
+        // What it says or writes out beside a translation, the host it is told
+        // of (`host_settings` holds what it learns of it), where its tools are,
+        // and its tests'.
         const NOT_TRANSLATION: &[&str] = &[
             "VICTORY_WAVE_WHY",
             "VICTORY_DESC_WHY",
@@ -599,6 +663,7 @@ mod tests {
             .filter(|s| !KEYED.contains(s) && !ELSEWHERE.contains(s) && !NOT_TRANSLATION.contains(s))
             .collect();
         assert!(unkeyed.is_empty(), "switches the translator reads that the shader cache's key leaves out: {unkeyed:?}");
+        // And no name above is one the translator no longer reads.
         for name in KEYED.iter().chain(ELSEWHERE).chain(NOT_TRANSLATION) {
             assert!(read.contains(name), "{name} is not read by the translator any more");
         }

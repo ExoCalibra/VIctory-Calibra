@@ -846,6 +846,161 @@ pub(crate) fn save(now: bool) {
     }
 }
 
+/// The pipelines this run loaded from the library or stored in it, by
+/// name ([`compact`] keeps those).
+static LIVE: Mutex<Vec<(HSTRING, Later)>> = Mutex::new(Vec::new());
+/// The library was rebuilt at the end of the run ([`compact`]).
+static COMPACTED: AtomicBool = AtomicBool::new(false);
+
+fn note_live(name: &HSTRING, pso: &ID3D12PipelineState) {
+    if keep_bytes() != 0 {
+        LIVE.lock().unwrap_or_else(|e| e.into_inner()).push((name.clone(), Later(pso.clone())));
+    }
+}
+
+/// The library is rebuilt at the end of a title's run once it is larger
+/// than this (`VICTORY_LIBRARY_KEEP_MB`, 1024; 0: never, it grows as
+/// before). The host's library has no way to take a pipeline out, and
+/// every change of a translation stores its pipelines under new names
+/// beside the old ones: the library of an RTX run of 2026-11-28 held
+/// 80,703 pipelines in 4.78 GB, of which the run loaded 986.
+fn keep_bytes() -> u64 {
+    static BYTES: OnceLock<u64> = OnceLock::new();
+    *BYTES.get_or_init(|| {
+        std::env::var("VICTORY_LIBRARY_KEEP_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(1024) << 20
+    })
+}
+
+/// A run that used fewer pipelines than this (one that ended at the menu)
+/// leaves the library as it is: rebuilt from those, it would lose the
+/// world's. That RTX run used about 2,700.
+const COMPACT_LEAST: usize = 1000;
+
+/// Whether a library of `bytes`, at the end of a run that used `used`
+/// pipelines, is rebuilt from those alone.
+fn compacts(bytes: u64, used: usize, keep: u64) -> bool {
+    keep != 0 && bytes > keep && used >= COMPACT_LEAST
+}
+
+/// What [`rebuild`] put in the new library: pipelines kept, names that
+/// came again (a pipeline the title made twice is loaded twice), and
+/// pipelines the new library refused.
+#[derive(Debug, Default, PartialEq)]
+struct Rebuilt {
+    kept: usize,
+    again: usize,
+    refused: usize,
+}
+
+/// A new library holding `live` alone (each name once), and what it holds.
+fn rebuild(
+    device: &ID3D12Device1,
+    live: &[(HSTRING, Later)],
+) -> windows::core::Result<(ID3D12PipelineLibrary1, Rebuilt)> {
+    // SAFETY: an empty library reads no bytes.
+    let fresh: ID3D12PipelineLibrary1 = unsafe { device.CreatePipelineLibrary::<ID3D12PipelineLibrary>(&[])?.cast()? };
+    let mut seen = HashSet::new();
+    let mut rebuilt = Rebuilt::default();
+    for (name, Later(pso)) in live {
+        if !seen.insert(name.to_string()) {
+            rebuilt.again += 1;
+            continue;
+        }
+        // SAFETY: a live pipeline; a name stored twice is refused.
+        if unsafe { fresh.StorePipeline(PCWSTR(name.as_ptr()), pso) }.is_ok() {
+            rebuilt.kept += 1;
+        } else {
+            rebuilt.refused += 1;
+        }
+    }
+    Ok((fresh, rebuilt))
+}
+
+/// At the end of a title's run: a library grown past [`keep_bytes`] is
+/// written anew with the pipelines this run used alone, in place of the
+/// whole. The early list still names the title's other pipelines, so the
+/// next run starts them at their creation, as before; those no longer in
+/// the library are compiled then, which the driver's own cache on disk
+/// makes quick where it holds them (`victory warm` fills it).
+fn compact() {
+    let (Some(dir), Some(library), Some(host)) = (DIR.get(), library(), crate::host::host()) else {
+        return;
+    };
+    let Ok(device) = host.device.cast::<ID3D12Device1>() else { return };
+    let live = std::mem::take(&mut *LIVE.lock().unwrap_or_else(|e| e.into_inner()));
+    let _all = one_call();
+    let _alone = library.saving.write().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: a plain query.
+    let before = unsafe { library.library.GetSerializedSize() } as u64;
+    if !compacts(before, live.len(), keep_bytes()) {
+        if keep_bytes() != 0 && before > keep_bytes() {
+            tracing::info!(
+                bytes = before,
+                used = live.len(),
+                "host pipeline library not rebuilt: this run used too few pipelines"
+            );
+        }
+        return;
+    }
+    let _call = call("rebuild", "the whole library");
+    let written = rebuild(&device, &live).map_err(|e| std::io::Error::other(e.to_string())).and_then(|(fresh, rebuilt)| {
+        // SAFETY: a plain query.
+        let size = unsafe { fresh.GetSerializedSize() };
+        let tmp = dir.join(LIBRARY_FILE).with_extension("tmp");
+        if let Err(e) = serialise(&fresh, &tmp, size) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        replace_library(dir, &tmp)?;
+        Ok((rebuilt, size))
+    });
+    match written {
+        Ok((Rebuilt { kept, again, refused }, size)) => {
+            COMPACTED.store(true, Ordering::Relaxed);
+            library.added.store(0, Ordering::Relaxed);
+            SAVED.store(size as u64, Ordering::Relaxed);
+            tracing::info!(
+                before,
+                after = size,
+                kept,
+                again,
+                refused,
+                "host pipeline library rebuilt with the pipelines this run used (VICTORY_LIBRARY_KEEP_MB=0: never)"
+            );
+        }
+        Err(e) => tracing::warn!(error = %e, "host pipeline library not rebuilt; saved whole"),
+    }
+}
+
+/// At the end of a title's run: [`compact`], then [`save`] what is left.
+/// (Not for the tools that fill the library, `victory preload`: their few
+/// pipelines would take the place of the whole.)
+pub(crate) fn finish() {
+    compact();
+    save(true);
+}
+
+/// How long a save waits after the last one while a run goes on, for a
+/// library of `bytes`: 20 s up to 256 MB, and as much longer as it is
+/// larger (6 min at 4.78 GB), so that saves write at most about 13 MB a
+/// second on average. A save writes the whole library again, however few
+/// pipelines were added: at 4.78 GB (an RTX run of 2026-11-28) that was
+/// 4.78 GB of the file cache dirtied every 20 s while new pipelines came
+/// in, beside the title's own streaming. The save at the end of a run is
+/// not held back. `VICTORY_LIBRARY_SAVE_S=<seconds>`: that long whatever the size
+/// (20: as before).
+fn save_every(bytes: u64) -> std::time::Duration {
+    static ASKED: OnceLock<Option<u64>> = OnceLock::new();
+    let asked = *ASKED.get_or_init(|| std::env::var("VICTORY_LIBRARY_SAVE_S").ok().and_then(|v| v.trim().parse().ok()));
+    save_every_for(bytes, asked)
+}
+
+fn save_every_for(bytes: u64, asked: Option<u64>) -> std::time::Duration {
+    const BASE_S: u64 = 20;
+    const BASE_BYTES: u64 = 256 << 20;
+    std::time::Duration::from_secs(asked.unwrap_or_else(|| (BASE_S * bytes / BASE_BYTES).max(BASE_S)))
+}
+
 /// Writes the library's `size` serialised bytes to the file `tmp`: through
 /// a mapping of that file, so that the bytes are the file's pages and not
 /// 1.3 GB more of the process's own memory for the seconds a save takes;
@@ -989,152 +1144,6 @@ pub(crate) fn note_used(key: &str) {
     if set.len() < EARLY_MAX && set.insert(key.to_owned()) {
         USED_CHANGED.store(true, Ordering::Relaxed);
     }
-}
-
-/// The pipelines this run loaded from the library or stored in it, by
-/// name ([`compact`] keeps those).
-static LIVE: Mutex<Vec<(HSTRING, Later)>> = Mutex::new(Vec::new());
-/// The library was rebuilt at the end of the run ([`compact`]).
-static COMPACTED: AtomicBool = AtomicBool::new(false);
-
-fn note_live(name: &HSTRING, pso: &ID3D12PipelineState) {
-    if keep_bytes() != 0 {
-        LIVE.lock().unwrap_or_else(|e| e.into_inner()).push((name.clone(), Later(pso.clone())));
-    }
-}
-
-/// The library is rebuilt at the end of a title's run once it is larger
-/// than this (`VICTORY_LIBRARY_KEEP_MB`, 1024; 0: never, it grows as
-/// before). The host's library has no way to take a pipeline out, and
-/// every change of a translation stores its pipelines under new names
-/// beside the old ones: the library of an RTX run of 2026-11-28 held
-/// 80,703 pipelines in 4.78 GB, of which the run loaded 986.
-fn keep_bytes() -> u64 {
-    static BYTES: OnceLock<u64> = OnceLock::new();
-    *BYTES.get_or_init(|| {
-        std::env::var("VICTORY_LIBRARY_KEEP_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(1024) << 20
-    })
-}
-
-/// A run that used fewer pipelines than this (one that ended at the menu)
-/// leaves the library as it is: rebuilt from those, it would lose the
-/// world's. That RTX run used about 2,700.
-const COMPACT_LEAST: usize = 1000;
-
-/// Whether a library of `bytes`, at the end of a run that used `used`
-/// pipelines, is rebuilt from those alone.
-fn compacts(bytes: u64, used: usize, keep: u64) -> bool {
-    keep != 0 && bytes > keep && used >= COMPACT_LEAST
-}
-
-/// What [`rebuild`] put in the new library: pipelines kept, names that
-/// came again (a pipeline the title made twice is loaded twice), and
-/// pipelines the new library refused.
-#[derive(Debug, Default, PartialEq)]
-struct Rebuilt {
-    kept: usize,
-    again: usize,
-    refused: usize,
-}
-
-/// A new library holding `live` alone (each name once), and what it holds.
-fn rebuild(
-    device: &ID3D12Device1,
-    live: &[(HSTRING, Later)],
-) -> windows::core::Result<(ID3D12PipelineLibrary1, Rebuilt)> {
-    // SAFETY: an empty library reads no bytes.
-    let fresh: ID3D12PipelineLibrary1 = unsafe { device.CreatePipelineLibrary::<ID3D12PipelineLibrary>(&[])?.cast()? };
-    let mut seen = HashSet::new();
-    let mut rebuilt = Rebuilt::default();
-    for (name, Later(pso)) in live {
-        if !seen.insert(name.to_string()) {
-            rebuilt.again += 1;
-            continue;
-        }
-        // SAFETY: a live pipeline; a name stored twice is refused.
-        if unsafe { fresh.StorePipeline(PCWSTR(name.as_ptr()), pso) }.is_ok() {
-            rebuilt.kept += 1;
-        } else {
-            rebuilt.refused += 1;
-        }
-    }
-    Ok((fresh, rebuilt))
-}
-
-/// At the end of a title's run: a library grown past [`keep_bytes`] is
-/// written anew with the pipelines this run used alone, in place of the
-/// whole. The early list still names the title's other pipelines, so the
-/// next run starts them at their creation, as before; those no longer in
-/// the library are compiled then, which the driver's own cache on disk
-/// makes quick where it holds them (`victory warm` fills it).
-fn compact() {
-    let (Some(dir), Some(library), Some(host)) = (DIR.get(), library(), crate::host::host()) else {
-        return;
-    };
-    let Ok(device) = host.device.cast::<ID3D12Device1>() else { return };
-    let live = std::mem::take(&mut *LIVE.lock().unwrap_or_else(|e| e.into_inner()));
-    let _all = one_call();
-    let _alone = library.saving.write().unwrap_or_else(|e| e.into_inner());
-    // SAFETY: a plain query.
-    let before = unsafe { library.library.GetSerializedSize() } as u64;
-    if !compacts(before, live.len(), keep_bytes()) {
-        if keep_bytes() != 0 && before > keep_bytes() {
-            tracing::info!(
-                bytes = before,
-                used = live.len(),
-                "host pipeline library not rebuilt: this run used too few pipelines"
-            );
-        }
-        return;
-    }
-    let _call = call("rebuild", "the whole library");
-    let written = rebuild(&device, &live).map_err(|e| std::io::Error::other(e.to_string())).and_then(|(fresh, rebuilt)| {
-        // SAFETY: a plain query.
-        let size = unsafe { fresh.GetSerializedSize() };
-        let tmp = dir.join(LIBRARY_FILE).with_extension("tmp");
-        if let Err(e) = serialise(&fresh, &tmp, size) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e);
-        }
-        replace_library(dir, &tmp)?;
-        Ok((rebuilt, size))
-    });
-    match written {
-        Ok((Rebuilt { kept, again, refused }, size)) => {
-            COMPACTED.store(true, Ordering::Relaxed);
-            library.added.store(0, Ordering::Relaxed);
-            SAVED.store(size as u64, Ordering::Relaxed);
-            tracing::info!(
-                before,
-                after = size,
-                kept,
-                again,
-                refused,
-                "host pipeline library rebuilt with the pipelines this run used (VICTORY_LIBRARY_KEEP_MB=0: never)"
-            );
-        }
-        Err(e) => tracing::warn!(error = %e, "host pipeline library not rebuilt; saved whole"),
-    }
-}
-
-/// At the end of a title's run: [`compact`], then [`save`] what is left.
-/// (Not for the tools that fill the library, `victory preload`: their few
-/// pipelines would take the place of the whole.)
-pub(crate) fn finish() {
-    compact();
-    save(true);
-}
-
-fn save_every(bytes: u64) -> std::time::Duration {
-    static ASKED: OnceLock<Option<u64>> = OnceLock::new();
-    let asked = *ASKED.get_or_init(|| std::env::var("VICTORY_LIBRARY_SAVE_S").ok().and_then(|v| v.trim().parse().ok()));
-    save_every_for(bytes, asked)
-}
-
-fn save_every_for(bytes: u64, asked: Option<u64>) -> std::time::Duration {
-    const BASE_S: u64 = 20;
-    const BASE_BYTES: u64 = 256 << 20;
-    std::time::Duration::from_secs(asked.unwrap_or_else(|| (BASE_S * bytes / BASE_BYTES).max(BASE_S)))
 }
 
 #[cfg(test)]

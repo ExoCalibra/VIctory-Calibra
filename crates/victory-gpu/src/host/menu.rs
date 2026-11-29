@@ -148,6 +148,8 @@ const STAGES: &[(&str, &str)] = &[("2", "2"), ("1", "1"), ("0", "0 OFF")];
 /// The first value of each is what the launcher starts with.
 #[rustfmt::skip]
 const ITEMS: &[Item] = &[
+    // At the top: what holds the frame rate back, and what helps (panel.rs, `Advisor`; F4 — F2 is Controls).
+    Item { var: "VICTORY_ADVISOR", label: "WHAT LIMITS FPS (F4)", values: &[("0", "OFF"), ("1", "ON")], live: true },
     // The launcher's own choices.
     Item { var: "VICTORY_MENU_DLSS", label: "DLSS", values: &[("quality", "QUALITY"), ("balanced", "BALANCED"), ("performance", "PERFORMANCE"), ("ultraperformance", "ULTRA PERFORMANCE"), ("dlaa", "DLAA (NATIVE)"), ("off", "OFF")], live: false },
     Item { var: "VICTORY_MENU_FRAMEGEN", label: "FRAME GENERATION", values: &[("0", "OFF"), ("2", "2X"), ("3", "3X"), ("4", "4X"), ("5", "5X"), ("6", "6X (MOST)")], live: false },
@@ -174,7 +176,7 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_PROBE_NEUTRAL", label: "NEUTRAL PROBE LIGHT", values: &[("0.3", "ON"), ("0", "OFF")], live: false },
     Item { var: "VICTORY_AMBIENT_SPECULAR", label: "REFLECTION ESTIMATE", values: ON_UNSET, live: false },
     Item { var: "VICTORY_AMBIENT_AIR", label: "FOG CAP", values: &[("1.5", "1.5"), ("1", "1"), ("2", "2"), ("", "NONE")], live: false },
-    Item { var: "VICTORY_BVH_BUILDER", label: "RAY TRACING (SLOW, BROKEN)", values: UNSET_ON, live: false },
+    Item { var: "VICTORY_BVH_BUILDER", label: "RAY TRACING", values: UNSET_ON, live: false },
     // On unless "0": a file saved by an earlier version holds an empty value (its OFF) or "1",
     // and both start it on, so nobody keeps it off from before by accident (2026-11-27).
     Item { var: "VICTORY_WATER_LIGHT", label: "WATER LIGHT", values: &[("", "ON"), ("0", "OFF")], live: false },
@@ -669,6 +671,7 @@ impl Menu {
             "VICTORY_MENU_FRAMEGEN" => crate::streamline::set_framegen(value.parse().unwrap_or(0)),
             "VICTORY_FPS_LINE" => fps_line_on().store(value != "0", Ordering::Relaxed),
             "VICTORY_PANEL" => super::panel::shown().store(value == "1", Ordering::Relaxed),
+            "VICTORY_ADVISOR" => super::panel::advisor_shown().store(value == "1", Ordering::Relaxed),
             _ => {}
         }
     }
@@ -724,12 +727,25 @@ impl Menu {
     /// Starts the launcher again in a new console, a few seconds on, and ends this run.
     /// `preload`: the launcher makes every shader first (`VICTORY_PRELOAD=1`, for that start alone).
     fn restart(&mut self, preload: bool) {
-        let Some(play) = std::env::var_os("VICTORY_MENU_PLAY") else {
-            self.note = "SAVED. START THE LAUNCHER AGAIN YOURSELF".to_owned();
-            return;
+        self.restart_as(preload, false);
+    }
+
+    /// [`Menu::restart`]; `own_command`: without the launcher's line (a start of victory.exe by
+    /// hand), with the command this process was started with (a save import, which must not
+    /// leave the game running; the settings' restarts keep asking for the launcher).
+    fn restart_as(&mut self, preload: bool, own_command: bool) {
+        let quoted = |s: &std::ffi::OsStr| format!("'{}'", s.to_string_lossy().replace('\'', "''"));
+        let (play, args) = match std::env::var_os("VICTORY_MENU_PLAY") {
+            Some(play) => (play.to_string_lossy().replace('\'', "''"), get("VICTORY_MENU_ARGS")),
+            None => {
+                let Some(exe) = std::env::current_exe().ok().filter(|_| own_command) else {
+                    self.note = "SAVED. START THE LAUNCHER AGAIN YOURSELF".to_owned();
+                    return;
+                };
+                let args: Vec<String> = std::env::args_os().skip(1).map(|a| quoted(&a)).collect();
+                (exe.to_string_lossy().replace('\'', "''"), args.join(" "))
+            }
         };
-        let play = play.to_string_lossy().replace('\'', "''");
-        let args = get("VICTORY_MENU_ARGS");
         // The preload is asked by VICTORY_PRELOAD=1, which both launchers read (victory.exe's is
         // `--preload`, the script's `-Preload`: the script's flag given to victory.exe was refused,
         // and the window closed before it could be read, 2026-11-27). A launcher that fails keeps
@@ -848,10 +864,12 @@ impl Menu {
             return;
         }
         tracing::info!(name, "settings menu: save import staged; put in place at the next start");
-        if std::env::var_os("VICTORY_MENU_PLAY").is_some() {
-            self.restart(false);
-        } else {
-            self.note = "IMPORTED: CLOSE THE GAME AND START IT AGAIN".to_owned();
+        // At once, before an autosave of this run (the staged save replaces the live one at
+        // the start, so the import itself is safe either way). Back here only if it failed.
+        self.note.clear();
+        self.restart_as(false, true);
+        if !self.note.is_empty() {
+            self.note = "IMPORTED, BUT THE RESTART FAILED: CLOSE THE GAME NOW".to_owned();
         }
     }
 
