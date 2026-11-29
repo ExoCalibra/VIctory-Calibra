@@ -5498,6 +5498,18 @@ fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordere
         format.0 = linear as i32;
     }
     let view = format.as_ref().map_or(0, |f| f.0 as u32);
+    // A typed unordered view in a format the host cannot store to (e.g.
+    // B5G5R5A1_UNORM on NVIDIA) removes the device when made: keep null.
+    let typed = if view == 0 || !typeless { own } else { view };
+    if unordered
+        && !(view == 0 && typeless)
+        && buffer_format_support(DXGI_FORMAT(typed as i32)).0
+            & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0
+            == 0
+    {
+        once!(view = typed, own, "an unordered view in a format the host cannot store");
+        return false;
+    }
     if view == 0 {
         return !typeless;
     }

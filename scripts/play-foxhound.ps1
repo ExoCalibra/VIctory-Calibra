@@ -81,14 +81,14 @@ if ($menu.Contains('VICTORY_MENU_FRAMEGEN')) {
 if ($menu['VICTORY_MENU_FG_TYPE'] -in 'auto', 'dlss', 'fsr') { $FgType = $menu['VICTORY_MENU_FG_TYPE'] }
 if ($menu['VICTORY_MENU_FPS'] -match '^\d+$' -and [int]$menu['VICTORY_MENU_FPS'] -ge 1 -and [int]$menu['VICTORY_MENU_FPS'] -le 1000) { $fpsWanted = [int]$menu['VICTORY_MENU_FPS'] }
 $settings = @{
-    # Submission and copy machinery (wide chunking, coalesced joins & wait-spin cut CPU prep)
+    # Submission and copy machinery (wide chunking, coalesced joins, indirect merge & wait-spin cut CPU prep)
     VICTORY_THIN = '1'; VICTORY_JOIN_PARTS = '16'; VICTORY_JOIN_LISTS = '96'
     VICTORY_RELAY = '2'; VICTORY_RELAY_COPY = '1'; VICTORY_WIDE_BACK = '1'
-    VICTORY_CARD_REHASH_RUNS = '1'; VICTORY_JOIN_COPIES = '1'; VICTORY_CARD_STEPS = '1'
+    VICTORY_CARD_REHASH_RUNS = '1'; VICTORY_JOIN_COPIES = '1'; VICTORY_CARD_STEPS = '2'
     # Not VICTORY_CARD_AWAKE (a compute job kept running between submissions): slower in the game, 17.4 fps against
     # 19.0 on an RTX 4070 Ti SUPER, and it held a menu back (#771). -More @{VICTORY_CARD_AWAKE='1'} turns it on.
-    VICTORY_CARD_WINDOWS_MB = '384'; VICTORY_CARD_BUFFERS_MIN_KB = '256'; VICTORY_RESIDENCY_HIGH = '1'
-    VICTORY_INDIRECT_WINDOW = '1'; VICTORY_INDIRECT_BATCH = '2'; VICTORY_INDIRECT_MERGE = '0'
+    VICTORY_CARD_WINDOWS_MB = '768'; VICTORY_CARD_BUFFERS_MIN_KB = '64'; VICTORY_RESIDENCY_HIGH = '1'
+    VICTORY_INDIRECT_WINDOW = '1'; VICTORY_INDIRECT_BATCH = '2'; VICTORY_INDIRECT_MERGE = '1'
     VICTORY_UPLOAD_AHEAD = '1'; VICTORY_SHOW_AFTER = '1'; VICTORY_MAP_THREADS = '1'
     VICTORY_WIDE_CHUNK = '64'; VICTORY_ASK_FIRST = '1'; VICTORY_WAIT_SPIN = '250'
     VICTORY_TEXSPK_PASS_MS = '8'; VICTORY_HELPER_PRIORITY = '1'; VICTORY_SPARE_SCALE = '1'
@@ -98,16 +98,17 @@ $settings = @{
     VICTORY_WC_NO_BACK = '1'; VICTORY_WC_NO_BACK_MIN_KB = '1024'
     # The title's page-mapping copies kept without Windows views (no cutscene freezes at scene cuts)
     VICTORY_SOFT_VIEWS = 'copies'
-    # Textures: keep 12 GB VRAM safely below DXGI budget (no WDDM paging or refused card buffer copies!)
+    # Textures: keep 12 GB VRAM safely below DXGI budget while avoiding transient RT aliasing glitches (#1889/#1976/#2139)
+    VICTORY_ALIAS_TARGETS = '0'
     VICTORY_TEXTURE_POOL = '1'; VICTORY_RIPE_BLOCKS = '0'; VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_TEXTURE_CATCHUP = '0'
-    VICTORY_TEXTURE_STAGE_MS = '12'; VICTORY_LEVELS_ON_DEMAND = '0'; VICTORY_TEXTURE_ROOM_PERCENT = '72'
+    VICTORY_TEXTURE_STAGE_MS = '12'; VICTORY_LEVELS_ON_DEMAND = '0'; VICTORY_TEXTURE_ROOM_PERCENT = '76'
     VICTORY_PRELUDE_UPLOADS = '1'; VICTORY_SHOW_NEW_LATER = '1'; VICTORY_POOL_SMALL = '1'; VICTORY_TABLED_REREAD = '1'
     VICTORY_QUEUE_HOST_TEXTURES = '0'
-    # Descriptor heaps' records (fine dirty sync + 262K dynamic slots leaves 737,856 title bindless slots!)
-    VICTORY_HEAP_SYNC_FIRST = '1'; VICTORY_SYNC_IN_PLACE = '1'; VICTORY_SPANS_QUICK = '1'; VICTORY_SYNC_FINE = '1'
+    # Descriptor heaps' records (8-page batches = -5 ms vs SYNC_FINE=1; 262K dynamic slots = 737,856 title bindless slots)
+    VICTORY_HEAP_SYNC_FIRST = '1'; VICTORY_SYNC_IN_PLACE = '1'; VICTORY_SPANS_QUICK = '1'; VICTORY_SYNC_FINE = '0'
     VICTORY_HEAP_SYNC_AT_SUBMIT = '1'; VICTORY_DYNAMIC_SLOTS = '262144'
-    # Light without the title's ray tracing, plus skip dead BVH-only compute passes while BVH builder is off
-    VICTORY_AMBIENT = '0.8'; VICTORY_AMBIENT_AIR = '1.5'; VICTORY_AMBIENT_SPECULAR = '1'
+    # Light without the title's ray tracing, plus diffuse probe seam smoothing (#2138) and dead BVH pass skipping
+    VICTORY_AMBIENT = '0.8'; VICTORY_AMBIENT_AIR = '1.5'; VICTORY_AMBIENT_SPECULAR = '1'; VICTORY_AMBIENT_PROBE_EDGES = '1'
     VICTORY_RT_SKIP_DEAD = '1'; VICTORY_RT_SKIP_GATHER_COPY = '1'
     # Pixel programs keep the console's early depth test
     VICTORY_EARLY_DEPTH = '1'

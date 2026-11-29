@@ -164,6 +164,7 @@ struct Held {
     /// them alone.
     owners: u32,
     theirs: bool,
+    ever_owned: bool,
 }
 
 /// A packed structure the builder came to.
@@ -231,6 +232,7 @@ struct Stats {
     packed: u64,
     packed_bytes: u64,
     gone: u64,
+    reclaimed_tail: u64,
     /// Pages that came for an address in constants, a written view, another
     /// view, a structure named in upload memory.
     came: [u64; 4],
@@ -525,7 +527,7 @@ impl Memory {
 
     /// `page` is held at `at` in the arena that is `copy`.
     fn hold(&mut self, page: u64, at: usize, copy: usize) {
-        self.pages.insert(page, Held { at, copy, taken: 0, looked: u64::MAX, born: self.frame, owners: 0, theirs: false });
+        self.pages.insert(page, Held { at, copy, taken: 0, looked: u64::MAX, born: self.frame, owners: 0, theirs: false, ever_owned: false });
         self.order.push(page);
         fill(self.entry(page), copy, at as u64 - self.copies[copy].span().0);
     }
@@ -537,6 +539,7 @@ impl Memory {
         self.free.push((held.copy, held.at));
         // SAFETY: an entry of the directory, under the mutex.
         unsafe { self.entry(page).write_volatile(0) };
+        crate::watch::owner_wrote(self.entry(page) as usize, 8);
     }
 
     /// The packed structure at `address` is gone: the pages it alone had are
@@ -548,7 +551,6 @@ impl Memory {
             held.owners = held.owners.saturating_sub(1);
             if held.owners == 0 && held.theirs {
                 self.release(page);
-                crate::watch::owner_wrote(self.entry(page) as usize, 8);
             }
         }
         self.stats.gone += 1;
@@ -611,13 +613,21 @@ impl Memory {
         for _ in 0..self.order.len().div_ceil(SWEEP) {
             self.sweep = (self.sweep + 1) % self.order.len();
             let page = self.order[self.sweep];
-            if self.pages.contains_key(&page) {
-                self.bring(page, page + 1);
-            } else {
-                self.order.swap_remove(self.sweep);
-                if self.order.is_empty() {
-                    break;
+            if let Some(held) = self.pages.get(&page) {
+                // A shorter replacement retained the original slots during land(). At
+                // this sweep the replacement has taken ownership of the overlap. Only
+                // its predecessor's exclusive tail can be left with no owner.
+                if held.ever_owned && held.theirs && held.owners == 0 {
+                    self.release(page);
+                    self.stats.reclaimed_tail += 1;
+                } else {
+                    self.bring(page, page + 1);
+                    continue;
                 }
+            }
+            self.order.swap_remove(self.sweep);
+            if self.order.is_empty() {
+                break;
             }
         }
         for _ in 0..self.packed_order.len().div_ceil(SWEEP) {
@@ -776,6 +786,7 @@ impl Memory {
                     continue;
                 }
                 if let Some(held) = self.pages.get_mut(&page) {
+                    held.ever_owned = true;
                     held.owners += 1;
                     held.theirs |= new;
                 }
@@ -986,6 +997,9 @@ impl Memory {
             s.came[3],
             self.fault_held.len()
         );
+        if s.reclaimed_tail != 0 {
+            tracing::info!(pages = s.reclaimed_tail, "reclaimed unused packed structure tail pages");
+        }
         self.stats.from = Some((now, self.frame));
     }
 }
@@ -1609,6 +1623,46 @@ mod tests {
         assert_eq!(packed_len(header(0x8102_0007, 5)), None);
         assert_eq!(packed_len(header(0x8102_0006, 0)), None);
         assert_eq!(packed_len(header(0x8102_0006, 1 << 21)), None);
+    }
+
+    // Exercise the real arena free list and page directory, including shared and
+    // ordinary pages which must not be freed with the old structure's tail.
+    #[test]
+    fn sweep_reclaims_only_orphaned_packed_pages() {
+        let Some(mut m) = Memory::new() else {
+            assert!(std::env::var_os("VICTORY_REQUIRE_HW_GPU").is_none(), "D3D12 host required");
+            return;
+        };
+        assert!(m.another());
+        let first = 0x18000;
+        m.frame = 7;
+        let addr = first * PAGE + 256;
+        let mut slots = Vec::new();
+        for i in 0..5 {
+            let (n, at) = m.free.pop().unwrap();
+            m.hold(first + i, at, n);
+            slots.push((n, at));
+            let h = m.pages.get_mut(&(first + i)).unwrap();
+            h.theirs = i != 3;
+            h.ever_owned = i != 4;
+            h.owners = if i == 2 { 2 } else if i == 4 { 0 } else { 1 };
+            h.looked = m.frame; // no title reads in this ownership fixture
+        }
+        m.packed.insert(addr, Packed { header: 1, len: 3 * PAGE, frame: 7 });
+        m.replaced(addr);
+        // Publication of a smaller replacement reclaims the first page's ownership.
+        m.pages.get_mut(&first).unwrap().owners += 1;
+        let before = m.free.len();
+        for _ in 0..12 {
+            m.look_again();
+        }
+        assert_eq!(m.free.len(), before + 1);
+        assert_eq!(m.free.last(), Some(&slots[1]));
+        assert_eq!(m.copy_of(first + 1), None);
+        for i in [0usize, 2, 3, 4] {
+            assert_eq!(m.copy_of(first + i as u64), Some(slots[i].0));
+            assert_eq!(m.pages[&(first + i as u64)].at, slots[i].1);
+        }
     }
 
     #[test]

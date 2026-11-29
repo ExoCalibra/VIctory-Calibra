@@ -204,13 +204,15 @@ fn leave_out() -> &'static [String] {
 /// boats, along shores and under bridges, and take about 15 ms of the card a frame (RTX 5070,
 /// runs r_water1 and r_water3 of 2026-11-26: 25 fps with them, 30 without, the blocks gone;
 /// fxceless/victory-fork's README of 2026-11-27 names the same two programs and form). Left
-/// out there, the water has no light of its own depth (darker, bluer) and no blocks (#739);
-/// `VICTORY_WATER_LIGHT=1` (or WATER LIGHT in the F1 menu) runs them again.
+/// out there, the water has no light of its own depth (darker, bluer) and no blocks.
+/// foxhound 0.2.0-pre.3 fixed the blocks (64-lane programs on 32-lane waves:
+/// `VICTORY_LOOPS_WAVE`, `VICTORY_LDS_FIRST_INIT`), so they run now unless
+/// `VICTORY_WATER_LIGHT=0` (an empty value, an earlier version's saved OFF, runs them too).
 const WATER_LIGHT: [&str; 2] = ["5dc3b25986622949", "6f225b641c5b0708"];
 
 fn water_light_left_out(shaders: &[Arc<Shader>]) -> bool {
-    static ASKED: OnceLock<bool> = OnceLock::new();
-    !*ASKED.get_or_init(|| std::env::var_os("VICTORY_WATER_LIGHT").is_some_and(|v| v == "1"))
+    static OFF: OnceLock<bool> = OnceLock::new();
+    *OFF.get_or_init(|| std::env::var_os("VICTORY_WATER_LIGHT").is_some_and(|v| v == "0"))
         && victory_shader::emit::host_settings()[0] == 32
         && shaders.iter().any(|s| WATER_LIGHT.contains(&s.hash.as_str()))
 }
@@ -220,7 +222,7 @@ fn left_out(shaders: &[Arc<Shader>], dead_rt: DeadRtPolicy) -> Option<&'static s
         return Some("named in VICTORY_LEAVE_OUT, left out");
     }
     if water_light_left_out(shaders) {
-        return Some("the water's tiled light on a host of 32-lane waves (dark blocks; VICTORY_WATER_LIGHT=1 runs it), left out");
+        return Some("the water's tiled light on a host of 32-lane waves (VICTORY_WATER_LIGHT=0), left out");
     }
     static SKIP_RT_RESOLVE: OnceLock<bool> = OnceLock::new();
     let skip_rt = *SKIP_RT_RESOLVE.get_or_init(|| {
@@ -411,21 +413,20 @@ pub(crate) fn hashes(p: &Pending) -> String {
 /// Signalled whenever a worker has made a pipeline.
 static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
 
-/// Waiting allowed per title frame, over all threads, and whether an explicit
-/// `VICTORY_PIPELINE_WAIT_MS` override was supplied.
-fn wait_budget_cfg() -> (Duration, bool) {
-    static BUDGET: OnceLock<(Duration, bool)> = OnceLock::new();
+/// Waiting allowed per title frame, over all threads.
+fn wait_budget() -> Duration {
+    static BUDGET: OnceLock<Duration> = OnceLock::new();
     *BUDGET.get_or_init(|| {
-        let explicit = std::env::var("VICTORY_PIPELINE_WAIT_MS")
+        let millis = std::env::var("VICTORY_PIPELINE_WAIT_MS")
             .ok()
-            .and_then(|value| value.trim().parse::<u64>().ok());
-        let millis = explicit.unwrap_or(500);
-        tracing::info!(millis, explicit = explicit.is_some(), "host pipeline wait budget per frame");
-        (Duration::from_millis(millis), explicit.is_some())
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .unwrap_or(500);
+        tracing::info!(millis, "host pipeline wait budget per frame");
+        Duration::from_millis(millis)
     })
 }
 
-/// As [`wait_budget_cfg`], for passes over the screen (`VICTORY_SCREEN_WAIT_MS`,
+/// As [`wait_budget`], for passes over the screen (`VICTORY_SCREEN_WAIT_MS`,
 /// 10 s; 0: like the others). Below the title's 30 s watchdog.
 fn screen_budget() -> Duration {
     static BUDGET: OnceLock<Duration> = OnceLock::new();
@@ -765,16 +766,7 @@ fn shared_budget() -> bool {
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
     let screen = p.screen && screens_first();
-    let budget = if screen {
-        screen_budget()
-    } else {
-        let (base, explicit) = wait_budget_cfg();
-        if !explicit && frame >= 600 && p.graphics.is_some() {
-            base.min(Duration::from_millis(120))
-        } else {
-            base
-        }
-    };
+    let budget = if screen { screen_budget() } else { wait_budget() };
     if budget.is_zero() {
         return;
     }

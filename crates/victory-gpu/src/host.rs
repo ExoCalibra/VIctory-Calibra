@@ -10382,7 +10382,7 @@ impl Batch {
         );
         // Filter unchanged copies before cloning Arcs or calling GetWriteWatch
         // unless the batch is large (then workers split the check in chunks).
-        const FEW: usize = 1024;
+        const FEW: usize = 256;
         self.front = true;
         self.last_ahead = (0, 0, 0);
         let _flush = crate::timeline::span("refreshes of copies");
@@ -10610,7 +10610,7 @@ impl Batch {
         // from what the submission's asking found, before anything is asked
         // and any thread woken. (Thousands of them, the heap's buffer views
         // once a frame: on the threads, below.)
-        const FEW: usize = 1024;
+        const FEW: usize = 256;
         let light = crate::watch::light();
         if light && self.refreshes.len() <= FEW {
             let started = std::time::Instant::now();

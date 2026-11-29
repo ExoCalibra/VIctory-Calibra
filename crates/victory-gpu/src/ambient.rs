@@ -38,6 +38,10 @@
 //! `VICTORY_AMBIENT_ONCE=1`: one bounce of the title's own light, without the
 //! stand-in's light coming back to it ([`once`]).
 //!
+//! With `VICTORY_AMBIENT_PROBE_EDGES=1`, the untraced diffuse resolve also
+//! interpolates aligned probe steps on continuous depth planes. In a measured
+//! doorway this reduced the grid on the wood while retaining its sunlit band.
+//!
 //! The air of a room is lit by the same probes: without rays they hold the
 //! sky's light indoors too, a brown veil at sunset. `VICTORY_AMBIENT_AIR`
 //! bounds what the air scatters by a multiple of the light around.
@@ -233,6 +237,10 @@ const SOURCE: &str = r#"
 #define CELLS (CX * CY)
 #define PX 160
 #define PY 90
+// This pass shares the resolve's packed light texture and its RGB9E5 accessors.
+#ifdef PROBE_EDGES
+#define RAISE
+#endif
 cbuffer Set : register(b0) {
     float level; float constant; float strength; float radius;
     float near; float tan_y; uint width; uint height;
@@ -453,6 +461,84 @@ uint pack(float3 c) {
     uint3 m = min(uint3(c * scale + 0.5), 511u);
     return m.r | (m.g << 9) | (m.b << 18) | (uint(e) << 27);
 }
+#ifdef PROBE_EDGES
+// Each 16x16 group straddles two screen-probe boundaries. Its pixels are
+// disjoint from every other group's, including at the edges of the image.
+groupshared float3 probe_rgb[256];
+groupshared float probe_depth[256];
+groupshared int agreement[4];
+
+uint probe_index(uint axis, uint along, uint across) {
+    return axis == 0 ? across * 16 + along : along * 16 + across;
+}
+
+// A flat-sided radiance step with continuous device depth. A sloping
+// plane has affine device depth, so compare the step with its local slope.
+int probe_step(uint axis, uint across) {
+    uint l = probe_index(axis, 7, across), r = probe_index(axis, 8, across);
+    uint ll = probe_index(axis, 5, across), rr = probe_index(axis, 10, across);
+    float zl = probe_depth[l], zr = probe_depth[r];
+    float dz = zr - zl;
+    float slopeL = (zl - probe_depth[ll]) * 0.5;
+    float slopeR = (probe_depth[rr] - zr) * 0.5;
+    float slack = 0.002 * max(zl, zr);
+    bool samePlane = min(zl, zr) > 0 && max(abs(dz - slopeL), abs(dz - slopeR)) <= slack;
+    float yl = dot(probe_rgb[l], LUMA), yr = dot(probe_rgb[r], LUMA);
+    float step = yr - yl;
+    float drift = max(abs(yl - dot(probe_rgb[ll], LUMA)), abs(yr - dot(probe_rgb[rr], LUMA)));
+    bool sudden = abs(step) >= max(max(0.003, 0.24 * max(yl, yr)), 3.0 * drift);
+    return samePlane && sudden ? (step > 0 ? 1 : -1) : 0;
+}
+
+float3 join_probe_edge(uint axis, uint along, uint across, float3 colour) {
+    int sign = agreement[2 * axis + across / 8];
+    bool agreed = sign != 0 && probe_step(axis, across) == sign;
+    uint near = along < 8 ? 7 : 8;
+    uint inward = along < 8 ? 5 : 10;
+    float z = probe_depth[probe_index(axis, near, across)];
+    float zi = probe_depth[probe_index(axis, inward, across)];
+    float predicted = z + (zi - z) * abs(int(along) - int(near)) * 0.5;
+    float here = probe_depth[probe_index(axis, along, across)];
+    bool sameSurface = here > 0 && abs(here - predicted) <= 0.006 * max(z, here);
+    if (!agreed || !sameSurface) return colour;
+    float3 nearLight = probe_rgb[probe_index(axis, near, across)];
+    float3 farLight = probe_rgb[probe_index(axis, 15 - near, across)];
+    float edgeChange = dot(farLight - nearLight, LUMA);
+    float available = dot(farLight - colour, LUMA);
+    if (abs(available) < 1e-6 || edgeChange * available <= 0.0) return colour;
+    // Interpolate between measured colours. This bounds radiance even when
+    // the two axes meet on an uneven floor or a sunlit probe is unusually bright.
+    float weight = 0.5 * smoothstep(0.0, 1.0, 1.0 - abs(float(along) - 7.5) / 7.5);
+    return lerp(colour, farLight, saturate(weight * edgeChange / available));
+}
+
+[RootSignature(RS)]
+[numthreads(16, 16, 1)]
+void join_probes(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID, uint index : SV_GroupIndex) {
+    int2 p = int2(group.xy * 16 + local.xy) - 8;
+    bool valid = all(p >= 0) && all(p < int2(width, height));
+    uint original = valid ? light[p] : 0;
+    float3 colour = unpack(original);
+    probe_rgb[index] = colour;
+    probe_depth[index] = valid ? depth.Load(int3(p, 0)) : 0.0;
+    GroupMemoryBarrierWithGroupSync();
+    [unroll] for (uint axis = 0; axis < 2; axis++) {
+        if (index < 2) {
+            int sum = 0;
+            [unroll] for (uint k = 1; k <= 6; k++) sum += probe_step(axis, index * 8 + k);
+            agreement[2 * axis + index] = sum >= 5 ? 1 : (sum <= -5 ? -1 : 0);
+        }
+        GroupMemoryBarrierWithGroupSync();
+        colour = axis == 0 ? join_probe_edge(axis, local.x, local.y, colour)
+                           : join_probe_edge(axis, local.y, local.x, colour);
+        GroupMemoryBarrierWithGroupSync();
+        probe_rgb[index] = colour;
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (valid && any(colour != unpack(original))) light[p] = pack(colour);
+}
+#endif
+
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
 void raise(uint3 at : SV_DispatchThreadID) {
@@ -567,6 +653,7 @@ struct Pass {
     place: ID3D12PipelineState,
     gather: ID3D12PipelineState,
     raise: ID3D12PipelineState,
+    probe_edges: Option<ID3D12PipelineState>,
     air: ID3D12PipelineState,
     reflect: ID3D12PipelineState,
     /// `None`: it did not compile (the others stand all the same).
@@ -601,6 +688,11 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let place = pipeline("PLACE", s!("place"))?;
     let gather = pipeline("GATHER", s!("gather"))?;
     let raise = pipeline("RAISE", s!("raise"))?;
+    let prepare_edges = crate::asked_for!("VICTORY_AMBIENT_PROBE_EDGES");
+    #[cfg(feature = "diagnostics")]
+    let prepare_edges = prepare_edges || crate::ab::bit("VICTORY_AMBIENT_PROBE_EDGES").is_some();
+    let probe_edges = prepare_edges.then(|| pipeline("PROBE_EDGES", s!("join_probes")))
+        .and_then(|result| result.inspect_err(|error| tracing::warn!(%error, "diffuse probe edge pass unavailable")).ok());
     let air = pipeline("AIR", s!("clear_air"))?;
     let reflect = pipeline("REFLECT", s!("reflect_light"))?;
     let bound = pipeline("BOUND", s!("bound_light"))
@@ -614,6 +706,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         place,
         gather,
         raise,
+        probe_edges,
         air,
         reflect,
         bound,
@@ -1041,6 +1134,14 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                     GATHERED.store(true, Ordering::Relaxed);
                 }
                 run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                if let Some(edges) = &pass.probe_edges
+                    && constant == 0.0 && views.size == views.depth_size
+                    && crate::asked_for!("VICTORY_AMBIENT_PROBE_EDGES")
+                    && !crate::pipeline::builder_runs()
+                {
+                    let groups = |size: u32| (size + 8).div_ceil(16);
+                    run(edges, groups(views.size[0]), groups(views.size[1]), 1);
+                }
             }
             Role::Miss => {
                 // The points afresh, from this frame's depth: the diffuse
@@ -1306,6 +1407,8 @@ mod tests {
     /// The passes compile with the system's compiler and the host takes them.
     #[test]
     fn the_passes_build() {
+        let source = format!("#define PROBE_EDGES\n{SOURCE}");
+        crate::host::compile(&source, s!("join_probes"), s!("cs_5_1")).expect("probe edge shader");
         let Some(host) = host() else {
             return;
         };
