@@ -2129,11 +2129,13 @@ pub(crate) fn room_for_first_upload(memory: Option<[u64; 4]>, reserve: u64) -> b
         filled,
         counted,
         free_blocks,
-        // Only looked at over budget (issue #1496); a walk of every block's
-        // ranges under the pool's lock otherwise.
-        // ponytail: a scan per over-budget decision; keep a running widest in
-        // pool.rs if it shows in a profile.
-        if memory.is_some_and(|[budget, used, ..]| used >= budget) { crate::pool::texture_widest_free() } else { 0 },
+        // Looked at whenever a new 64 MiB pool block would reach or cross the
+        // card's budget (issue #1496 and 12 GiB near-budget overshoot).
+        if memory.is_some_and(|[budget, used, ..]| used.saturating_add(crate::pool::BLOCK) >= budget) {
+            crate::pool::texture_widest_free()
+        } else {
+            0
+        },
     );
     FIRST_UPLOAD_REASONS[why as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     why == FirstUpload::Allow
@@ -2221,8 +2223,14 @@ fn first_upload_decision(
     // over budget an upload must fit in a free range that exists now
     // (`widest_free`).
     let new_card_bytes = reserve.saturating_sub(free_blocks);
-    let needs_new_block = new_card_bytes > 0 || reserve > widest_free;
-    if needs_new_block && used.saturating_add(new_card_bytes) >= budget {
+    let near_or_over_budget = used.saturating_add(crate::pool::BLOCK) >= budget;
+    let needs_new_block = new_card_bytes > 0 || (near_or_over_budget && reserve > widest_free);
+    let card_charge = if near_or_over_budget && reserve > widest_free {
+        new_card_bytes.max(crate::pool::BLOCK.max(reserve))
+    } else {
+        new_card_bytes
+    };
+    if needs_new_block && used.saturating_add(card_charge) >= budget {
         return FirstUpload::WholeCard;
     }
     FirstUpload::Allow
@@ -2929,34 +2937,38 @@ pub(crate) fn let_go_idle() {
     // 8 GiB): a mapped, hot texture keeps the full cache.
     // (A flush also takes copies whose title memory is still mapped.)
     let host_idle = if flush != 0 { None } else { crate::residency::host_texture_idle_ms() };
-    let (idle_ms, most) = match host_idle {
-        Some(ms) => (ms, u64::MAX),
-        None => match memory {
-            // A flush takes every copy idle that long, whatever the line says.
-            _ if flush != 0 => (flush_idle_ms(flush).0, u64::MAX),
-            Some([budget, used, ..]) if keep => {
-                let used = used.saturating_sub(crate::pool::texture_room())
-                    + crate::shadow::card_room_kept()
-                    + targets_room_kept();
-                crate::host::vram_keep_below(budget, used, room_line(budget))
-            }
-            _ => (crate::host::vram_idle_ms(memory), u64::MAX),
-        },
+    let (vram_idle_ms, vram_most) = match memory {
+        // A flush takes every copy idle that long, whatever the line says.
+        _ if flush != 0 => (flush_idle_ms(flush).0, u64::MAX),
+        Some([budget, real_used, ..]) if keep => {
+            let counted = real_used.saturating_sub(crate::pool::texture_room())
+                + crate::shadow::card_room_kept()
+                + targets_room_kept();
+            let used = if real_used >= budget.saturating_sub(REAL_MARGIN) {
+                counted.max(real_used)
+            } else {
+                counted
+            };
+            crate::host::vram_keep_below(budget, used, room_line(budget))
+        }
+        _ => (crate::host::vram_idle_ms(memory), u64::MAX),
     };
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
+    let mut vram_bytes = 0u64;
     let mut unmapped_went = 0u64;
     let all = textures();
     let unmapped_now = drain_unmapped();
-    // With a limit, the longest idle first.
+    // With a VRAM limit, drain the longest idle copies first regardless of
+    // whether PC commit pressure (`host_idle`) is also active.
     let mut by_age: Vec<(u64, usize)> = Vec::new();
-    if most != u64::MAX {
+    if vram_most != u64::MAX {
         for &at in all.iter() {
             // SAFETY: as below.
             let r = unsafe { &*(at as *const Resource) };
             let used = r.host.used.load(Relaxed);
-            if used != 0 && fills(&r.desc) && crate::host::long_ago(used, idle_ms, IDLE_FRAMES) {
+            if used != 0 && fills(&r.desc) && crate::host::long_ago(used, vram_idle_ms, IDLE_FRAMES) {
                 by_age.push((used & 0xffff_ffff, at));
             }
         }
@@ -2969,9 +2981,9 @@ pub(crate) fn let_go_idle() {
     static FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     static WHOLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let whole = *WHOLE.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_some_and(|v| v == "whole"));
-    let part = if most != u64::MAX {
-        0
-    } else if flush != 0 || whole || (idle_ms < 60_000 && host_idle.is_none()) {
+    let part = if vram_most != u64::MAX {
+        if host_idle.is_some() { PART } else { 0 }
+    } else if flush != 0 || whole || (vram_idle_ms < 60_000 && host_idle.is_none()) {
         usize::MAX
     } else {
         PART
@@ -2979,13 +2991,20 @@ pub(crate) fn let_go_idle() {
     let from = if part == PART { FROM.load(Relaxed) } else { 0 };
     let mut looked = 0;
     let began = std::time::Instant::now();
-    for at in all.range(from..).take(part).copied().chain(by_age.iter().map(|&(_, at)| at)) {
-        if bytes >= most {
-            break;
+    let age_iter = by_age.iter().map(|&(_, at)| (true, at));
+    let part_iter = all.range(from..).take(part).copied().map(|at| (false, at));
+    for (from_age, at) in age_iter.chain(part_iter) {
+        if from_age && vram_bytes >= vram_most {
+            continue;
         }
-        looked += 1;
-        if part == PART {
-            FROM.store(if looked == PART { at + 1 } else { 0 }, Relaxed);
+        if !from_age {
+            if vram_bytes >= vram_most && host_idle.is_none() {
+                break;
+            }
+            looked += 1;
+            if part == PART {
+                FROM.store(if looked == PART { at + 1 } else { 0 }, Relaxed);
+            }
         }
         // SAFETY: a texture leaves the table before it is freed, under the
         // lock held here (`Drop for Resource`).
@@ -2997,25 +3016,36 @@ pub(crate) fn let_go_idle() {
         }
         let unmapped_recorded = r.host.placed.load(Relaxed)
             && overlap_any(r.data() as u64, footprint(&r.desc).map_or(0, |f| f.size), &unmapped_now);
-        let (gate_ms, gate_frames) = idle_gate(unmapped_recorded, idle_ms);
-        if !crate::host::long_ago(used, gate_ms, gate_frames) {
+        let (vram_gate_ms, vram_gate_frames) = idle_gate(unmapped_recorded, vram_idle_ms);
+        let vram_now = vram_bytes < vram_most && crate::host::long_ago(used, vram_gate_ms, vram_gate_frames);
+        let host_gates = host_idle.map(|ms| idle_gate(unmapped_recorded, ms));
+        let host_now = !vram_now
+            && host_gates.is_some_and(|(g_ms, g_frames)| {
+                r.host.placed.load(Relaxed) && crate::host::long_ago(used, g_ms, g_frames)
+            });
+        if !vram_now && !host_now {
             continue;
         }
-        if host_idle.is_some() && !r.host.placed.load(Relaxed) {
-            continue;
-        }
+        let mut by_host_pressure = false;
         let gone = {
             let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
-            let idle = made.as_ref().is_some_and(|(host, _)| {
-                crate::host::long_ago(r.host.used.load(Relaxed), gate_ms, gate_frames)
-                    && std::sync::Arc::strong_count(host) == 1
-                    && crate::host::references(&host.texture) == 1
-            });
+            let used_now = r.host.used.load(Relaxed);
+            let vram_idle = vram_now && crate::host::long_ago(used_now, vram_gate_ms, vram_gate_frames);
+            let host_only = !vram_idle
+                && host_gates.is_some_and(|(g_ms, g_frames)| {
+                    r.host.placed.load(Relaxed) && crate::host::long_ago(used_now, g_ms, g_frames)
+                });
+            let idle = (vram_idle || host_only)
+                && made.as_ref().is_some_and(|(host, _)| {
+                    std::sync::Arc::strong_count(host) == 1 && crate::host::references(&host.texture) == 1
+                });
             if idle {
-                // Prove the whole footprint absent, not just both ends. Keep
-                // the mapping stable through detachment, not through unstage.
-                let mapping = if host_idle.is_some() {
+                // Prove the whole footprint absent only when evicting solely
+                // for PC commit pressure; VRAM pressure evicts idle unreferenced
+                // copies even while title pages stay mapped.
+                let mapping = if host_only {
                     let Some(guard) = sweep_mapping::of(r) else { continue };
+                    by_host_pressure = true;
                     Some(guard)
                 } else {
                     None
@@ -3049,9 +3079,11 @@ pub(crate) fn let_go_idle() {
             if first.is_none() {
                 first = Some(at);
             }
-            if host_idle.is_some() {
+            if by_host_pressure {
                 HOST_PRESSURE[0].fetch_add(1, Relaxed);
                 HOST_PRESSURE[1].fetch_add(host.bytes, Relaxed);
+            } else {
+                vram_bytes += host.bytes;
             }
             crate::host::retire(host);
         }
@@ -3116,7 +3148,7 @@ pub(crate) fn let_go_idle() {
     SWEPT_US[2].fetch_max(began.elapsed().as_micros() as u64, Relaxed);
     // Memory stack by skornuta (skornuta/victory-memory-stack 57fb136,
     // GPL-3.0): `VICTORY_SLOT_EVICT=1`; without it, nothing.
-    let slot_idle_ms = if flush != 0 { flush_idle_ms(flush).1 } else { idle_ms };
+    let slot_idle_ms = if flush != 0 { flush_idle_ms(flush).1 } else { vram_idle_ms };
     let (slot_went, slot_bytes) = slot_evict(memory, slot_idle_ms, IDLE_FRAMES, flush);
     if flush == FLUSH_HARD {
         let (staged, staged_bytes) = crate::texture::let_go_staging(flush_idle_ms(flush).0);
@@ -3325,6 +3357,10 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
     if need == 0 {
         return (0, 0);
     }
+    static NEXT_UNTAGGED_SLOT_TRY_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if !forced && !crate::sampled::evict_on() && now_ms < NEXT_UNTAGGED_SLOT_TRY_MS.load(Relaxed) {
+        return (0, 0);
+    }
     // Not yet a frame `idle_ms` back: nothing is known idle by its slots.
     let Some(cutoff) = cutoff else {
         return (0, 0);
@@ -3377,6 +3413,9 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
         crate::sampled::COLD[2].store(bytes, Relaxed);
     }
     copies.retain(|&(at, ..)| slots.contains_key(&at));
+    if !forced && !crate::sampled::evict_on() && copies.is_empty() && kept == 0 && blocked > 0 {
+        NEXT_UNTAGGED_SLOT_TRY_MS.store(now_ms.saturating_add(30_000), Relaxed);
+    }
     let (mut n, mut bytes) = (0u64, 0u64);
     for at in oldest_covering(copies, need) {
         if !textures().contains(&at) {
@@ -6600,6 +6639,24 @@ float4 lit() : SV_Target { return 1.0; }
         );
         assert_eq!(
             super::first_upload_decision(memory, 0, true, false, 128, ceiling, budget, 0, 0),
+            super::FirstUpload::Allow
+        );
+    }
+
+    #[test]
+    fn near_budget_card_refuses_first_upload_that_needs_a_new_64mb_block() {
+        const MIB: u64 = 1 << 20;
+        let budget = 11_132 * MIB;
+        // 40 MiB below budget with 200 MiB fragmented across free pool ranges,
+        // none wider than 2 MiB: a 4 MiB upload would allocate a new 64 MiB
+        // block and cross `budget`, while a 1 MiB upload fits an existing hole.
+        let memory = Some([budget, budget - 40 * MIB, 0, 0]);
+        assert_eq!(
+            super::first_upload_decision(memory, 4 * MIB, false, false, 128, 1024 * MIB, 0, 200 * MIB, 2 * MIB),
+            super::FirstUpload::WholeCard
+        );
+        assert_eq!(
+            super::first_upload_decision(memory, MIB, false, false, 128, 1024 * MIB, 0, 200 * MIB, 2 * MIB),
             super::FirstUpload::Allow
         );
     }

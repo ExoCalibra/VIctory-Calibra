@@ -1818,7 +1818,7 @@ fn queue_batch_max() -> usize {
         std::env::var("VICTORY_QUEUE_BATCH_MAX")
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok())
-            .filter(|&n| n >= 1 && n <= 4096)
+            .filter(|n| (1..=4096).contains(n))
             .unwrap_or(64)
     })
 }
@@ -2742,6 +2742,12 @@ impl HostHeap {
         self.free.fetch_sub(n as u32, std::sync::atomic::Ordering::Relaxed);
         *next = ((first + n) % end) as u32;
         Some(self.count + first as u32)
+    }
+
+    /// Approximate count of free dynamic view slots currently available.
+    #[inline]
+    pub(crate) fn free_dynamic(&self) -> u32 {
+        self.free.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// The title slots this heap has host slots for; fewer than the title's

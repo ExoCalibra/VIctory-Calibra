@@ -59,6 +59,10 @@ pub(crate) struct Shadow {
     watched: AtomicU8,
     /// Lock-free mirror of `!pending.is_empty()` for common non-writing reads.
     has_pending: AtomicBool,
+    /// Packed `(ahead_seq << 32) | (whole << 31) | (rel_first << 15) | rel_last`
+    /// proving `[from, to)` clean under the current `JOURNAL` `ahead_seq`
+    /// without locking `copied`.
+    clean_stamp: AtomicU64,
     /// Ranges shaders of a submission not yet copied back may be writing:
     /// title memory there is older than the copy.
     pending: Mutex<Vec<(usize, usize)>>,
@@ -4075,6 +4079,7 @@ impl Shadow {
             }),
             watched: AtomicU8::new(0),
             has_pending: AtomicBool::new(false),
+            clean_stamp: AtomicU64::new(0),
             pending: Mutex::default(),
             flights: Mutex::default(),
             before: Mutex::default(),
@@ -4245,6 +4250,7 @@ impl Shadow {
         // lists).
         if self.card.is_some() {
             pending.push(range);
+            self.clean_stamp.store(0, Ordering::Release);
             self.has_pending.store(true, Ordering::Release);
             return;
         }
@@ -4270,6 +4276,7 @@ impl Shadow {
             parts = rest;
         }
         pending.push(range);
+        self.clean_stamp.store(0, Ordering::Release);
         self.has_pending.store(true, Ordering::Release);
         let taken: usize = parts.iter().map(|&(from, to)| to.saturating_sub(from)).sum();
         BACK_CLASS[usize::from(!self.window)].fetch_add(taken as u64, Ordering::Relaxed);
@@ -4560,7 +4567,11 @@ impl Shadow {
         } else {
             pending.retain(|r| !ranges.contains(r));
         }
-        self.has_pending.store(!pending.is_empty(), Ordering::Release);
+        let any_pending = !pending.is_empty();
+        if any_pending {
+            self.clean_stamp.store(0, Ordering::Release);
+        }
+        self.has_pending.store(any_pending, Ordering::Release);
         if !pending.is_empty() || self.card.is_some() {
             return;
         }
@@ -5007,17 +5018,61 @@ impl Shadow {
             return false;
         }
         // Around ranges shaders are writing the refresh asks gap by gap.
-        if self.has_pending.load(Ordering::Acquire)
+        let has_pending = self.has_pending.load(Ordering::Acquire);
+        if has_pending
             && self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from)
         {
             return false;
         }
+        let base = start / PAGE;
+        let rel_first = (from / PAGE).saturating_sub(base);
+        let rel_last = to.div_ceil(PAGE).saturating_sub(base);
+        let ahead_seq = if !has_pending {
+            journal.and_then(|j| j.ahead_seq_if_covered(from, to))
+        } else {
+            None
+        };
+        if let Some(seq) = ahead_seq {
+            let stamp = self.clean_stamp.load(Ordering::Acquire);
+            if (stamp >> 32) as u32 == seq {
+                let hit = if (stamp >> 31) & 1 != 0 {
+                    true
+                } else {
+                    let cached_first = ((stamp >> 15) & 0x7fff) as usize;
+                    let cached_last = (stamp & 0x7fff) as usize;
+                    rel_first >= cached_first && rel_last <= cached_last
+                };
+                if hit {
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        use crate::copystat::{C, add};
+                        add(C::Checked, (to - from) as u64);
+                        add(C::Unchanged, (to - from) as u64);
+                    }
+                    return true;
+                }
+            }
+        }
         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
         let ranged = copied.ranged(from, to);
         let same = match journal {
-            Some(j) => j.nothing_new(from, to, start / PAGE, &copied.pages, ranged),
-            None => crate::watch::nothing_new(from, to, start / PAGE, &copied.pages, ranged),
+            Some(j) => j.nothing_new(from, to, base, &copied.pages, ranged),
+            None => crate::watch::nothing_new(from, to, base, &copied.pages, ranged),
         };
+        if same
+            && let Some(seq) = ahead_seq
+            && let Some(j) = journal
+            && !self.has_pending.load(Ordering::Acquire)
+        {
+            if from == start && to == end {
+                self.clean_stamp.store((u64::from(seq) << 32) | (1 << 31), Ordering::Release);
+            } else if rel_last <= 0x7fff && (ranged == 0 || j.nothing_new(from, to, base, &copied.pages, 0)) {
+                self.clean_stamp.store(
+                    (u64::from(seq) << 32) | ((rel_first as u64) << 15) | (rel_last as u64),
+                    Ordering::Release,
+                );
+            }
+        }
         #[cfg(feature = "diagnostics")]
         if same {
             use crate::copystat::{C, add};
@@ -6011,6 +6066,7 @@ mod land_tests {
             return; // no host GPU
         };
         shadow.pending.lock().unwrap().push((title, title + LEN));
+        shadow.clean_stamp.store(0, Ordering::Release);
         shadow.has_pending.store(true, Ordering::Release);
         // SAFETY: committed, aligned; touched as atomics or by the landing's
         // stores of whole dwords.
@@ -6336,7 +6392,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         let (buffer, card) = match card_for(size) {
             Some(on_card) => {
                 crate::host::name(&on_card, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
-                tracing::info!(
+                tracing::debug!(
                     start = format_args!("{:#x}", key.0),
                     len,
                     "a buffer's host copy is in the card's memory"

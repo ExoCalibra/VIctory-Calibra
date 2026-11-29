@@ -205,6 +205,10 @@ struct Journal {
     /// from the journal, without another kernel call.
     ahead: Vec<(usize, usize)>,
     ahead_asked: u64,
+    /// Strictly monotonic stamp incremented on every `JOURNAL` write guard
+    /// (`journal_mut`); saturates at `u32::MAX` so lock-free `Shadow` stamps
+    /// never wrap or collide.
+    ahead_seq: u32,
     /// Highest `now` ever passed to [`Journal::note`]: a copy taken at or
     /// after this asking needs no `BTreeMap` lookup in `written`.
     last_note: u64,
@@ -225,6 +229,7 @@ static JOURNAL: RwLock<Journal> = RwLock::new(Journal {
     parts: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
     ahead: Vec::new(),
     ahead_asked: 0,
+    ahead_seq: 0,
     last_note: 0,
     kept: false,
 });
@@ -244,10 +249,13 @@ fn journal() -> std::sync::RwLockReadGuard<'static, Journal> {
 }
 
 fn journal_mut() -> std::sync::RwLockWriteGuard<'static, Journal> {
-    if let Ok(j) = JOURNAL.try_write() {
-        return j;
-    }
-    waited(2, || JOURNAL.write().unwrap_or_else(|e| e.into_inner()))
+    let mut j = if let Ok(j) = JOURNAL.try_write() {
+        j
+    } else {
+        waited(2, || JOURNAL.write().unwrap_or_else(|e| e.into_inner()))
+    };
+    j.ahead_seq = j.ahead_seq.saturating_add(1);
+    j
 }
 
 /// Since the last line: waits and nanoseconds of waiting, of all threads, for
@@ -1177,6 +1185,19 @@ pub(crate) fn read_journal() -> JournalRead {
 }
 
 impl JournalRead {
+    /// Returns the journal's monotonic stamp if `[start, end)` is covered by
+    /// the active `ask_ahead` / `ask_once` snapshot (`j.ahead`), or `None` if
+    /// uncovered or saturated.
+    #[inline]
+    pub(crate) fn ahead_seq_if_covered(&self, start: usize, end: usize) -> Option<u32> {
+        let j = &*self.0;
+        if j.ahead_seq == 0 || j.ahead_seq == u32::MAX {
+            return None;
+        }
+        let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+        covered_by(&j.ahead, first, last).then_some(j.ahead_seq)
+    }
+
     #[inline]
     pub(crate) fn nothing_new(&self, start: usize, end: usize, base: usize, copied: &[u64], ranged: u64) -> bool {
         let (first, last) = (start / PAGE, end.div_ceil(PAGE));
@@ -3755,6 +3776,7 @@ mod parts_tests {
             parts: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
             ahead: Vec::new(),
             ahead_asked: 0,
+            ahead_seq: 0,
             last_note: 0,
             kept: false,
         };

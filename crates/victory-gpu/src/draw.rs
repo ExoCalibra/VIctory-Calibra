@@ -631,6 +631,10 @@ pub(crate) struct State {
     /// The dynamic slots the list holds: title heap, host heap id, first,
     /// count; given back when the list has run, is reset or released.
     dynamic: Vec<(usize, u64, u32, u32)>,
+    /// Active per-list bump slab `(title_heap, host_id, next_slot, remaining)`
+    /// already recorded in `dynamic`, avoiding global `HostHeap::next` mutex
+    /// contention on small per-draw descriptor allocations.
+    dynamic_bump: Option<(usize, u64, u32, u32)>,
     /// Root SRVs bound as one-view tables in this list: (title heap, title
     /// address; 0 for none) → dynamic slot, and the host copy the slot
     /// shows: later draws of the list bring that one up to date, whatever
@@ -679,6 +683,7 @@ impl State {
         }
         crate::descriptor::release_dynamic_many(&self.dynamic, retire_resources);
         self.dynamic.clear();
+        self.dynamic_bump = None;
         self.fresh_tables.clear();
         self.recording = 0;
         self.root_srv_slots.clear();
@@ -1679,6 +1684,7 @@ impl State {
     pub(crate) fn reset(&mut self, pipeline: This) {
         crate::descriptor::release_dynamic_many(&self.dynamic, true);
         self.dynamic.clear();
+        self.dynamic_bump = None;
         self.pipeline = pipeline as usize;
         self.heaps = [0; 2];
         self.graphics.clear();
@@ -1713,6 +1719,38 @@ impl State {
         self.tables_gone = false;
         self.recording = 0;
         self.rebinds = [0; 2];
+    }
+
+    /// Carves small dynamic descriptor requests out of a per-list 128-slot
+    /// slab while the heap has ample headroom, falling back to `host.dynamic`
+    /// (and `settle_for_fence` retry) otherwise.
+    #[cfg(windows)]
+    fn alloc_dynamic(&mut self, heap_key: usize, host: &crate::descriptor::host::HostHeap, n: u32) -> Option<u32> {
+        const SLAB: u32 = 128;
+        let host_id = host.id();
+        if let Some((b_key, b_id, next, rem)) = self.dynamic_bump
+            && b_key == heap_key
+            && b_id == host_id
+            && rem >= n
+        {
+            self.dynamic_bump = if rem == n {
+                None
+            } else {
+                Some((b_key, b_id, next + n, rem - n))
+            };
+            return Some(next);
+        }
+        if n > 0 && n <= SLAB / 2 && host.free_dynamic() >= 8192 && let Some(base) = host.dynamic(SLAB) {
+            self.dynamic.push((heap_key, host_id, base, SLAB));
+            self.dynamic_bump = Some((heap_key, host_id, base + n, SLAB - n));
+            return Some(base);
+        }
+        let first = host.dynamic(n).or_else(|| {
+            crate::host::settle_for_fence();
+            host.dynamic(n)
+        })?;
+        self.dynamic.push((heap_key, host_id, first, n));
+        Some(first)
     }
 
     /// The title's topology; console-only ones become host lists (see
@@ -2697,14 +2735,10 @@ impl State {
             index
         } else {
             let shadow = address.and_then(|a| find(a).map(|s| (a, s)));
-            let Some(index) = host.dynamic(1).or_else(|| {
-                crate::host::settle_for_fence();
-                host.dynamic(1)
-            }) else {
+            let Some(index) = self.alloc_dynamic(key.0, host, 1) else {
                 once!("a root UAV found no free dynamic view slot: the draw is dropped");
                 return false;
             };
-            self.dynamic.push((key.0, host.id(), index, 1));
             if let Some((a, s)) = &shadow {
                 // SAFETY: a live buffer.
                 let base = unsafe { s.buffer.GetGPUVirtualAddress() };
@@ -2774,14 +2808,10 @@ impl State {
             index
         } else {
             let shadow = address.and_then(|a| crate::shadow::find(a, 1).map(|s| (a, s)));
-            let Some(index) = host.dynamic(1).or_else(|| {
-                crate::host::settle_for_fence();
-                host.dynamic(1)
-            }) else {
+            let Some(index) = self.alloc_dynamic(key.0, host, 1) else {
                 once!("a root SRV found no free dynamic view slot: the draw is dropped");
                 return false;
             };
-            self.dynamic.push((key.0, host.id(), index, 1));
             match &shadow {
                 Some((a, s)) => {
                     // SAFETY: a live buffer.
@@ -5231,18 +5261,14 @@ impl State {
                 made.push((slot, first * 32));
                 continue;
             }
-            let Some(first) = host.dynamic(n).or_else(|| {
-                crate::host::settle_for_fence();
-                host.dynamic(n)
-            }) else {
+            let heap_key = std::ptr::from_ref(heap) as usize;
+            let Some(first) = self.alloc_dynamic(heap_key, host, n) else {
                 // No room: the draw must not run with the title's own
                 // offsets (slots never made for it); `bind` drops it.
                 made.push((slot, u32::MAX));
                 continue;
             };
             self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
-            self.dynamic
-                .push((std::ptr::from_ref(heap) as usize, host.id(), first, n));
             // The title's own slots of this table: what the draw reads of
             // them it brings up to date here, in the dynamic slots.
             let title_first = heap.index(table).filter(|first| first + n <= host.count());

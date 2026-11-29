@@ -411,20 +411,21 @@ pub(crate) fn hashes(p: &Pending) -> String {
 /// Signalled whenever a worker has made a pipeline.
 static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
 
-/// Waiting allowed per title frame, over all threads.
-fn wait_budget() -> Duration {
-    static BUDGET: OnceLock<Duration> = OnceLock::new();
+/// Waiting allowed per title frame, over all threads, and whether an explicit
+/// `VICTORY_PIPELINE_WAIT_MS` override was supplied.
+fn wait_budget_cfg() -> (Duration, bool) {
+    static BUDGET: OnceLock<(Duration, bool)> = OnceLock::new();
     *BUDGET.get_or_init(|| {
-        let millis = std::env::var("VICTORY_PIPELINE_WAIT_MS")
+        let explicit = std::env::var("VICTORY_PIPELINE_WAIT_MS")
             .ok()
-            .and_then(|value| value.trim().parse::<u64>().ok())
-            .unwrap_or(500);
-        tracing::info!(millis, "host pipeline wait budget per frame");
-        Duration::from_millis(millis)
+            .and_then(|value| value.trim().parse::<u64>().ok());
+        let millis = explicit.unwrap_or(500);
+        tracing::info!(millis, explicit = explicit.is_some(), "host pipeline wait budget per frame");
+        (Duration::from_millis(millis), explicit.is_some())
     })
 }
 
-/// As [`wait_budget`], for passes over the screen (`VICTORY_SCREEN_WAIT_MS`,
+/// As [`wait_budget_cfg`], for passes over the screen (`VICTORY_SCREEN_WAIT_MS`,
 /// 10 s; 0: like the others). Below the title's 30 s watchdog.
 fn screen_budget() -> Duration {
     static BUDGET: OnceLock<Duration> = OnceLock::new();
@@ -764,7 +765,16 @@ fn shared_budget() -> bool {
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
     let screen = p.screen && screens_first();
-    let budget = if screen { screen_budget() } else { wait_budget() };
+    let budget = if screen {
+        screen_budget()
+    } else {
+        let (base, explicit) = wait_budget_cfg();
+        if !explicit && frame >= 600 && p.graphics.is_some() {
+            base.min(Duration::from_millis(120))
+        } else {
+            base
+        }
+    };
     if budget.is_zero() {
         return;
     }
