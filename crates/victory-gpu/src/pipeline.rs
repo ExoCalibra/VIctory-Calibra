@@ -541,6 +541,17 @@ pub(crate) fn shaders_any(this: This, f: impl Fn(&Shader) -> bool) -> bool {
     !this.is_null() && pipeline(this).shaders.iter().any(|s| f(s))
 }
 
+/// Why a draw or dispatch of title pipeline `this` that was dropped was:
+/// its pipeline left out on purpose (true) or without a host pipeline
+/// (false); `None`: it has one (what failed was binding). Never waits.
+#[cfg(windows)]
+pub(crate) fn host_missing(this: This) -> Option<bool> {
+    if this.is_null() {
+        return Some(false);
+    }
+    make::host_missing(&pipeline(this).host)
+}
+
 /// Host pipelines queued and not made yet.
 #[cfg(windows)]
 pub(crate) fn making() -> u64 {

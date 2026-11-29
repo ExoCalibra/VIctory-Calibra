@@ -20,6 +20,8 @@ use crate::resource::PAGEABLE_IIDS;
 
 #[cfg(windows)]
 pub(crate) mod thin;
+#[cfg(all(test, windows))]
+mod bench;
 
 const ALLOCATOR_IIDS: [Iid; 4] = [
     guid(
@@ -241,7 +243,9 @@ pub(crate) fn tables_done(lists: &[This]) {
         // SAFETY: the title passes our lists.
         let list = unsafe { &*this.cast::<List>() };
         if list.earlier.is_empty() {
-            list.state.lock().unwrap_or_else(|e| e.into_inner()).tables_done();
+            // An attached recording can still be submitted again. Preserve
+            // owners until the recycled slots are overwritten, as before.
+            list.state.lock().unwrap_or_else(|e| e.into_inner()).tables_done(false);
         }
     }
 }
@@ -289,7 +293,8 @@ impl Detached {
     /// Releases this list's dynamic descriptor slots once its GPU submission
     /// has completed, without waiting for the full `bury_lag` allocator delay.
     pub(crate) fn release_tables(&mut self) {
-        self._state.tables_done();
+        // The submitted host recording was taken from the title list.
+        self._state.tables_done(true);
     }
 }
 
@@ -2053,15 +2058,27 @@ mod state {
 }
 
 fn count_draw() {
-    DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    DRAWS_EVER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(windows)]
+    {
+        crate::counts::add(crate::counts::DRAWS, 1);
+        crate::counts::add(crate::counts::DRAWS_EVER, 1);
+    }
+    #[cfg(not(windows))]
+    {
+        DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        DRAWS_EVER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// Every draw recorded since the start (the warm-up start watches it).
+#[cfg(not(windows))]
 static DRAWS_EVER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Draws recorded since the start, any kind ([`take_counts`] empties its own count).
 pub(crate) fn draws_ever() -> u64 {
+    #[cfg(windows)]
+    return crate::counts::total(crate::counts::DRAWS_EVER);
+    #[cfg(not(windows))]
     DRAWS_EVER.load(std::sync::atomic::Ordering::Relaxed)
 }
 
@@ -2141,20 +2158,30 @@ pub(crate) fn take_indirect() -> u64 {
 }
 static INDIRECT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 fn count_dispatch() {
+    #[cfg(windows)]
+    crate::counts::add(crate::counts::DISPATCHES, 1);
+    #[cfg(not(windows))]
     DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 #[cfg(not(windows))]
 extern "system" fn dispatch(_: This) {
     count_dispatch();
 }
+#[cfg(not(windows))]
 static DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(not(windows))]
 static DISPATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Draws (any kind, mesh and indirect included) and compute dispatches
 /// recorded since the last call.
 pub(crate) fn take_counts() -> (u64, u64) {
-    use std::sync::atomic::Ordering::Relaxed;
-    (DRAWS.swap(0, Relaxed), DISPATCHES.swap(0, Relaxed))
+    #[cfg(windows)]
+    return (crate::counts::take(crate::counts::DRAWS), crate::counts::take(crate::counts::DISPATCHES));
+    #[cfg(not(windows))]
+    {
+        use std::sync::atomic::Ordering::Relaxed;
+        (DRAWS.swap(0, Relaxed), DISPATCHES.swap(0, Relaxed))
+    }
 }
 
 /// A GPU wait for a memory value: the list's commands after it run when

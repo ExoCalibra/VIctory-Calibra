@@ -354,7 +354,7 @@ pub(crate) fn probe(runs: &[&super::HostList]) -> Probe {
     let mut textures = Vec::new();
     for list in runs {
         let states = list.states.lock().unwrap_or_else(|e| e.into_inner());
-        for (key, (first, last, copy)) in states.iter() {
+        for (key, (first, last, copy)) in states.map.iter() {
             textures.push(*key);
             holds |= holds_of(*first, *last);
             if copy.state.load(Relaxed) & !COMPUTE_STATES != 0 {

@@ -171,7 +171,72 @@ struct Last {
     /// first checks, and after the hash found a change the guard had not
     /// seen ([`hot_textures`]). 0: not checked under the guard yet.
     hot_until: u64,
+    /// Linear planes the CPU writes ([`Staging::movie_plane`]): the digest of
+    /// the memory at the last asking ([`Staging::plane_unchanged`]), the frame
+    /// of that asking and what it found, how many askings in a row found it
+    /// changed, and the frame until which it is taken as changing unasked.
+    plane: Option<Digest>,
+    plane_frame: u64,
+    plane_same: bool,
+    plane_changes: u32,
+    plane_trust_until: u64,
 }
+
+impl Last {
+    /// Tracks whether a linear plane's memory changed since the last check.
+    ///
+    /// If the plane already changed earlier in `frame`, subsequent checks in the
+    /// same frame reuse `false` so every list uploads it. If the earlier check
+    /// in `frame` found it unchanged, re-sampling catches any mid-frame write
+    /// immediately rather than skipping a list on stale bytes. Four consecutive
+    /// changing checks enter a 30-frame video trust window.
+    ///
+    /// Ported from `readmet3xt-lab/foxhound` commit `4349ab56` (GPL-3.0-or-later).
+    fn plane_step(&mut self, frame: u64, sample: impl FnOnce() -> Digest) -> bool {
+        const VIDEO: u32 = 4;
+        const TRUST: u64 = 30;
+        if frame < self.plane_trust_until {
+            return false;
+        }
+        if self.plane.is_some() && self.plane_frame == frame && !self.plane_same {
+            return false;
+        }
+        let now = sample();
+        let same = self.plane == Some(now);
+        self.plane = Some(now);
+        self.plane_frame = frame;
+        self.plane_same = same;
+        if same {
+            self.plane_changes = 0;
+        } else {
+            self.plane_changes += 1;
+            if self.plane_changes >= VIDEO {
+                self.plane_changes = 0;
+                self.plane_trust_until = frame + TRUST;
+            }
+        }
+        same
+    }
+}
+
+/// Whether a linear plane the CPU writes is uploaded again only when its
+/// memory changed (`VICTORY_PLANE_SAME=0`: by every list that uses it, every
+/// frame, as before).
+///
+/// Ported from `readmet3xt-lab/foxhound` commit `4349ab56` (GPL-3.0-or-later).
+/// Every single-level linear R8 texture counts as such a plane, and each list
+/// that used one filled an upload buffer with all of it when submitted,
+/// changed or not (`readmet3xt-lab/foxhound` opt3-prof2: `fill_plane` took
+/// ~20% of submitting-thread samples and 19 ms / 25 MB per frame in a world
+/// cutscene with no video).
+fn plane_same() -> bool {
+    crate::toggled!("VICTORY_PLANE_SAME")
+}
+
+/// Since the start: uploads of linear CPU-written planes recorded, uploads
+/// skipped because memory had not changed, and skipped bytes.
+static PLANES: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 /// Frames a guarded texture is hashed at every check from its first check,
 /// and after the hash found a change the guard did not see.
@@ -339,17 +404,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     // The source's first use in the list records nothing (its prelude
     // brings it to the state); a use in another way since the last copy
     // shows as a change of state.
-    let before = list.transition(source, COPY_SOURCE).map(|(texture, before)| {
-        let state = crate::host::legal_state(texture, COPY_SOURCE);
-        let barrier = crate::host::transition(
-            texture,
-            D3D12_RESOURCE_STATES(before as i32),
-            D3D12_RESOURCE_STATES(state as i32),
-        );
-        // SAFETY: an open list and a live texture.
-        unsafe { list.list.ResourceBarrier(&[barrier]) };
-        before
-    });
+    let before = list.transition_and_record(source, COPY_SOURCE);
     if !first && before.is_none() {
         return true;
     }
@@ -921,6 +976,22 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         let footprint = staging.footprints[0].Footprint;
         let pitch = footprint.RowPitch as usize;
         let bytes = pitch * staging.rows[0] as usize;
+        // Its memory is what it was when a list last recorded its upload:
+        // the host copy already holds these bytes.
+        if plane_same() && staging.uploaded.load(Relaxed) && staging.plane_unchanged() {
+            let n = PLANES[1].fetch_add(1, Relaxed) + 1;
+            PLANES[2].fetch_add(bytes as u64, Relaxed);
+            if n == 1 || n.is_multiple_of(20_000) {
+                tracing::info!(
+                    left_out = n,
+                    mb = PLANES[2].load(Relaxed) >> 20,
+                    uploaded = PLANES[0].load(Relaxed),
+                    "linear planes the CPU writes: uploads left out as their memory had not changed (VICTORY_PLANE_SAME=0: all made)"
+                );
+            }
+            return;
+        }
+        PLANES[0].fetch_add(1, Relaxed);
         let plane = staging.clone();
         let Some(source) = list.plane_upload(bytes as u64, (at, len), move |dst| {
             fill_plane(&plane.layout, at, len, dst, bytes, pitch);
@@ -1268,15 +1339,33 @@ fn fill_plane(
     bytes: usize,
     pitch: usize,
 ) {
-    let _pin = crate::watch::title_memory_reading();
     // SAFETY: the list owns this full upload allocation until its GPU work completes.
     let out = unsafe { std::slice::from_raw_parts_mut(dst as *mut u8, bytes) };
     let mip = &layout.mips[0];
-    if mip.offset == 0
+    let straight = mip.offset == 0
         && mip.pitch as usize * layout.desc.element_bytes as usize == pitch
-        && bytes <= len
-        && crate::host::read_into(at as *const _, out)
-    {
+        && bytes <= len;
+    // First without the runtime's lock on its mappings: a read that has every
+    // page reads the plane's bytes safely, and one that misses a page fails and
+    // retries below with the mapping lock held. Avoids submitting-thread waits
+    // behind XMemMapPhysicalPages (`readmet3xt-lab/foxhound` commit `4349ab56`,
+    // GPL-3.0-or-later; opt8 tl.70: 19 waits, 4.9 ms/frame).
+    // `VICTORY_PLANE_PIN=1`: always take the lock first, as before.
+    if !crate::asked_for!("VICTORY_PLANE_PIN") {
+        let read = if straight {
+            crate::host::read_into(at as *const _, out)
+        } else {
+            with_read(len, |read| {
+                crate::host::read_into(at as *const _, read)
+                    && layout.detile(read, 0, 0, out, pitch, bytes).is_ok()
+            })
+        };
+        if read {
+            return;
+        }
+    }
+    let _pin = crate::watch::title_memory_reading();
+    if straight && crate::host::read_into(at as *const _, out) {
         return;
     }
     with_read(len, |read| {
@@ -1319,20 +1408,47 @@ pub(crate) fn zeros(list: &HostList, host: &crate::host::Host, texture: &ID3D12R
     let layers = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(d.DepthOrArraySize) };
     let count = u32::from(d.MipLevels) * layers;
     let mut footprints = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); count as usize];
+    let mut rows = vec![0u32; count as usize];
     let mut bytes = 0u64;
     // SAFETY: outputs for `count` subresources.
     unsafe {
-        host.device
-            .GetCopyableFootprints(&d, 0, count, 0, Some(footprints.as_mut_ptr()), None, None, Some(&mut bytes));
+        host.device.GetCopyableFootprints(
+            &d,
+            0,
+            count,
+            0,
+            Some(footprints.as_mut_ptr()),
+            Some(rows.as_mut_ptr()),
+            None,
+            Some(&mut bytes),
+        );
     }
     if bytes == 0 || bytes == u64::MAX {
         return;
     }
-    let Some((buffer, data)) = list.upload(host, bytes) else {
-        return;
+    let most = footprints
+        .iter()
+        .zip(&rows)
+        .map(|(f, &rows)| u64::from(f.Footprint.RowPitch) * u64::from(rows) * u64::from(f.Footprint.Depth))
+        .max()
+        .unwrap_or(0);
+    let buffer = match shared_zeros(host, most) {
+        Some(buffer) => {
+            // Each subresource reads the same zeros from the start.
+            for footprint in &mut footprints {
+                footprint.Offset = 0;
+            }
+            buffer
+        }
+        None => {
+            let Some((buffer, data)) = list.upload(host, bytes) else {
+                return;
+            };
+            // SAFETY: a mapped buffer of `bytes` bytes, just made.
+            unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
+            buffer
+        }
     };
-    // SAFETY: a mapped buffer of `bytes` bytes, just made.
-    unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
     for (i, footprint) in footprints.iter().enumerate() {
         let to = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
@@ -1341,7 +1457,8 @@ pub(crate) fn zeros(list: &HostList, host: &crate::host::Host, texture: &ID3D12R
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: i as u32 },
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {
-            // SAFETY: as above; the list holds the buffer until it is reset.
+            // SAFETY: as above; the list holds an upload buffer until it is
+            // reset, and the shared zeros are never let go.
             pResource: unsafe { std::mem::transmute_copy(&buffer) },
             Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *footprint },
@@ -1349,6 +1466,66 @@ pub(crate) fn zeros(list: &HostList, host: &crate::host::Host, texture: &ID3D12R
         // SAFETY: an open list; both locations name live resources.
         unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
     }
+}
+
+/// A buffer of at least `size` bytes of zeros in card memory, which every
+/// [`zeros`] copy reads and nothing writes; `None` past 256 MB or with
+/// `VICTORY_SHARED_ZEROS=0`. Before it each texture's zeros were an upload
+/// buffer of the whole texture (a level, for [`card_writes`]), made, waited
+/// resident and cleared while the list was recorded, and sent over the bus
+/// again. The buffer grows by powers of two; one outgrown stays, as a list
+/// recorded with it may not have run.
+fn shared_zeros(host: &crate::host::Host, size: u64) -> Option<ID3D12Resource> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_SHARED_ZEROS").is_none_or(|v| v != "0")) || size > 256 << 20 {
+        return None;
+    }
+    static ZEROS: Mutex<(Option<(ID3D12Resource, u64)>, Vec<ID3D12Resource>)> = Mutex::new((None, Vec::new()));
+    let mut zeros = ZEROS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((buffer, len)) = &zeros.0
+        && *len >= size
+    {
+        return Some(buffer.clone());
+    }
+    let len = size.next_power_of_two().max(4 << 20);
+    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: len,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        ..Default::default()
+    };
+    let mut buffer: Option<ID3D12Resource> = None;
+    // SAFETY: plain creation; memory made without CREATE_NOT_ZEROED holds zeros.
+    let made = unsafe {
+        host.device
+            .CreateCommittedResource(
+                &heap,
+                crate::host::not_resident(),
+                &desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut buffer,
+            )
+            .and_then(|()| crate::host::resident(&host.device, buffer.as_ref().ok_or_else(windows::core::Error::empty)?))
+    };
+    let buffer = match made {
+        Ok(()) => buffer?,
+        Err(e) => {
+            tracing::warn!(error = %e, len, "no buffer of zeros");
+            return None;
+        }
+    };
+    crate::host::name(&buffer, || format!("zeros {len:#x}"));
+    if let Some((outgrown, _)) = zeros.0.take() {
+        zeros.1.push(outgrown);
+    }
+    zeros.0 = Some((buffer.clone(), len));
+    Some(buffer)
 }
 
 /// Levels on demand (`crate::tiles`): the card itself is about to write
@@ -1394,14 +1571,18 @@ pub(crate) fn card_writes(list: &HostList, resource: This, texture: &ID3D12Resou
                 host.device
                     .GetCopyableFootprints(&d, level, 1, 0, Some(&mut footprint), None, None, Some(&mut bytes));
             }
-            let Some((buffer, data)) = list.upload(host, bytes) else {
+            let made = shared_zeros(host, bytes).or_else(|| {
+                let (buffer, data) = list.upload(host, bytes)?;
+                // SAFETY: a mapped buffer of `bytes` bytes, just made.
+                unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
+                Some(buffer)
+            });
+            let Some(buffer) = made else {
                 // (With the levels that share its tiles, if it is one of
                 // the small ones.)
                 unzeroed |= tiled.with_level(level);
                 continue;
             };
-            // SAFETY: a mapped buffer of `bytes` bytes, just made.
-            unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
             let to = D3D12_TEXTURE_COPY_LOCATION {
                 // SAFETY: a borrowed pointer the location never releases.
                 pResource: unsafe { std::mem::transmute_copy(texture) },
@@ -1409,7 +1590,7 @@ pub(crate) fn card_writes(list: &HostList, resource: This, texture: &ID3D12Resou
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: level },
             };
             let from = D3D12_TEXTURE_COPY_LOCATION {
-                // SAFETY: as above; the list holds the buffer until it is reset.
+                // SAFETY: as above; as in [`zeros`].
                 pResource: unsafe { std::mem::transmute_copy(&buffer) },
                 Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
@@ -1611,6 +1792,17 @@ impl Staging {
             }
         }
         false
+    }
+
+    /// Whether a linear plane's memory ([`Staging::movie_plane`]) matches the
+    /// digest from an earlier frame ([`plane_same`]).
+    fn plane_unchanged(&self) -> bool {
+        let frame = crate::frame::current();
+        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        last.plane_step(frame, || {
+            let (at, len) = self.memory();
+            with_title(at as *const u8, len, digest)
+        })
     }
 
     /// Returns the bytes of title memory read.
@@ -3005,5 +3197,52 @@ mod allocation_costs {
             timed("texture placed in 64 MB heaps", N, 1, &place);
             timed("texture placed in 64 MB heaps", N, 8, &place);
         }
+    }
+
+    #[test]
+    fn plane_step_skips_static_and_trusts_active_video() {
+        let mut last = super::Last::default();
+        let d = |seed: u8| super::digest(&[seed; 16]);
+        let samples = std::cell::Cell::new(0usize);
+        let mut step = |frame: u64, val: u8| {
+            last.plane_step(frame, || {
+                samples.set(samples.get() + 1);
+                d(val)
+            })
+        };
+
+        // First sample seeds baseline and triggers upload.
+        assert!(!step(1, 10));
+        assert_eq!(samples.get(), 1);
+        // Same frame after a change reuses cached false without re-hashing.
+        assert!(!step(1, 10));
+        assert_eq!(samples.get(), 1);
+        // Next frame with identical bytes skips upload; if still unchanged on
+        // a later call in the same frame it still skips, while a mid-frame
+        // write invalidates the skip immediately without a 1-frame delay.
+        assert!(step(2, 10));
+        assert!(step(2, 10));
+        assert_eq!(samples.get(), 3);
+        assert!(!step(2, 99));
+        assert_eq!(samples.get(), 4);
+        // Subsequent call in frame 2 after the mid-frame write reuses false.
+        assert!(!step(2, 99));
+        assert_eq!(samples.get(), 4);
+
+        // Four consecutive changing checks enter the 30-frame video trust window
+        // (1 change already counted on frame 2 above, plus 3 more below).
+        assert!(!step(3, 11)); // change 2
+        assert!(!step(4, 12)); // change 3
+        assert!(!step(5, 13)); // change 4 -> trust_until = 35
+        assert_eq!(samples.get(), 7);
+
+        // Inside the trust window [6..34], returns false without hashing.
+        assert!(!step(6, 13));
+        assert!(!step(34, 13));
+        assert_eq!(samples.get(), 7);
+
+        // At frame 35, trust expires and hashing resumes.
+        assert!(step(35, 13));
+        assert_eq!(samples.get(), 8);
     }
 }

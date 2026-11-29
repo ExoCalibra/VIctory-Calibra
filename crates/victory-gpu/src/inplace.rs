@@ -420,19 +420,21 @@ pub(crate) fn shown_elsewhere_in(spans: impl IntoIterator<Item = (usize, usize)>
     out
 }
 
-/// If `[start, start + len)` (rounded up to 64 KiB pages) is completely mapped
-/// from one physical `Section` and at least one of its pages is currently
-/// aliased at another virtual address (`shown.len() >= 2`), returns
-/// `(section_handle, section_bytes, page_indices)`.
+/// If `[start, start + len)` (with a 64 KiB-aligned `start`, rounded up to
+/// 64 KiB pages) is completely mapped from one physical `Section` and at least
+/// one of its pages is currently aliased at another virtual address
+/// (`shown.len() >= 2`), returns `(section_handle, section_bytes, page_indices)`.
+/// Sub-64 KiB start addresses are rejected so disjoint allocations never share
+/// tile 0.
 pub(crate) fn aliased_section_pages(start: usize, len: usize) -> Option<(usize, u64, Vec<u32>)> {
-    if len == 0 {
+    if len == 0 || !start.is_multiple_of(K64) {
         return None;
     }
     let v = views();
     if v.pages_twice == 0 {
         return None;
     }
-    let page_start = start & !(K64 - 1);
+    let page_start = start;
     let page_end = start.checked_add(len)?.next_multiple_of(K64);
     let count = (page_end - page_start) / K64;
     let mut pages = Vec::with_capacity(count);
@@ -1575,5 +1577,23 @@ pub(crate) mod tests {
             views_gone(view as usize, 3 * K64);
             mem::VirtualFree(base as *mut c_void, 0, mem::MEM_RELEASE);
         }
+    }
+
+    #[test]
+    fn aliased_section_pages_requires_64kb_start_alignment() {
+        const SECTION: usize = 0x91a5;
+        let view_a = 0x7ff9_0000_0000_usize;
+        let view_b = 0x7ff9_0010_0000_usize;
+        title_memory_section(SECTION, (8 * K64) as u64, true);
+        title_memory_view(view_a, 4 * K64, SECTION, 0);
+        title_memory_view(view_b, 4 * K64, SECTION, 0);
+
+        assert_eq!(aliased_section_pages(view_a, 2 * K64), Some((SECTION, (8 * K64) as u64, vec![0, 1])));
+        assert_eq!(aliased_section_pages(view_a + 4096, K64), None);
+        assert_eq!(aliased_section_pages(view_a + K64 / 2, K64), None);
+
+        views_gone(view_a, 4 * K64);
+        views_gone(view_b, 4 * K64);
+        title_memory_section_gone(SECTION);
     }
 }

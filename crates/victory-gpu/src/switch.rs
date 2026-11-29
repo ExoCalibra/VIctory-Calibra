@@ -34,12 +34,50 @@ macro_rules! toggled {
                 Err(bit) => $crate::ab::on(*bit),
             }
         }
-        #[cfg(not(feature = "diagnostics"))]
+        // (Tests: as with `VICTORY_AB`, by `VICTORY_BENCH_AB` and
+        // `crate::switch::bench_bits`.)
+        #[cfg(all(not(feature = "diagnostics"), test))]
+        {
+            static BIT: std::sync::OnceLock<Result<bool, u32>> = std::sync::OnceLock::new();
+            match BIT.get_or_init(|| match $crate::switch::bench_bit($name) {
+                Some(bit) => Err(bit),
+                None => Ok(std::env::var_os($name).is_none_or(|v| v != "0")),
+            }) {
+                Ok(on) => *on,
+                Err(bit) => $crate::switch::bench_on(*bit),
+            }
+        }
+        #[cfg(all(not(feature = "diagnostics"), not(test)))]
         {
             static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             *ON.get_or_init(|| std::env::var_os($name).is_none_or(|v| v != "0"))
         }
     }};
+}
+
+/// Benches: the switches of [`toggled!`] that `VICTORY_BENCH_AB` names
+/// (separated by commas, at most 32) go by [`set_bench_bits`] instead of
+/// their variables, so that one run measures both sides frame by frame.
+/// (Builds with diagnostics have `VICTORY_AB` instead.)
+#[cfg(all(windows, test, not(feature = "diagnostics")))]
+pub(crate) fn bench_bit(name: &str) -> Option<u32> {
+    let names = std::env::var("VICTORY_BENCH_AB").ok()?;
+    names.split(',').map(str::trim).position(|n| n == name).map(|i| i as u32).filter(|&i| i < 32)
+}
+
+#[cfg(all(windows, test))]
+static BENCH_BITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Whether the switch of that number (in `VICTORY_BENCH_AB`) is on now.
+#[cfg(all(windows, test, not(feature = "diagnostics")))]
+pub(crate) fn bench_on(bit: u32) -> bool {
+    BENCH_BITS.load(std::sync::atomic::Ordering::Relaxed) >> bit & 1 != 0
+}
+
+/// The switches `VICTORY_BENCH_AB` names that are on from now on, a bit each.
+#[cfg(all(windows, test))]
+pub(crate) fn set_bench_bits(bits: u32) {
+    BENCH_BITS.store(bits, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// A switch that is off unless its variable is `1`, read once; with

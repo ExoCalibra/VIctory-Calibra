@@ -224,7 +224,10 @@ fn default_card_limits_mb(local_vram_budget: Option<u64>) -> (u64, u64) {
     const TWELVE_GIB_MB: u64 = 12 * 1024;
     const TWENTY_GIB_MB: u64 = 20 * 1024;
     if budget_mb <= TWELVE_GIB_MB {
-        (16, (budget_mb * 18 / 100).clamp(512, 2048))
+        // Half a MiB, not sixteen: the copies between half a MiB and sixteen
+        // are most of what the CPU searches for shader writes; the floor in
+        // `resolve_card_limits` clamps 0 to 512 KiB (#641).
+        (0, (budget_mb * 18 / 100).clamp(512, 2048))
     } else if budget_mb < TWENTY_GIB_MB {
         (4, 2048)
     } else {
@@ -242,7 +245,10 @@ fn resolve_card_limits(
 ) -> (u64, u64) {
     const MIB: u64 = 1 << 20;
     let (default_min_mb, default_max_mb) = default_card_limits_mb(local_vram_budget);
-    let min_bytes = min_mb_override.unwrap_or(default_min_mb).saturating_mul(MIB).max(MIB);
+    let min_bytes = min_mb_override
+        .unwrap_or(default_min_mb)
+        .saturating_mul(MIB)
+        .max(512 << 10);
     let max_bytes = max_mb_override.unwrap_or(default_max_mb).saturating_mul(MIB);
     (min_bytes, max_bytes)
 }
@@ -555,13 +561,33 @@ static ARENA_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
 /// Bytes alive of arenas whose card side is in the PC's memory instead.
 static ARENA_SPILLED_BYTES: AtomicU64 = AtomicU64::new(0);
 
-/// The most [`ARENA_CARD_BYTES`] may come to: 4 GiB unless `VICTORY_MEMORY_CARD_MB` says otherwise.
+/// The most [`ARENA_CARD_BYTES`] may come to (`VICTORY_MEMORY_CARD_MB`; not
+/// given: on a card of 12 GiB or less, the windows' share — 9 % of the
+/// budget, at most 1024 MiB —; on a bigger card, 4 GiB). The flat 4 GiB
+/// filled an 8 GiB card beside the texture line: the arenas leave the
+/// texture queue's room, so the card ran out whole and a world entry died
+/// of one 6 MiB shared buffer that no longer fit (0x8007000E, four runs of
+/// four on main 568c5e5; #1962). Past the most the arenas spill to the
+/// PC's memory, as they all did before the card took them.
 fn arena_card_most() -> u64 {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MOST.get_or_init(|| {
-        let mb = std::env::var("VICTORY_MEMORY_CARD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
-        mb.unwrap_or(4096) << 20
+        let asked = std::env::var("VICTORY_MEMORY_CARD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
+        let budget = || crate::host::host().and_then(|h| h.video_memory()).map(|[budget, ..]| budget);
+        arena_card_default_mb(asked, budget()) << 20
     })
+}
+
+/// The default of [`arena_card_most`], in MiB, of what was asked and the
+/// card's budget in bytes, as [`default_window_card_mb`] takes them.
+fn arena_card_default_mb(asked: Option<u64>, budget: Option<u64>) -> u64 {
+    match asked {
+        Some(mb) => mb,
+        None => match budget.map(|b| b >> 20) {
+            Some(mb) if mb <= 12 * 1024 => (mb * 9 / 100).min(1024),
+            _ => 4096,
+        },
+    }
 }
 
 /// `(on the card, in the PC's memory, at most on the card)`, in bytes, of the arenas alive.
@@ -3081,6 +3107,81 @@ unsafe fn word_runs_avx2(title: &[u8], held: &[u8]) -> Vec<(usize, usize)> {
     runs
 }
 
+/// Fused single-pass [`word_runs`] + in-place update of `held` from `title`:
+/// writes each differing 32-byte AVX2 chunk into `held` during the compare
+/// pass itself, avoiding a second pass and tens of thousands of tiny
+/// `copy_from_slice` calls per frame.
+fn word_runs_and_update(at: usize, title: &[u8], held: &mut [u8]) -> Vec<(usize, usize)> {
+    #[cfg(target_arch = "x86_64")]
+    if at.is_multiple_of(4) && title.len().is_multiple_of(4) && title.len() == held.len() && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: the processor has AVX2, and the lengths are the same.
+        return unsafe { word_runs_and_update_avx2(title, held) };
+    }
+    let runs = dword_runs(at, title, held, 0);
+    for &(a, len) in &runs {
+        held[a..a + len].copy_from_slice(&title[a..a + len]);
+    }
+    runs
+}
+
+/// # Safety
+/// AVX2, and two slices of one length, whole words.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn word_runs_and_update_avx2(title: &[u8], held: &mut [u8]) -> Vec<(usize, usize)> {
+    use std::arch::x86_64::*;
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut push = |from: usize, len: usize| match runs.last_mut() {
+        Some((a, n)) if *a + *n == from => *n += len,
+        _ => {
+            if runs.is_empty() {
+                runs.reserve(128);
+            }
+            runs.push((from, len));
+        }
+    };
+    let n = title.len();
+    let mut i = 0;
+    while i + 256 <= n {
+        let mut differ = 0u64;
+        for k in 0..8 {
+            // SAFETY: inside both slices (`i + 256 <= n`).
+            let mask = unsafe {
+                let tv = _mm256_loadu_si256(title.as_ptr().add(i + 32 * k).cast());
+                let hp = held.as_mut_ptr().add(i + 32 * k).cast();
+                let hv = _mm256_loadu_si256(hp);
+                let same = _mm256_cmpeq_epi32(tv, hv);
+                let m = !_mm256_movemask_ps(_mm256_castsi256_ps(same)) as u8;
+                if m != 0 {
+                    // Matching dwords in `tv` equal `hv`, so storing all 32
+                    // bytes updates only the differing dwords in one instruction.
+                    _mm256_storeu_si256(hp, tv);
+                }
+                m
+            };
+            differ |= u64::from(mask) << (8 * k);
+        }
+        while differ != 0 {
+            let first = differ.trailing_zeros();
+            let count = (differ >> first).trailing_ones();
+            push(i + 4 * first as usize, 4 * count as usize);
+            if first + count >= 64 {
+                break;
+            }
+            differ &= u64::MAX << (first + count);
+        }
+        i += 256;
+    }
+    while i + 4 <= n {
+        if title[i..i + 4] != held[i..i + 4] {
+            held[i..i + 4].copy_from_slice(&title[i..i + 4]);
+            push(i, 4);
+        }
+        i += 4;
+    }
+    runs
+}
+
 /// Whether the pages of [`Shadow::merge_under_writes`] are compared on several
 /// threads (`VICTORY_UNDER_WIDE=0`: on the submitting one).
 fn under_wide() -> bool {
@@ -3369,6 +3470,51 @@ mod merge_tests {
     }
 
     #[test]
+    fn word_runs_and_update_matches_word_runs_and_copies_exactly() {
+        let mut seed = 19u32;
+        let mut random = move || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed >> 8
+        };
+        let check = |at: usize, title: &[u8], was: &[u8], tag: &str| {
+            let expected_runs = word_runs(at, title, was);
+            let mut held = was.to_vec();
+            let got_runs = super::word_runs_and_update(at, title, &mut held);
+            assert_eq!(got_runs, expected_runs, "runs mismatch ({tag})");
+            assert_eq!(held, title, "updated bytes mismatch ({tag})");
+        };
+        for round in 0..200 {
+            let n = 4 * (random() as usize % 512);
+            let was: Vec<u8> = (0..n).map(|_| random() as u8).collect();
+            let mut title = was.clone();
+            for _ in 0..random() % 200 {
+                if n == 0 {
+                    break;
+                }
+                let at = random() as usize % n;
+                let len = (random() as usize % 32).min(n - at);
+                for b in &mut title[at..at + len] {
+                    *b = random() as u8;
+                }
+            }
+            check(0x1000, &title, &was, &format!("aligned round {round}"));
+        }
+        // Fallback path: unaligned `at` and odd lengths.
+        for &(at, n) in &[(0x1001, 0), (0x1001, 1), (0x1001, 19), (0x1003, 275), (0x1000, 37)] {
+            let was: Vec<u8> = (0..n).map(|i| (i * 7 + 3) as u8).collect();
+            let title: Vec<u8> = was.iter().enumerate().map(|(i, &b)| if i % 3 == 0 { b ^ 0x5a } else { b }).collect();
+            check(at, &title, &was, &format!("fallback at={at:#x} n={n}"));
+        }
+        // All-differ (exercises 64-word `first + count >= 64` break) and none-differ.
+        for &n in &[0usize, 4, 256, 512, 772] {
+            let was: Vec<u8> = (0..n).map(|i| i as u8).collect();
+            let all_diff: Vec<u8> = was.iter().map(|&b| b ^ 0xff).collect();
+            check(0x1000, &all_diff, &was, &format!("all-differ n={n}"));
+            check(0x1000, &was, &was, &format!("none-differ n={n}"));
+        }
+    }
+
+    #[test]
     fn changed_runs_are_exactly_the_bytes_that_differ() {
         let was: Vec<u8> = (0..300u32).map(|i| (i * 13 + 5) as u8).collect();
         for changes in [vec![], vec![0], vec![299], vec![7, 8, 9], vec![7, 9], vec![15, 16, 17, 23, 24, 64, 65, 66, 67, 68, 69, 70, 71, 72, 298, 299]] {
@@ -3529,16 +3675,28 @@ mod piece_tests {
 /// shaders read zeros there (fxceless/victory-fork#206: missing geometry
 /// with `VICTORY_LATE_WAIT`/`VICTORY_RELAY`).
 fn stale_pages_in(base: usize, copied: &[u64], a: usize, e: usize, written: &[(usize, u64)]) -> Vec<usize> {
-    (a / PAGE..e.div_ceil(PAGE))
-        .filter(|&page| page >= base)
-        .filter(|&page| match copied.get(page - base) {
-            None => false,
-            Some(0) => true,
-            Some(&at) => written
-                .binary_search_by_key(&page, |&(p, _)| p)
-                .is_ok_and(|i| written[i].1 > at),
-        })
-        .collect()
+    let lo = (a / PAGE).max(base);
+    let hi = e.div_ceil(PAGE).min(base + copied.len());
+    if lo >= hi {
+        return Vec::new();
+    }
+    // `written`: by page, each once.
+    let mut wi = written.partition_point(|&(p, _)| p < lo);
+    let mut out = Vec::new();
+    for page in lo..hi {
+        let at = copied[page - base];
+        if at == 0 {
+            out.push(page);
+            continue;
+        }
+        while wi < written.len() && written[wi].0 < page {
+            wi += 1;
+        }
+        if wi < written.len() && written[wi].0 == page && written[wi].1 > at {
+            out.push(page);
+        }
+    }
+    out
 }
 
 /// `runs` (from, to, whether the copy held it before), cut in those of pages
@@ -3660,6 +3818,10 @@ mod stale_tests {
         // Part of a page counts as the page; pages outside the copy do not.
         assert_eq!(stale_pages_in(base, &copied, at(0x101) + 8, at(0x101) + 16, &[]), [0x101]);
         assert!(stale_pages_in(base, &copied, at(0x104), at(0x106), &[(0x104, 9)]).is_empty());
+        // Cursor skips entries below `lo`, gaps between written pages, and entries past `hi`.
+        let copied6 = [5, 5, 0, 5, 5, 5];
+        let sparse = [(0x0f0, 9), (0x0ff, 9), (0x100, 4), (0x103, 9), (0x105, 7), (0x110, 9)];
+        assert_eq!(stale_pages_in(base, &copied6, at(0x100), at(0x106), &sparse), [0x102, 0x103, 0x105]);
     }
 }
 
@@ -5158,11 +5320,17 @@ impl Shadow {
                 // refresh lie apart.
                 let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), n) };
                 let was = crate::host::upcheck::on().then(|| held.to_vec());
-                let runs = if whole { vec![(0, n)] } else { word_runs(at, held, title) };
-                for &(a, len) in &runs {
-                    held[a..a + len].copy_from_slice(&title[a..a + len]);
-                    self.changed(at - start + a, at - start + a + len);
-                }
+                let runs = if whole {
+                    held.copy_from_slice(title);
+                    self.changed(at - start, at - start + n);
+                    vec![(0, n)]
+                } else {
+                    let runs = word_runs_and_update(at, title, held);
+                    for &(a, len) in &runs {
+                        self.changed(at - start + a, at - start + a + len);
+                    }
+                    runs
+                };
                 self.card_changed_runs(runs.iter().map(|&(a, len)| (at - start + a, at - start + a + len)));
                 if let Some(was) = was {
                     crate::host::upcheck::note(self.id, at - start, &was, held);
@@ -7229,13 +7397,13 @@ mod window_tests {
         const GIB: u64 = 1 << 30;
         const MIB: u64 = 1 << 20;
 
-        // Unknown (WARP / query failure): the old baseline. <= 12 GiB: 18% of
-        // the budget, 512 to 2048 MiB.
+        // Unknown (WARP / query failure): the old baseline. <= 12 GiB: 0 -> 512 KiB
+        // floor and 18% of the budget, 512 to 2048 MiB.
         assert_eq!(default_card_limits_mb(None), (16, 512));
-        assert_eq!(default_card_limits_mb(Some(2 * GIB)), (16, 512));
-        assert_eq!(default_card_limits_mb(Some(8 * GIB)), (16, 1474));
-        assert_eq!(default_card_limits_mb(Some(11229 * MIB)), (16, 2021));
-        assert_eq!(default_card_limits_mb(Some(12 * GIB)), (16, 2048));
+        assert_eq!(default_card_limits_mb(Some(2 * GIB)), (0, 512));
+        assert_eq!(default_card_limits_mb(Some(8 * GIB)), (0, 1474));
+        assert_eq!(default_card_limits_mb(Some(11229 * MIB)), (0, 2021));
+        assert_eq!(default_card_limits_mb(Some(12 * GIB)), (0, 2048));
 
         // 16 GB tier (> 12 GiB, < 20 GiB), including WDDM budgets around 13.5–15 GiB.
         assert_eq!(default_card_limits_mb(Some(13 * GIB)), (4, 2048));
@@ -7249,9 +7417,9 @@ mod window_tests {
         assert_eq!(default_card_limits_mb(Some(32 * GIB)), (1, 8192));
         assert_eq!(default_card_limits_mb(Some(48 * GIB)), (1, 8192));
 
-        // Explicit env overrides always win, clamp min to >= 1 MiB, and saturate on overflow.
+        // Explicit env overrides always win, clamp min to >= 512 KiB, and saturate on overflow.
         assert_eq!(resolve_card_limits(Some(32 * GIB), Some(8), Some(4096)), (8 * MIB, 4096 * MIB));
-        assert_eq!(resolve_card_limits(Some(12 * GIB), Some(0), Some(1024)), (MIB, 1024 * MIB));
+        assert_eq!(resolve_card_limits(Some(12 * GIB), Some(0), Some(1024)), (512 << 10, 1024 * MIB));
         assert_eq!(resolve_card_limits(None, Some(u64::MAX), Some(u64::MAX)), (u64::MAX, u64::MAX));
         assert_eq!(resolve_card_limits(None, None, None), (16 * MIB, 512 * MIB));
     }
@@ -7264,6 +7432,20 @@ mod window_tests {
         assert_eq!(super::default_window_card_mb(Some(8 * GIB)), 737);
         assert_eq!(super::default_window_card_mb(Some(11229 << 20)), 1010);
         assert_eq!(super::default_window_card_mb(Some(24 * GIB)), 1024);
+    }
+
+    /// The arenas' card room follows the budget on a card of 12 GiB or less
+    /// (the windows' share), and stays 4 GiB on a bigger one; an ask wins,
+    /// and no budget keeps the old default (#1962).
+    #[test]
+    fn arena_card_room_follows_the_budget() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(super::arena_card_default_mb(Some(512), Some(8 * GIB)), 512);
+        assert_eq!(super::arena_card_default_mb(None, None), 4096);
+        assert_eq!(super::arena_card_default_mb(None, Some(8 * GIB)), 737);
+        assert_eq!(super::arena_card_default_mb(None, Some(12 * GIB)), 1024);
+        assert_eq!(super::arena_card_default_mb(None, Some(13 * GIB)), 4096);
+        assert_eq!(super::arena_card_default_mb(None, Some(24 * GIB)), 4096);
     }
 
     /// An ask that may take any window takes the longest that holds all of

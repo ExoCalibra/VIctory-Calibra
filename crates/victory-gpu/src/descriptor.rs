@@ -12,6 +12,8 @@ use crate::resource::{Memory, PAGEABLE_IIDS};
 
 #[cfg(windows)]
 pub(crate) mod host;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod taken;
 
 thread_local! {
     /// Set while this thread runs the pass over textures picked by index
@@ -936,8 +938,9 @@ pub(crate) fn with_heap<T>(heap: usize, f: impl FnOnce(&Heap) -> T) -> Option<T>
 
 /// Gives back dynamic slot ranges recorded on `entries` (`(heap, id, first, n)`),
 /// taking `SHADER_HEAPS` once and batching consecutive entries per `(heap, id)`.
+/// Only retire their resources when the host recording cannot run again.
 #[cfg(windows)]
-pub(crate) fn release_dynamic_many(entries: &[(usize, u64, u32, u32)]) {
+pub(crate) fn release_dynamic_many(entries: &[(usize, u64, u32, u32)], retire_resources: bool) {
     if entries.is_empty() {
         return;
     }
@@ -953,10 +956,23 @@ pub(crate) fn release_dynamic_many(entries: &[(usize, u64, u32, u32)]) {
             // SAFETY: registered heaps are live (removed when dropped).
             && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
         {
-            host.release_many(id, entries[i..j].iter().map(|&(_, _, first, n)| (first, n)));
+            host.release_many(
+                id,
+                entries[i..j].iter().map(|&(_, _, first, n)| (first, n)),
+                retire_resources,
+            );
         }
         i = j;
     }
+}
+
+/// Gives back dynamic slots of the host heap behind the title heap at
+/// `heap`, if that host heap instance (`id`) still exists.
+/// Only retire their resources when the host recording cannot run again.
+#[cfg(windows)]
+#[allow(dead_code)]
+pub(crate) fn release_dynamic(heap: usize, id: u64, first: u32, n: u32, retire_resources: bool) {
+    release_dynamic_many(&[(heap, id, first, n)], retire_resources);
 }
 
 /// Runs `f` with the host heap of the title's largest view heap, if there is
@@ -1870,10 +1886,12 @@ pub(crate) fn evictable_slots(
 /// Puts the slots of title texture `resource` back to waiting for its host
 /// copy ([`evictable_slots`]): null now, made again when the texture is
 /// ([`make_waiting`]) or after the draw that reads them through a table.
-/// Returns how many were made. Called before the host copy is let go.
+/// Returns how many were made, and whether a slot was being made by another
+/// thread meanwhile ([`HostHeap::texture_slot_evicted`]): then the texture is
+/// in use and its host copy must stay. Called before the host copy is let go.
 #[cfg(windows)]
-pub(crate) fn evict_slots(resource: usize, slots: &[(usize, u32, bool)]) -> u64 {
-    let mut n = 0;
+pub(crate) fn evict_slots(resource: usize, slots: &[(usize, u32, bool)]) -> (u64, bool) {
+    let (mut n, mut busy) = (0, false);
     for &(at, index, indexed) in slots {
         // (The heap stays while the lock is held: `mirror`.)
         let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
@@ -1885,7 +1903,11 @@ pub(crate) fn evict_slots(resource: usize, slots: &[(usize, u32, bool)]) -> u64 
         let (Some(handle), Some(Some(host))) = (heap.handle(index), heap.host.get()) else {
             continue;
         };
-        if host.texture_slot_evicted(index) {
+        let Some(evicted) = host.texture_slot_evicted(index) else {
+            busy = true;
+            continue;
+        };
+        if evicted {
             drop(heaps);
             if indexed {
                 crate::sampled::evicted(at, index);
@@ -1898,7 +1920,7 @@ pub(crate) fn evict_slots(resource: usize, slots: &[(usize, u32, bool)]) -> u64 
             n += 1;
         }
     }
-    n
+    (n, busy)
 }
 
 /// Slot `index` of heap `at`, picked by index and put back to null by slot
@@ -2202,24 +2224,33 @@ pub(crate) extern "system" fn copy(
     let Some(step) = increment(kind) else {
         return;
     };
-    // Each range as (start, count); a null size array means one descriptor
-    // per range.
-    let ranges = |n: u32, starts: *const u64, sizes: *const u32| -> Vec<(u64, u32)> {
-        (0..n as usize)
-            .map(|i| {
-                // SAFETY: the title passes `n` starts and sizes (or null sizes).
-                unsafe {
-                    (
-                        *starts.add(i),
-                        if sizes.is_null() { 1 } else { *sizes.add(i) },
-                    )
-                }
-            })
-            .collect()
+    // Snapshot each range as (start, count). A null size array means one
+    // descriptor per range.
+    let range = |i: usize, starts: *const u64, sizes: *const u32| {
+        // SAFETY: the title passes the indicated starts and sizes (or null sizes).
+        unsafe {
+            (
+                *starts.add(i),
+                if sizes.is_null() { 1 } else { *sizes.add(i) },
+            )
+        }
     };
     if dst_starts.is_null() || src_starts.is_null() {
         return;
     }
+    if src_ranges == 1 && dst_ranges == 1 {
+        let (from, left) = range(0, src_starts, src_sizes);
+        let (to, room) = range(0, dst_starts, dst_sizes);
+        let count = left.min(room);
+        if count != 0 {
+            copy_simple(std::ptr::null(), count, to, from, kind);
+        }
+        return;
+    }
+    let ranges = |n: u32, starts: *const u64, sizes: *const u32| -> Vec<(u64, u32)> {
+        (0..n as usize).map(|i| range(i, starts, sizes)).collect()
+    };
+
     let src = ranges(src_ranges, src_starts, src_sizes);
     let mut dst = ranges(dst_ranges, dst_starts, dst_sizes).into_iter();
     let (mut to, mut room) = dst.next().unwrap_or((0, 0));
@@ -2315,6 +2346,20 @@ pub(crate) extern "system" fn create_heap(
     #[cfg(not(windows))]
     let _ = visible;
     object::hand_out(DESCRIPTOR_HEAP, heap, iid, &HEAP_IIDS, out)
+}
+
+/// A title descriptor heap of `count` descriptors of `kind` (0: views, 1:
+/// samplers, 2: render targets, 3: depth), shader visible or not, for tests
+/// and benches.
+#[cfg(test)]
+pub(crate) fn test_heap(kind: u32, count: u32, visible: bool) -> This {
+    // (Zeros after it: no memory of the title's for the descriptors.)
+    #[repr(C)]
+    struct Plain(HeapDesc, [u64; 8]);
+    let desc = Plain(HeapDesc { kind, count, flags: if visible { SHADER_VISIBLE } else { 0 }, nodes: 0 }, [0; 8]);
+    let mut out = std::ptr::null();
+    assert_eq!(create_heap(std::ptr::null(), &desc.0, &HEAP_IIDS[0], &mut out), crate::object::S_OK);
+    out
 }
 
 extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
@@ -2421,6 +2466,80 @@ mod safety_tests {
 mod tests {
     use super::*;
     use crate::object::{S_OK, slot};
+
+    #[test]
+    fn single_range_dispatch_preserves_complete_descriptor_bytes() {
+        use std::ptr::null;
+
+        for kind in 0..4 {
+            let step = increment(kind).unwrap() as usize;
+            let words = step / size_of::<u64>();
+            for (source_size, destination_size) in [
+                (None, None),
+                (None, Some(4)),
+                (Some(3), None),
+                (Some(4), Some(4)),
+                (Some(3), Some(2)),
+                (Some(0), Some(4)),
+                (Some(2), Some(0)),
+            ] {
+                for destination in [1, 4] {
+                    let mut actual: [u64; 128] = std::array::from_fn(|i| i as u64 + 17);
+                    let mut expected = actual;
+                    let copied =
+                        source_size.unwrap_or(1).min(destination_size.unwrap_or(1)) as usize;
+                    expected.copy_within(..copied * words, destination * words);
+                    let src = actual.as_mut_ptr() as u64;
+                    let dst = src + (destination * step) as u64;
+
+                    copy(
+                        null(),
+                        1,
+                        &dst,
+                        destination_size.as_ref().map_or(null(), std::ptr::from_ref),
+                        1,
+                        &src,
+                        source_size.as_ref().map_or(null(), std::ptr::from_ref),
+                        kind,
+                    );
+                    assert_eq!(
+                        actual, expected,
+                        "{kind} {source_size:?} {destination_size:?} {destination}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn general_path_snapshots_metadata_before_overwriting_it() {
+        let mut descriptors = [11u64, 12, 13, 14, 21, 22, 23, 24, 0, 0, 0, 0, 0, 0, 0, 0];
+        let slots = descriptors.as_mut_ptr();
+        let start = slots as u64;
+        let dest = [start + 64, start + 96];
+        // SAFETY: both initialized source handle entries are in the first
+        // destination slot, and all descriptor accesses stay in the array.
+        unsafe {
+            slots.add(8).write(start);
+            slots.add(9).write(start + 32);
+            copy(
+                std::ptr::null(),
+                2,
+                dest.as_ptr(),
+                std::ptr::null(),
+                2,
+                slots.add(8),
+                std::ptr::null(),
+                0,
+            );
+        }
+        assert_eq!(
+            descriptors,
+            [
+                11, 12, 13, 14, 21, 22, 23, 24, 11, 12, 13, 14, 21, 22, 23, 24
+            ]
+        );
+    }
 
     /// What newer titles pass; tests use it throughout, so that reading the
     /// placement stays inside the value.

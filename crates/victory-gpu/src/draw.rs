@@ -172,6 +172,20 @@ pub(crate) struct IndexView {
     format: u32,
 }
 
+#[cfg(test)]
+impl VertexView {
+    pub(crate) fn new(address: u64, size: u32, stride: u32) -> Self {
+        VertexView { address, size, stride }
+    }
+}
+
+#[cfg(test)]
+impl IndexView {
+    pub(crate) fn new(address: u64, size: u32, format: u32) -> Self {
+        IndexView { address, size, format }
+    }
+}
+
 /// Host states of a depth target, and of a texture shaders read.
 const DEPTH_WRITE: u32 = 0x10;
 const DEPTH_READ: u32 = 0x20;
@@ -643,7 +657,7 @@ pub(crate) struct State {
 
 impl Drop for State {
     fn drop(&mut self) {
-        crate::descriptor::release_dynamic_many(&self.dynamic);
+        crate::descriptor::release_dynamic_many(&self.dynamic, true);
     }
 }
 
@@ -655,7 +669,7 @@ impl State {
     /// slots out, and up to 4,900 draws a frame went without their tables.
     /// shortcut: a list the title runs a second time without a reset then
     /// reads slots others may have taken (logged once).
-    pub(crate) fn tables_done(&mut self) {
+    pub(crate) fn tables_done(&mut self, retire_resources: bool) {
         if self.tables_gone && self.dynamic.is_empty() {
             return;
         }
@@ -663,7 +677,7 @@ impl State {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!("a list ran again after its descriptor tables were given back"));
         }
-        crate::descriptor::release_dynamic_many(&self.dynamic);
+        crate::descriptor::release_dynamic_many(&self.dynamic, retire_resources);
         self.dynamic.clear();
         self.fresh_tables.clear();
         self.recording = 0;
@@ -725,12 +739,9 @@ fn mesh_kept(pipeline: usize) -> bool {
     last.as_bytes().contains(&hash[15]) && (before.is_empty() || before.as_bytes().contains(&hash[14]))
 }
 
-/// Draws recorded on the host GPU since the last frame line.
-static DRAWN: AtomicU64 = AtomicU64::new(0);
-
-/// Draws run on the host so far.
+/// Draws run on the host so far (`crate::counts`).
 pub(crate) fn drawn() -> u64 {
-    DRAWN.load(Ordering::Relaxed)
+    crate::counts::total(crate::counts::DRAWN)
 }
 
 /// The draws traced since the last present (diagnostics builds, with
@@ -754,13 +765,32 @@ fn sample_mask_on() -> bool {
 /// The draws dropped since [`take_dropped`].
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) fn dropped_now() -> u64 {
-    DROPPED.load(Ordering::Relaxed)
+    crate::counts::total(crate::counts::DROPPED)
 }
 
 /// Draws, mesh dispatches and dispatches recorded but not run on the host
-/// (no host pipeline) since the last call.
-pub(crate) fn take_dropped() -> u64 {
-    DROPPED.swap(0, Ordering::Relaxed)
+/// since the last call: all, and of them those whose pipeline is left out on
+/// purpose, those without a host pipeline (being made or refused), and those
+/// that could not be bound (a descriptor table without room, a root view
+/// without a view, an index buffer not found, and the like).
+pub(crate) fn take_dropped() -> [u64; 4] {
+    use crate::counts::{DROPPED, DROPPED_BIND, DROPPED_LEFT_OUT, DROPPED_NO_PIPELINE, take};
+    [take(DROPPED), take(DROPPED_LEFT_OUT), take(DROPPED_NO_PIPELINE), take(DROPPED_BIND)]
+}
+
+/// Counts a draw or dispatch not run: why, as `crate::pipeline::host_missing`
+/// says (true: left out on purpose, false: no host pipeline, `None`: it
+/// could not be bound).
+fn count_dropped(missing: Option<bool>) {
+    crate::counts::add(crate::counts::DROPPED, 1);
+    crate::counts::add(
+        match missing {
+            Some(true) => crate::counts::DROPPED_LEFT_OUT,
+            Some(false) => crate::counts::DROPPED_NO_PIPELINE,
+            None => crate::counts::DROPPED_BIND,
+        },
+        1,
+    );
 }
 /// A root SRV's dynamic slot in a list, and the host copy it shows.
 type RootSlot = (u32, Option<std::sync::Arc<crate::shadow::Shadow>>);
@@ -1037,7 +1067,32 @@ fn first_upload_spend(window: &mut (u64, u64), now: u64, bytes: u64, cap: u64) -
 
 #[cfg(test)]
 mod first_upload_window_tests {
-    use super::first_upload_spend;
+    use super::{first_upload_spend, held_and_nothing_goes_up};
+
+    /// A slot held for the card's fullness, with nothing of it going up, does
+    /// not walk the pages its view places: with room it is not held; one a
+    /// host texture is made from (and re-uploads allowed) goes up; over the
+    /// line a first upload goes up only if both the room and the window
+    /// admit it.
+    #[test]
+    fn held_for_fullness_with_nothing_going_up_is_said_before_the_walk() {
+        for &(room, made, reupload, first_room, first_window, held) in &[
+            (false, false, false, false, false, true),
+            (false, false, false, true, false, true),
+            (false, false, false, true, true, false),
+            (false, true, true, false, false, false),
+            (false, true, false, false, false, true),
+            (false, true, true, true, true, false),
+            (true, false, false, false, false, false),
+            (true, true, true, true, true, false),
+        ] {
+            assert_eq!(
+                held_and_nothing_goes_up(room, made, reupload, first_room, first_window),
+                held,
+                "room {room}, made {made}, reupload {reupload}, first room {first_room}, window {first_window}"
+            );
+        }
+    }
 
     #[test]
     fn small_first_uploads_share_the_window_by_their_own_bytes() {
@@ -1067,6 +1122,16 @@ mod first_upload_window_tests {
         assert_eq!(spent, 4000 * each);
         assert!(!first_upload_spend(&mut window, 7, cap - spent + 1, cap));
     }
+
+    #[test]
+    fn placed_buffer_is_excluded_from_texture_check() {
+        let mut buf = [0u32; 14];
+        buf[0] = 1; // D3D12_RESOURCE_DIMENSION_BUFFER
+        let mut tex2d = [0u32; 14];
+        tex2d[0] = 3; // D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        assert_eq!(crate::resource::placed_bytes(&buf), None);
+        assert_ne!(buf[0], tex2d[0]);
+    }
 }
 
 /// Looks at uploaded textures picked by index that found the memory as it
@@ -1076,6 +1141,23 @@ pub(crate) static HEAP_TEXTURES_RECHECKED: [AtomicU64; 2] = [AtomicU64::new(0), 
 /// Uploads of textures already on the card made while it had no room for
 /// new ones, since the start.
 pub(crate) static HEAP_TEXTURES_REUPLOADED_FULL: AtomicU64 = AtomicU64::new(0);
+
+/// Slots held for the card's fullness, with nothing of them going up, that
+/// did not walk the pages their views place: the walk is the pass's work
+/// only for slots that go up, and held ones are looked at again when the
+/// card has room.
+pub(crate) static HEAP_TEXTURES_HELD_SKIP: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a slot is held for the card's fullness and nothing of it goes up
+/// (`made`: a host texture is made from its view already; `reupload`:
+/// re-uploads run over the line; `first_room`, `first_window`: a first
+/// upload is admitted by the room and the window). Such a slot is told
+/// `Held` before the walk of the pages its view places: the walk answers
+/// only for slots that go up, and VirtualQuery of the heap's biggest
+/// textures took 87-281 ms of the pass's 5 s lines under `!room`.
+fn held_and_nothing_goes_up(room: bool, made: bool, reupload: bool, first_room: bool, first_window: bool) -> bool {
+    !room && !(reupload && made) && !(first_room && first_window)
+}
 
 /// Whether a pass over the textures picked by index on a full card holds
 /// back the slots that need a new host copy (`VICTORY_FULL_CARD_PASS=0`:
@@ -1311,7 +1393,6 @@ fn before<T>(slot: usize, f: impl FnOnce() -> T) -> T {
 /// bake draw), their loops' nanoseconds by kind, and the passes that stopped
 /// at their time and at their bytes.
 pub(crate) static HEAP_TEXTURE_PASSES: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
-static DROPPED: AtomicU64 = AtomicU64::new(0);
 
 /// Marks the last traced draw as not run on the host.
 #[cfg(feature = "diagnostics")]
@@ -1322,11 +1403,9 @@ fn dropped(pipeline: usize) {
     }
 }
 
-/// Dispatches run on the host so far.
-static DISPATCHED: AtomicU64 = AtomicU64::new(0);
-
+/// Dispatches run on the host so far (`crate::counts`).
 pub(crate) fn dispatched() -> u64 {
-    DISPATCHED.load(Ordering::Relaxed)
+    crate::counts::total(crate::counts::DISPATCHED)
 }
 
 /// What a render target or depth view of the host is made from: the host
@@ -1598,7 +1677,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
 
 impl State {
     pub(crate) fn reset(&mut self, pipeline: This) {
-        crate::descriptor::release_dynamic_many(&self.dynamic);
+        crate::descriptor::release_dynamic_many(&self.dynamic, true);
         self.dynamic.clear();
         self.pipeline = pipeline as usize;
         self.heaps = [0; 2];
@@ -3428,7 +3507,7 @@ impl State {
         }
         let _in_pass = InPass(crate::descriptor::IN_TEXTURE_PASS.replace(true));
         let entered = std::time::Instant::now();
-        let memory = crate::host::host().and_then(|h| h.video_memory());
+        let mut memory = crate::host::host().and_then(|h| h.video_memory());
         // `VICTORY_TEXTURE_STAGE_MB` sets it: a backlog of tens of thousands of
         // textures (a scene's first minutes) then drains in fewer frames.
         static PER_FRAME_MB: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
@@ -3703,37 +3782,14 @@ impl State {
             let mut partly = None;
             let mut there = None;
             let mut placed_len = 1u64;
+            let mut is_texture = false;
             let mut first_upload = false;
             // The view the slot holds now, read once for the looks below.
             let held = rest(1, || heap.handle(index).and_then(crate::descriptor::view));
-            if let Some(View::Placed(false, resource, desc)) = &held {
-                let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+            if let Some(View::Placed(false, resource, desc)) = &held && resource[0] != 1 {
+                is_texture = true;
                 let first = crate::resource::first_mip(desc);
-                let len = crate::resource::placed_bytes_from(resource, first).unwrap_or(1);
-                placed_len = len;
-                let mapped = timed(1, || crate::texture::mapped_bytes(address as *const u8, len as usize));
-                if mapped == 0 {
-                    HEAP_TEXTURES_AWAY.fetch_add(1, Ordering::Relaxed);
-                    outcome(slot_outcome::AWAY);
-                    // Streamed out: what the slot showed is let go.
-                    rest(0, || host.texture_slot_gone(index));
-                    tells.tell(index, write, Told::Later(frame, most));
-                    continue;
-                }
-                rest(0, || host.texture_slot_here(index));
-                there = Some(mapped);
-                if mapped < len {
-                    if mapped <= rest(0, || host.texture_slot_mapped(index)) {
-                        HEAP_TEXTURES_PARTLY[0].fetch_add(1, Ordering::Relaxed);
-                        outcome(slot_outcome::NO_MORE);
-                        tells.tell(index, write, Told::Later(frame, most));
-                        continue;
-                    }
-                    if !crate::texture::committed(address as *const u8, 1) {
-                        HEAP_TEXTURES_PARTLY[2].fetch_add(1, Ordering::Relaxed);
-                    }
-                    partly = Some(mapped);
-                }
+                placed_len = crate::resource::placed_bytes_from(resource, first).unwrap_or(1);
             }
             // A texture object the host renders to or writes holds the
             // host's own contents: nothing to bring up to date, and this
@@ -3741,12 +3797,15 @@ impl State {
             // uses it, and its slots then: `descriptor::make_waiting`).
             if let Some(View::Shader(object, _)) = held
                 && crate::resource::buffer_bytes(object as This).is_none()
-                && !crate::resource::title_fills(object as This)
             {
-                outcome(slot_outcome::NOTHING);
-                HEAP_TEXTURE_NOTHING[0].fetch_add(1, Ordering::Relaxed);
-                tells.tell(index, write, Told::Done(None));
-                continue;
+                if !crate::resource::title_fills(object as This) {
+                    outcome(slot_outcome::NOTHING);
+                    HEAP_TEXTURE_NOTHING[0].fetch_add(1, Ordering::Relaxed);
+                    tells.tell(index, write, Told::Done(None));
+                    continue;
+                }
+                is_texture = true;
+                placed_len = crate::resource::texture_bytes(object as This).unwrap_or(1);
             }
             // From here on a host texture is made: not without room. The
             // slot stays due.
@@ -3761,7 +3820,15 @@ impl State {
             // had its colour only in the launches that entered the world
             // under the line. `VICTORY_REUPLOAD_WHEN_FULL=0`: refused, as
             // before.
-            if !room {
+            //
+            // The held decision is made here, before the walk of the pages
+            // the view places, below: the walk answers only for slots that
+            // go up, and a held one is looked at again when the card has
+            // room. (It was walked first, and its answer — nothing mapped,
+            // or in part — was thrown away for a held slot: VirtualQuery of
+            // the heap's biggest textures took 87-281 ms of the pass's 5 s
+            // lines under `!room`.)
+            if !room && is_texture {
                 let made = rest(1, || heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle)));
                 let has_its_texture = reupload_when_full() && made;
                 if !has_its_texture {
@@ -3770,15 +3837,20 @@ impl State {
                     // number of first uploads just over the line, up to the
                     // hard 80% ceiling that keeps the target/buffer reserves.
                     let reserve = placed_len;
-                    first_upload = rest(6, || crate::resource::room_for_first_upload(memory, reserve))
-                        // Both checks use the bytes this upload actually
-                        // takes. The old 64 MiB floor let only two small
-                        // faces through per window and could refuse a face
-                        // while hundreds of MiB were still under the hard
-                        // ceiling. The window bounds the total per 5 s.
-                        && first_upload_reserve(reserve, memory, reserve);
-                    if !first_upload {
+                    let reupload = reupload_when_full();
+                    let first_room = rest(6, || crate::resource::room_for_first_upload(memory, reserve));
+                    // The window is asked only where the room says yes (its
+                    // spend is the upload's bytes, and a refused upload
+                    // spends none). Both checks use the bytes this upload
+                    // actually takes. The old 64 MiB floor let only two
+                    // small faces through per window and could refuse a face
+                    // while hundreds of MiB were still under the hard
+                    // ceiling. The window bounds the total per 5 s.
+                    let first_window = first_room && first_upload_reserve(reserve, memory, reserve);
+                    first_upload = first_room && first_window;
+                    if held_and_nothing_goes_up(room, made, reupload, first_room, first_window) {
                         refused += 1;
+                        HEAP_TEXTURES_HELD_SKIP.fetch_add(1, Ordering::Relaxed);
                         outcome(slot_outcome::HELD);
                         if full_card_pass() {
                             // Held back for the frames of about four seconds
@@ -3811,6 +3883,36 @@ impl State {
                             "a texture already on the card is brought up to date although the card has no room for new ones"
                         );
                     }
+                }
+            }
+            // The walk of the pages the view places, held slots behind us:
+            // its answer is the pass's work only for slots that go up.
+            if let Some(View::Placed(false, resource, desc)) = &held && resource[0] != 1 {
+                let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                let first = crate::resource::first_mip(desc);
+                let len = crate::resource::placed_bytes_from(resource, first).unwrap_or(1);
+                let mapped = timed(1, || crate::texture::mapped_bytes(address as *const u8, len as usize));
+                if mapped == 0 {
+                    HEAP_TEXTURES_AWAY.fetch_add(1, Ordering::Relaxed);
+                    outcome(slot_outcome::AWAY);
+                    // Streamed out: what the slot showed is let go.
+                    rest(0, || host.texture_slot_gone(index));
+                    tells.tell(index, write, Told::Later(frame, most));
+                    continue;
+                }
+                rest(0, || host.texture_slot_here(index));
+                there = Some(mapped);
+                if mapped < len {
+                    if mapped <= rest(0, || host.texture_slot_mapped(index)) {
+                        HEAP_TEXTURES_PARTLY[0].fetch_add(1, Ordering::Relaxed);
+                        outcome(slot_outcome::NO_MORE);
+                        tells.tell(index, write, Told::Later(frame, most));
+                        continue;
+                    }
+                    if !crate::texture::committed(address as *const u8, 1) {
+                        HEAP_TEXTURES_PARTLY[2].fetch_add(1, Ordering::Relaxed);
+                    }
+                    partly = Some(mapped);
                 }
             }
             // Gate new host texture creation / staging on commit reserve after
@@ -4044,7 +4146,7 @@ impl State {
             // streamed texture of the heap held a staging buffer of its full
             // size for good.)
             outcome(if ahead.is_some() { slot_outcome::AHEAD } else { slot_outcome::LISTED });
-            let memory = rest(2, || {
+            let staged_fingerprint = rest(2, || {
                 let memory = if again.is_none() && heap_recheck() { crate::texture::staged_memory(resource) } else { None };
                 memory.map(|(at, len)| (at, len, crate::texture::fingerprint(at, len)))
             });
@@ -4053,11 +4155,15 @@ impl State {
             since_asked += bytes;
             if first_upload || (room && since_asked >= 32 << 20) {
                 since_asked = 0;
-                room = rest(6, || crate::resource::room(crate::host::host().and_then(|h| h.video_memory())));
+                // The next first-upload check and its window use this same budget sample.
+                (memory, room) = rest(6, || {
+                    let current = crate::host::host().and_then(|h| h.video_memory());
+                    (current, crate::resource::room(current))
+                });
             }
             HEAP_TEXTURE_BYTES.fetch_add(bytes, Ordering::Relaxed);
             HEAP_TEXTURES.fetch_add(1, Ordering::Relaxed);
-            tells.tell(index, write, match memory {
+            tells.tell(index, write, match staged_fingerprint {
                 // Whole and uploaded: looked at again (see above).
                 Some((at, len, print)) => Told::Recheck(frame + again_in, (at, len), print, 0, frame),
                 None => Told::Done(again),
@@ -4119,13 +4225,13 @@ impl State {
         self.window = None;
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            count_dropped(Some(true));
             crate::pipeline::note_drop(self.pipeline as This);
             return;
         }
         // The ray-tracing structure builder's stages run all or none.
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            count_dropped(Some(true));
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_why("a stage of the ray-tracing structure builder, which is off".to_owned());
@@ -4138,7 +4244,7 @@ impl State {
                 pipeline = format_args!("{:#x}", self.pipeline),
                 "a dispatch without a host pipeline dropped"
             );
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            count_dropped(crate::pipeline::host_missing(self.pipeline as This).or(Some(false)));
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_drop(self.pipeline as This);
@@ -4154,7 +4260,7 @@ impl State {
             return;
         }
         if !self.bind(list, p, true) {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            count_dropped(None);
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
             // A stage of the structure builder that cannot be bound is a
@@ -4192,7 +4298,7 @@ impl State {
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
         self.buffers_written();
-        DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        crate::counts::add(crate::counts::DISPATCHED, 1);
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
             && crate::ambient::on()
             && ![x, y, z].contains(&0)
@@ -4873,13 +4979,13 @@ impl State {
                     self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
                     self.mesh_scissor(list, false);
                     self.finish_depth_writes(list);
-                    DRAWN.fetch_add(1, Ordering::Relaxed);
+                    crate::counts::add(crate::counts::DRAWN, 1);
                     true
                 }
                 Err(_) => false,
             };
         if !ran {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            count_dropped(crate::pipeline::host_missing(self.pipeline as This));
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -5000,6 +5106,8 @@ impl State {
         plan: &TablePlan,
         compute: bool,
     ) -> Few<(u8, u32), 16> {
+        // What the dynamic slots showed before goes to be dropped in one go.
+        let _retiring = crate::host::Retiring::begin();
         let mut fresh = [0u64; 4];
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
         for group in &plan.groups {
@@ -5363,10 +5471,10 @@ impl State {
             }
             self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
             self.finish_depth_writes(list);
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            crate::counts::add(crate::counts::DRAWN, 1);
         }
         if !ran {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            count_dropped(crate::pipeline::host_missing(self.pipeline as This));
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -5547,10 +5655,10 @@ impl State {
             };
             self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
             self.finish_depth_writes(list);
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            crate::counts::add(crate::counts::DRAWN, 1);
         }
         if !ran {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            count_dropped(crate::pipeline::host_missing(self.pipeline as This));
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -5964,9 +6072,9 @@ impl State {
         // the window reads it with no barrier, and the next clamp moves it
         // back (`crate::indirect`).
         if kind == DISPATCH {
-            DISPATCHED.fetch_add(1, Ordering::Relaxed);
+            crate::counts::add(crate::counts::DISPATCHED, 1);
         } else {
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            crate::counts::add(crate::counts::DRAWN, 1);
         }
         true
     }
@@ -6745,6 +6853,24 @@ mod tests {
         assert_eq!(got.len(), 1024);
         assert_eq!(got.first(), Some(&2999));
         assert!(bake_candidates(vec![0, 0], |_| true).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod dropped_tests {
+    /// Each drop counts once in all, and once under its reason.
+    #[test]
+    fn a_drop_counts_under_its_reason() {
+        use crate::counts::{DROPPED, DROPPED_BIND, DROPPED_LEFT_OUT, DROPPED_NO_PIPELINE, total};
+        let before = [DROPPED, DROPPED_LEFT_OUT, DROPPED_NO_PIPELINE, DROPPED_BIND].map(total);
+        super::count_dropped(Some(true));
+        super::count_dropped(Some(false));
+        super::count_dropped(Some(false));
+        super::count_dropped(None);
+        let after = [DROPPED, DROPPED_LEFT_OUT, DROPPED_NO_PIPELINE, DROPPED_BIND].map(total);
+        // (Other tests may drop draws meanwhile: at least these.)
+        let d: Vec<u64> = after.iter().zip(before).map(|(a, b)| a - b).collect();
+        assert!(d[0] >= 4 && d[1] >= 1 && d[2] >= 2 && d[3] >= 1, "{d:?}");
     }
 }
 

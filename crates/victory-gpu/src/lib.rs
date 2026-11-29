@@ -93,6 +93,7 @@ pub mod queue;
 pub mod replay;
 #[cfg(windows)]
 mod residency;
+mod fetchmem;
 pub mod resource;
 pub mod save_share;
 pub mod root;
@@ -116,6 +117,8 @@ pub mod start_notice;
 #[cfg(windows)]
 pub mod streamline;
 mod switch;
+#[cfg(windows)]
+mod counts;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod ab;
 #[cfg(windows)]

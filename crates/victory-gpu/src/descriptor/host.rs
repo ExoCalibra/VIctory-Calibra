@@ -109,6 +109,15 @@ impl Made {
         self.locks[index as usize % Self::LOCKS].lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// [`Made::lock`] if no other thread holds it now; `None` if one does.
+    fn try_lock(&self, index: u32) -> Option<std::sync::MutexGuard<'_, ()>> {
+        match self.locks[index as usize % Self::LOCKS].try_lock() {
+            Ok(guard) => Some(guard),
+            Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
+    }
+
     fn get(&self, index: u32) -> Option<u64> {
         Some(self.keys.get(index as usize)?.load(std::sync::atomic::Ordering::Acquire))
     }
@@ -176,7 +185,7 @@ pub(crate) struct HostHeap {
     kept: Box<[Mutex<Option<ID3D12Resource>>]>,
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
-    next: Mutex<(u32, Vec<bool>)>,
+    next: Mutex<(u32, super::taken::Taken)>,
     /// How many dynamic slots are free (changed under `next`'s lock): with
     /// fewer than a table needs, the search is not made. Once the world
     /// had taken them all, every later table of the frame searched every
@@ -247,23 +256,17 @@ pub(crate) struct HostHeap {
 pub(crate) static SPANS_QUICK: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// Whether a slot's write of no placed texture view leaves `placed` alone
-/// when the slot is not in it ([`HostHeap::spanned`]; `VICTORY_SPANS_QUICK=1`;
-/// off by default: its lock is taken for every write, as before).
-///
-/// Ported from Belobug/VIctory-Belobug-AMD a284ca7 (on by default there).
-/// Every record the pass over records copied as bytes mirrors went by that
-/// one lock of the heap, from six threads, with the title's own threads and
-/// the texture passes: 4 of the 16 ms a frame the submitting thread waited
-/// for that pass were its threads waiting there (their run city4, timeline
-/// 113). What is done is the same: forgetting a slot that is not there does
-/// nothing.
+/// when the slot is not in it ([`HostHeap::spanned`]; `VICTORY_SPANS_QUICK=0`:
+/// off; on by default). Ported from Belobug/VIctory-Belobug-AMD a284ca7
+/// (on by default there). Saved 4 of the 16 ms the submitting thread waited
+/// for the records pass with six recording threads (run city4, timeline 113).
 fn spans_quick() -> bool {
     #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_SPANS_QUICK") {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SPANS_QUICK").is_some_and(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SPANS_QUICK").is_none_or(|v| v != "0"))
 }
 
 /// The spans of every view heap made ([`HostHeap::placed`]), for the
@@ -1806,7 +1809,22 @@ pub(crate) struct QueueBatch {
     seen_bits: u64,
 }
 
+/// The batch size for [QueueBatch]: ops accumulated before the texture
+/// queue's lock is taken. `VICTORY_QUEUE_BATCH_MAX=N` (1-4096; default 64)
+/// raises it to reduce lock acquisitions in descriptor-mirror loops.
+fn queue_batch_max() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_QUEUE_BATCH_MAX")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .filter(|&n| n >= 1 && n <= 4096)
+            .unwrap_or(64)
+    })
+}
+
 impl QueueBatch {
+    #[allow(dead_code)] // referenced in test comments; flush trigger uses queue_batch_max()
     const LIMIT: usize = 64;
 
     fn has_slot(&self, index: u32) -> bool {
@@ -1817,7 +1835,7 @@ impl QueueBatch {
     fn push(&mut self, host: &HostHeap, op: QueueOp) {
         self.seen_bits |= 1u64 << (op.index() & 63);
         self.ops.push(op);
-        if self.ops.len() >= Self::LIMIT {
+        if self.ops.len() >= queue_batch_max() {
             self.flush(host);
         }
     }
@@ -2150,7 +2168,7 @@ pub(crate) fn slot_story(slot: u32) -> String {
         let mut text = if index < host.count {
             format!("title slot {index}, made from {}", host.describe_slot(index).unwrap_or_default())
         } else {
-            let taken = host.next.lock().unwrap_or_else(|e| e.into_inner()).1.get((index - host.count) as usize).copied();
+            let taken = host.next.lock().unwrap_or_else(|e| e.into_inner()).1.get((index - host.count) as usize);
             format!("dynamic slot {} (taken {taken:?})", index - host.count)
         };
         if twin {
@@ -2518,7 +2536,7 @@ impl HostHeap {
             away: Mutex::default(),
             away_nonempty: std::sync::atomic::AtomicBool::new(false),
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
-            next: Mutex::new((0, vec![false; extra as usize])),
+            next: Mutex::new((0, super::taken::Taken::new(extra as usize))),
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides,
@@ -2702,27 +2720,8 @@ impl HostHeap {
         let enough = self.free.load(std::sync::atomic::Ordering::Relaxed) >= n
             && n < self.too_long.load(std::sync::atomic::Ordering::Relaxed);
         let n = n as usize;
-        // Search from `next` on, then from the start (extending past cursor by
-        // n - 1 so contiguous runs crossing the cursor are not missed).
-        let cursor = *next as usize;
         let end = self.dynamic as usize;
-        let second_end = cursor.saturating_add(n.saturating_sub(1)).min(end);
-        let starts = (cursor..end).chain(0..second_end);
-        let mut run = 0;
-        let mut found = None;
-        let mut last = usize::MAX;
-        for at in starts.take(if enough { usize::MAX } else { 0 }) {
-            // A run cannot wrap past the end.
-            if at != last.wrapping_add(1) {
-                run = 0;
-            }
-            last = at;
-            run = if taken[at] { 0 } else { run + 1 };
-            if run == n {
-                found = Some(at + 1 - n);
-                break;
-            }
-        }
+        let (found, _) = if enough { taken.find(*next as usize, n) } else { (None, 0) };
         let Some(first) = found else {
             if enough {
                 self.too_long.fetch_min(n as u32, std::sync::atomic::Ordering::Relaxed);
@@ -2739,7 +2738,7 @@ impl HostHeap {
         };
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
-        taken[first..first + n].fill(true);
+        taken.fill(first, first + n, true);
         self.free.fetch_sub(n as u32, std::sync::atomic::Ordering::Relaxed);
         *next = ((first + n) % end) as u32;
         Some(self.count + first as u32)
@@ -3639,16 +3638,26 @@ impl HostHeap {
     /// be let go by `crate::resource::slot_evict` (memory stack by skornuta,
     /// skornuta/victory-memory-stack 57fb136, GPL-3.0): as
     /// [`HostHeap::texture_slot_gone`] without its wait, for the copy is
-    /// there and goes now. True if the slot was made.
-    pub(crate) fn texture_slot_evicted(&self, index: u32) -> bool {
-        let _made = self.made.lock(index);
+    /// there and goes now. True if the slot was made; `None` if another
+    /// thread holds the slot's lock, and nothing was done.
+    ///
+    /// Not waited for: the caller holds the table of textures
+    /// (`crate::resource::textures`), and a thread making a slot takes that
+    /// table under the slot's lock (`mirror_inner` -> `begun_before` ->
+    /// `texture_at` -> `hand_out_resource`). Waiting here, the two waited for
+    /// each other for ever: an RTX 5070 Ti froze in a drive three minutes in,
+    /// twice (2026-11-28, `VICTORY_SAMPLED_EVICT=1`; the stacks of the second
+    /// had `victory-submit` here and `victory-views-1` in `hand_out_resource`).
+    /// A slot being made is in use, so it is not one to let go.
+    pub(crate) fn texture_slot_evicted(&self, index: u32) -> Option<bool> {
+        let _made = self.made.try_lock(index)?;
         if self.made.get(index).is_none_or(|key| key == 0) {
-            return false;
+            return Some(false);
         }
         // (A wait of `texture_slot_gone` begun for this slot is over.)
         self.texture_slot_here(index);
         self.unmake(index);
-        true
+        Some(true)
     }
 
     /// The memory of the texture title slot `index` views is there (again):
@@ -4039,38 +4048,61 @@ impl HostHeap {
     }
 
     /// Gives back `n` dynamic slots from `first` (an index [`dynamic`]
-    /// returned), only if `id` matches this host heap.
+    /// returned), only if `id` matches this host heap. Retires the resources
+    /// the slots were keeping when their recorded commands cannot run again.
     ///
     /// [`dynamic`]: HostHeap::dynamic
     #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn release(&self, id: u64, first: u32, n: u32) {
-        self.release_many(id, std::iter::once((first, n)));
+    pub(crate) fn release(&self, id: u64, first: u32, n: u32, retire_resources: bool) {
+        self.release_many(id, std::iter::once((first, n)), retire_resources);
     }
 
     /// Gives back multiple `(first, n)` dynamic slot ranges under one lock.
-    pub(crate) fn release_many(&self, id: u64, ranges: impl Iterator<Item = (u32, u32)>) {
+    pub(crate) fn release_many(
+        &self,
+        id: u64,
+        ranges: impl Iterator<Item = (u32, u32)>,
+        retire_resources: bool,
+    ) {
         if id != self.id {
             return;
         }
-        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let mut total_given = 0u32;
-        let mut released_any = false;
-        for (first, n) in ranges {
-            let Some(at) = first.checked_sub(self.count) else {
-                continue;
-            };
-            let end = (at + n).min(self.dynamic) as usize;
-            if let Some(slots) = guard.1.get_mut(at as usize..end) {
-                total_given += slots.iter().filter(|taken| **taken).count() as u32;
-                slots.fill(false);
+        let mut retired = Vec::new();
+        {
+            let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+            let mut total_given = 0u32;
+            let mut released_any = false;
+            for (first, n) in ranges {
+                let Some(at) = first.checked_sub(self.count) else {
+                    continue;
+                };
+                if at > self.dynamic {
+                    continue;
+                }
+                let end = at.saturating_add(n).min(self.dynamic) as usize;
                 released_any = true;
+                if retire_resources {
+                    total_given += guard.1.clear_and_visit(at as usize, end, |rel| {
+                        let slot = self.count as usize + rel;
+                        if let Some(kept) = self.kept.get(slot)
+                            && let Some(resource) = kept.lock().unwrap_or_else(|e| e.into_inner()).take()
+                        {
+                            retired.push(resource);
+                        }
+                    });
+                } else {
+                    total_given += guard.1.fill(at as usize, end, false);
+                }
+            }
+            if released_any {
+                if total_given > 0 {
+                    self.free.fetch_add(total_given, std::sync::atomic::Ordering::Relaxed);
+                }
+                self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
             }
         }
-        if released_any {
-            if total_given > 0 {
-                self.free.fetch_add(total_given, std::sync::atomic::Ordering::Relaxed);
-            }
-            self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
+        for resource in retired {
+            crate::host::retire_resource(resource);
         }
     }
 
@@ -7967,7 +7999,7 @@ mod tests {
         assert_eq!((a, b), (4, 4 + heap.dynamic - 100));
         // 40 left at the end: 50 do not fit until something is given back.
         assert_eq!(heap.dynamic(50), None);
-        heap.release(heap.id(), a, 50);
+        heap.release(heap.id(), a, 50, true);
         assert_eq!(heap.dynamic(50), Some(4));
         assert_eq!(heap.dynamic(40), Some(4 + heap.dynamic - 40));
     }
@@ -7980,14 +8012,44 @@ mod tests {
         assert_ne!(a.id(), b.id());
         let first = a.dynamic(2).unwrap();
         let after_alloc = a.free.load(std::sync::atomic::Ordering::Relaxed);
-        a.release(b.id(), first, 2);
+        a.release(b.id(), first, 2, true);
         assert_eq!(
             a.free.load(std::sync::atomic::Ordering::Relaxed),
             after_alloc,
             "releasing with another heap's identity must not free slots"
         );
-        a.release(a.id(), first, 2);
+        a.release(a.id(), first, 2, true);
         assert_eq!(a.free.load(std::sync::atomic::Ordering::Relaxed), after_alloc + 2);
+    }
+
+    #[test]
+    fn releasing_dynamic_slots_removes_only_their_resource_owners() {
+        let (Some(host), Some(heap)) = (host(), HostHeap::new(false, 4)) else {
+            eprintln!("no host descriptor heap; skipped");
+            return;
+        };
+        let (buffer, _) = host.upload_buffer(256).expect("upload buffer");
+        let first = heap.dynamic(2).expect("two dynamic slots");
+        for slot in [0, first, first + 1] {
+            heap.keep_ref(slot, Some(&buffer));
+            assert!(heap.kept_in(slot).is_some());
+        }
+
+        heap.release(heap.id().wrapping_add(1), first, 1, true);
+        assert!(heap.kept_in(first).is_some());
+        heap.release(heap.id(), first, 1, true);
+        assert!(heap.kept_in(first).is_none());
+
+        heap.release(heap.id(), first, 1, true);
+        assert!(heap.kept_in(0).is_some());
+        assert!(heap.kept_in(first + 1).is_some());
+        heap.release(heap.id(), first + 1, 1, true);
+        assert!(heap.kept_in(first + 1).is_none());
+
+        let attached = heap.dynamic(1).expect("a dynamic slot");
+        heap.keep_ref(attached, Some(&buffer));
+        heap.release(heap.id(), attached, 1, false);
+        assert!(heap.kept_in(attached).is_some());
     }
 
     #[test]
@@ -8003,17 +8065,17 @@ mod tests {
         assert_eq!((first, left, right, rest), (4, 5, 7, 9));
 
         // Reallocating the left half puts the cursor back in the middle.
-        heap.release(heap.id(), left, 2);
+        heap.release(heap.id(), left, 2, true);
         assert_eq!(heap.dynamic(2), Some(left));
-        heap.release(heap.id(), left, 2);
-        heap.release(heap.id(), right, 2);
+        heap.release(heap.id(), left, 2, true);
+        heap.release(heap.id(), right, 2, true);
         assert_eq!(heap.dynamic(4), Some(left));
         assert_eq!(heap.dynamic(1), None);
 
         // A free slot at each physical end does not form a two-slot range.
-        heap.release(heap.id(), first, 1);
+        heap.release(heap.id(), first, 1, true);
         let last = first + heap.dynamic - 1;
-        heap.release(heap.id(), last, 1);
+        heap.release(heap.id(), last, 1, true);
         assert_eq!(heap.dynamic(2), None);
     }
 
@@ -8028,14 +8090,14 @@ mod tests {
         let c = heap.dynamic(4).unwrap();
         let rest = heap.dynamic(heap.dynamic - 9).unwrap();
         assert_eq!(heap.free.load(std::sync::atomic::Ordering::Relaxed), 0);
-        heap.release_many(heap.id().wrapping_add(1), [(a, 3), (c, 4)].into_iter());
+        heap.release_many(heap.id().wrapping_add(1), [(a, 3), (c, 4)].into_iter(), true);
         assert_eq!(heap.free.load(std::sync::atomic::Ordering::Relaxed), 0);
-        heap.release_many(heap.id(), [(a, 3), (c, 4), (a, 3)].into_iter());
+        heap.release_many(heap.id(), [(a, 3), (c, 4), (a, 3)].into_iter(), true);
         assert_eq!(heap.free.load(std::sync::atomic::Ordering::Relaxed), 7);
         assert_eq!(heap.dynamic(3), Some(a));
         assert_eq!(heap.dynamic(4), Some(c));
         assert_eq!(heap.dynamic(1), None);
-        heap.release_many(heap.id(), [(a, 3), (b, 2), (c, 4), (rest, heap.dynamic - 9)].into_iter());
+        heap.release_many(heap.id(), [(a, 3), (b, 2), (c, 4), (rest, heap.dynamic - 9)].into_iter(), true);
         assert_eq!(heap.free.load(std::sync::atomic::Ordering::Relaxed), heap.dynamic);
     }
 
@@ -8600,7 +8662,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
                     );
                 }
             }
-            h.release(h.id(), slot, 2);
+            h.release(h.id(), slot, 2, true);
         }
     }
 }
@@ -8768,7 +8830,7 @@ mod zero_alloc_tests {
         assert!(heap.kept_in(s0).is_none());
         assert!(matches!(crate::host::references(&buf_b), 1 | 2));
 
-        heap.release(heap.id(), s0, 1);
+        heap.release(heap.id(), s0, 1, true);
     }
 }
 

@@ -459,6 +459,55 @@ impl GraphicsState {
     }
 }
 
+/// For benches: title pipelines made from the pipelines known in `dir` whose
+/// key (as the early list has it) is in `keys`, each with its host pipeline
+/// made on this thread; at most `most`, and only those `keep` takes (by the
+/// host pipeline). The title objects live as long as the process.
+#[cfg(test)]
+pub(crate) fn bench_pipelines(
+    dir: &Path,
+    keys: &HashSet<String>,
+    most: usize,
+    mut keep: impl FnMut(&HostPipeline) -> bool,
+) -> Vec<crate::object::This> {
+    let mut places = HashMap::new();
+    walk_shaders(dir, |stage, hash, at, len| {
+        places.insert(hash, (stage, at, len));
+    });
+    let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else { return Vec::new() };
+    let mut entries = Vec::new();
+    walk_pipelines(dir, |_, bytes| {
+        let key: String = bytes.get(..16).unwrap_or_default().iter().map(|b| format!("{b:02x}")).collect();
+        if keys.contains(&key) {
+            entries.push(bytes.to_vec());
+        }
+    });
+    let mut read = |hash: &[u8; 32]| {
+        let &(_, at, len) = places.get(hash)?;
+        let mut bytes = vec![0; len as usize];
+        file.seek(SeekFrom::Start(at)).ok()?;
+        file.read_exact(&mut bytes).ok()?;
+        Some(bytes)
+    };
+    let mut made = Vec::new();
+    for entry in entries {
+        if made.len() >= most {
+            break;
+        }
+        let Some((shaders, g)) = parse(&entry, &mut read) else { continue };
+        let mut out = std::ptr::null();
+        let hr = super::hand_out(shaders, g, &super::PIPELINE_IIDS[0], &mut out);
+        if hr != crate::object::S_OK || out.is_null() {
+            continue;
+        }
+        let host = &super::pipeline(out).host;
+        if super::make::now(host) && super::make::ready(host).is_some_and(&mut keep) {
+            made.push(out);
+        }
+    }
+    made
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

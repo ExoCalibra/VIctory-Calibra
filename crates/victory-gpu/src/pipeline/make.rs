@@ -645,6 +645,19 @@ fn compute_waits() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_COMPUTE_WAIT").is_none_or(|v| v != "0"))
 }
 
+/// Why a draw or dispatch of `p` that did not run did not, as far as its
+/// host pipeline goes, without waiting for it: left out on purpose, or no
+/// host pipeline (being made, or refused); `None`: it has one.
+pub(crate) fn host_missing(p: &Pending) -> Option<bool> {
+    if p.left_out.is_some() {
+        return Some(true);
+    }
+    match p.made.get() {
+        Some(Some(_)) => None,
+        _ => Some(false),
+    }
+}
+
 /// Makes `p` on this thread if it is not made yet (waiting for a worker
 /// that is making it); whether it has a host pipeline.
 pub(crate) fn now(p: &Arc<Pending>) -> bool {
