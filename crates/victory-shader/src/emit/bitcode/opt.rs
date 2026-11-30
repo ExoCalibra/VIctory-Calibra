@@ -2440,8 +2440,14 @@ impl Module {
             Op::Bin(Bin::SDiv, _, rhs) => self
                 .int_k(*rhs)
                 .is_some_and(|(bits, k)| k != 0 && signed(bits, k) != -1),
+            // Keep `fdiv arcp` in its original block: NVIDIA's D3D12 DXIL
+            // compiler rejects large shaders (e.g. GTA VI `CS_InterpolateStrands`
+            // hair interpolation compute permutations) with `E_OUTOFMEMORY`
+            // (`0x8007000E`) when `LICM` hoists `fdiv arcp` out of a guarded
+            // `x != 0` branch into a loop preheader, matching `Op::Bin(Bin::SDiv, ..)`
+            // above which never hoisted float `fdiv`.
+            Op::FDivArcp(..) => false,
             Op::Bin(..)
-            | Op::FDivArcp(..)
             | Op::Cast(..)
             | Op::Cmp(..)
             | Op::Select(..)
@@ -7079,5 +7085,60 @@ mod tests {
         assert_eq!(count_raw_loads(&sm.m), 2);
         sm.m.optimise(DEAD | REUSE | LOADS);
         assert_eq!(count_raw_loads(&sm.m), 1);
+    }
+
+    #[test]
+    fn licm_does_not_hoist_fdiv_arcp_out_of_loop() {
+        use super::super::super::shader::Shader;
+        let mut s = Shader::new(false);
+        let entry = s.entry;
+        let header = s.m.new_block();
+        let div_bb = s.m.new_block();
+        let latch = s.m.new_block();
+        let exit = s.m.new_block();
+
+        let k0 = s.m.i32(0);
+        let k1 = s.m.i32(1);
+        let k4 = s.m.i32(4);
+        let f0 = s.m.f32(0);
+        let f1 = s.m.f32(1.0f32.to_bits());
+        let iu = s.m.undef(s.t.i32);
+        let m1 = s.m.i8(1);
+        let srv = s.heap_handle(entry, k0, false, false, (11, 0));
+        let uav = s.heap_handle(entry, k4, false, false, (11 | 0x1000, 0));
+        let loaded = s.op(entry, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[srv, k0, iu, m1, k4]);
+        let denom = s.m.extract(entry, loaded, 0);
+        s.m.terminate(entry, Term::Br(header));
+
+        let iv = s.m.phi(header, s.t.i32);
+        let is_zero = s.m.cmp(header, pred::OEQ, f0, denom);
+        s.m.terminate(header, Term::CondBr(is_zero, latch, div_bb));
+
+        let rcp = s.m.fdiv_arcp(div_bb, f1, denom);
+        s.m.terminate(div_bb, Term::Br(latch));
+
+        let val = s.m.phi(latch, s.t.f32);
+        s.m.set_phi(val, vec![(f0, header), (rcp, div_bb)]);
+        s.op(latch, "rawBufferStore.f32", Attr::NoUnwind, s.t.void, 140, &[uav, iv, iu, val, f0, f0, f0, m1, k4]);
+        let next = s.m.bin(latch, Bin::Add, iv, k1);
+        let more = s.m.cmp(latch, pred::IULT, next, k4);
+        s.m.terminate(latch, Term::CondBr(more, header, exit));
+        s.m.set_phi(iv, vec![(k0, entry), (next, latch)]);
+
+        s.m.terminate(exit, Term::Ret);
+
+        s.m.optimise(DEAD | FOLD | REUSE | FACTS | LOADS | LICM | BARRIERS);
+
+        // `FDivArcp` must remain inside `div_bb` (never hoisted to `entry`).
+        let in_entry = s.m.blocks[entry]
+            .body
+            .iter()
+            .any(|&i| matches!(s.m.insts[i as usize].op, Op::FDivArcp(..)));
+        let in_div = s.m.blocks[div_bb]
+            .body
+            .iter()
+            .any(|&i| matches!(s.m.insts[i as usize].op, Op::FDivArcp(..)));
+        assert!(!in_entry, "LICM must not hoist FDivArcp into loop preheader");
+        assert!(in_div, "FDivArcp must stay in its guarded loop block");
     }
 }
