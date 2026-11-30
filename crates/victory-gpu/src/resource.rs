@@ -2197,10 +2197,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
             // line. The 72% setting is unchanged; this only reserves headroom
             // inside it.
             let line = room_line(budget).saturating_sub(face_headroom_bytes());
-            let credited = used.saturating_sub(crate::pool::texture_room())
-                + crate::shadow::card_room_kept()
-                + targets_room_kept()
-                < line;
+            let credited = queue_use(used) < line;
             // The card's memory in use as the system counts it, with what
             // lies free in texture blocks (`VICTORY_ROOM_REAL`, on by default;
             // `=0` as before). Ported from readmet3xt-lab/foxhound commit
@@ -2229,6 +2226,21 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         }
         None => filled < WITHOUT_BUDGET,
     }
+}
+
+/// The card's memory in use as the texture queue counts it ([`room`]) and
+/// slot eviction with it ([`slot_evict`]): `used` as the system says, less
+/// what lies free in texture blocks, plus what is kept for card copies of
+/// title buffers not made yet and for render targets.
+#[cfg(windows)]
+fn queue_use(used: u64) -> u64 {
+    counted_use(used, crate::pool::texture_room(), crate::shadow::card_room_kept() + targets_room_kept())
+}
+
+/// [`queue_use`] from its parts.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn counted_use(used: u64, free_in_blocks: u64, kept: u64) -> u64 {
+    used.saturating_sub(free_in_blocks) + kept
 }
 
 /// How near its budget the card's memory in use may come before
@@ -3555,8 +3567,14 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
             let over_budget = used >= budget;
             let line_pct = (room_line(budget) * 100 / budget.max(1)).clamp(50, 97);
             let high = high.min(line_pct);
-            let low = low.min(high.saturating_sub(5).max(40));
-            let used = slot_plan_used(over_budget, used, crate::pool::texture_room());
+            let low = low.min(high.saturating_sub(6).max(40));
+            // Counted as the texture queue counts it, what is kept for card
+            // copies of buffers and for render targets included (#3829).
+            let used = if !over_budget && crate::toggled!("VICTORY_SLOT_EVICT_KEPT") {
+                queue_use(used)
+            } else {
+                slot_plan_used(over_budget, used, crate::pool::texture_room())
+            };
             let cap = if over_budget { cap.max(768 << 20) } else { cap };
             let (on, need) = slot_plan(EVICTING.load(Relaxed), budget, used, high, low, cap);
             EVICTING.store(on, Relaxed);
@@ -5183,6 +5201,28 @@ mod tests {
         assert!(host_protected_for(7, after(1_000)));
         assert!(host_protected_for(7, after(HOST_PROTECT_MS - 1)));
         assert!(!host_protected_for(7, after(HOST_PROTECT_MS)));
+    }
+
+    /// #3829's figures (RTX 4060 Ti 8 GB, budget 6,910 MB): the queue said
+    /// "no room" at 5,365 MB against its line of 5,272 MB while eviction,
+    /// without what is kept for card copies (115 MB) and render targets
+    /// (629 MB), saw 4,621 MB against its start line of 76 % and never
+    /// started. Counted as the queue counts it, it starts.
+    #[test]
+    fn slot_eviction_starts_where_the_queue_says_no_room() {
+        let mb = |v: u64| v << 20;
+        let (budget, used, free, kept) = (mb(6910), mb(5494), mb(873), mb(115 + 629));
+        let line = mb(5272);
+        let high = (line * 100 / budget).clamp(50, 97).min(85);
+        let low = 75u64.min(high.saturating_sub(6).max(40));
+        let queue = counted_use(used, free, kept);
+        assert_eq!(queue, mb(5365));
+        assert!(queue >= line, "the queue says no room");
+        let (on, _) = slot_plan(false, budget, counted_use(used, free, 0), high, low, mb(256));
+        assert!(!on, "without what is kept, eviction stays off");
+        let (on, need) = slot_plan(false, budget, queue, high, low, mb(256));
+        assert!(on, "counted as the queue counts it, eviction starts");
+        assert_eq!(need, mb(256), "capped at a pass's bytes");
     }
 
     #[test]
