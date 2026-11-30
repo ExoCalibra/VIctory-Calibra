@@ -266,7 +266,7 @@ impl<'a> Lower<'a> {
                     let miss = self.s.m.i32(bvh::MISS[k].to_bits());
                     let leaf = self.s.m.select(c, is_triangle, triangle[k], miss);
                     let r = self.s.m.select(c, is_box, boxes[k], leaf);
-                    self.write(inst, Reg::V(dst + k as u16), r, guard);
+                    self.write(inst, Reg::V(dst + k as u8), r, guard);
                 }
                 return Ok(());
             }

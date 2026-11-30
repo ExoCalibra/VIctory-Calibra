@@ -1551,6 +1551,38 @@ fn sampled_marks_dedup_across_dominating_blocks() {
     SAMPLED_MARKS_HERE.set(None);
 }
 
+fn lower_pixel(words: &[u32]) -> Result<Lowered, crate::ShaderError> {
+    let native = NativeProgram {
+        stage: HwStage::Ps,
+        wave64: false,
+        vgprs: 8,
+        layout: vec![],
+        used: vec![],
+        io: StageIo::Ps {
+            inputs: vec![],
+            input_addr: 0,
+            db_shader_control: 0,
+            patches: vec![],
+        },
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let p = ir::build(&native.code, false, 8).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
+    let io = io::raise(&p, &native).unwrap();
+    lower(&Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: vec![],
+        outputs: vec![],
+        prims: vec![],
+        mesh_stride: 0,
+    })
+}
+
 /// `s_mov_b32 s2, 0`, then a loop adding 1 to s2 `adds` times an iteration
 /// and leaving once `s_cmpk_eq_i32 s2, bound` (PS_IntegrateEnvBRDF
 /// a467d848ace5810d's shape: four adds, 0x400).

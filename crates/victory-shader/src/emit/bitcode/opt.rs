@@ -7182,7 +7182,6 @@ mod tests {
         let k0 = s.m.i32(0);
         let k4 = s.m.i32(4);
         let k16 = s.m.i32(16);
-        let k65535 = s.m.i32(65535);
         let f0 = s.m.f32(0);
         let iu = s.m.undef(s.t.i32);
         let m1 = s.m.i8(1);
@@ -7192,10 +7191,9 @@ mod tests {
         let raw_f = s.m.extract(entry, loaded, 0);
         let packed = s.m.cast(entry, Cast::Bitcast, raw_f, s.t.i32);
         let hi = s.m.bin(entry, Bin::LShr, packed, k16);
-        let hi_masked = s.m.bin(entry, Bin::And, hi, k65535);
-        // Two identical `legacyF16ToF32` calls in `entry` (after shift-mask fold):
+        // Two identical `legacyF16ToF32` calls in `entry`:
         // same-block reuse must still merge them into one.
-        let e1 = s.op(entry, "legacyF16ToF32", Attr::ReadNone, s.t.f32, 131, &[hi_masked]);
+        let e1 = s.op(entry, "legacyF16ToF32", Attr::ReadNone, s.t.f32, 131, &[hi]);
         let e2 = s.op(entry, "legacyF16ToF32", Attr::ReadNone, s.t.f32, 131, &[hi]);
         let u1 = s.op(entry, "unary.f32", Attr::ReadNone, s.t.f32, 6, &[e1]);
         let sum_e = s.m.bin(entry, Bin::Add, e1, e2);

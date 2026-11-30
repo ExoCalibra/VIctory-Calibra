@@ -4430,7 +4430,7 @@ impl State {
             && p.stages.first().and_then(|s| s.shader.ambient) == Some(role)
             && miss_left_out(
                 *KEEP.get_or_init(|| crate::switch::on("VICTORY_RAYMISS_KEEP")),
-                crate::ambient::on(role),
+                crate::ambient::specular_on(),
                 self.miss_layer(p),
             )
     }

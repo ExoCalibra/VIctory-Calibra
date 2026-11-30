@@ -148,6 +148,11 @@ pub(crate) fn on() -> bool {
     (set() != Set::Off || specular().is_some()) && !crate::pipeline::builder_runs()
 }
 
+/// Whether the reflection stand-in (`VICTORY_AMBIENT_SPECULAR`) is active.
+pub(crate) fn specular_on() -> bool {
+    specular().is_some() && !crate::pipeline::builder_runs()
+}
+
 /// `VICTORY_AMBIENT_SPECULAR=<share>[,<sky>]`: reflections whose rays found
 /// nothing take `share` of the estimate along the reflected direction
 /// instead of the sky's light; `sky` (0 to 1, 0 if not given) of them stays
