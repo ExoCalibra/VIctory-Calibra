@@ -143,7 +143,7 @@ pub(super) fn read_by(runs: &[&HostList], mut ranges: Vec<(usize, usize)>) -> bo
 ///
 /// # Safety
 /// An open list.
-unsafe fn wait_for_all(host: &Host, list: &ID3D12GraphicsCommandList) {
+unsafe fn wait_for_all(host: &Host, list: &HostList) {
     static ENHANCED: OnceLock<bool> = OnceLock::new();
     let enhanced = *ENHANCED.get_or_init(|| {
         let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
@@ -159,14 +159,14 @@ unsafe fn wait_for_all(host: &Host, list: &ID3D12GraphicsCommandList) {
     });
     // SAFETY: the caller's.
     unsafe {
-        if enhanced && let Ok(list) = list.cast::<ID3D12GraphicsCommandList7>() {
+        if enhanced && let Some(list7) = list.list7() {
             let all = [D3D12_GLOBAL_BARRIER {
                 SyncBefore: D3D12_BARRIER_SYNC_ALL,
                 SyncAfter: D3D12_BARRIER_SYNC_ALL,
                 AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
                 AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
             }];
-            list.Barrier(&[D3D12_BARRIER_GROUP {
+            list7.Barrier(&[D3D12_BARRIER_GROUP {
                 Type: D3D12_BARRIER_TYPE_GLOBAL,
                 NumBarriers: 1,
                 Anonymous: D3D12_BARRIER_GROUP_0 {
@@ -194,7 +194,7 @@ unsafe fn wait_for_all(host: &Host, list: &ID3D12GraphicsCommandList) {
                 }),
             },
         };
-        list.ResourceBarrier(&[alias, uav]);
+        list.list.ResourceBarrier(&[alias, uav]);
     }
 }
 
@@ -272,7 +272,7 @@ impl HostList {
         to.refresh(self, dst as u64, len as u64);
         // SAFETY (both): an open list; live buffers (the list holds the
         // copies and its scratch memory), ranges inside them.
-        unsafe { wait_for_all(host, &self.list) };
+        unsafe { wait_for_all(host, self) };
         match (&own, &scratch) {
             (Some(from), _) => {
                 from.refresh(self, src as u64, len as u64);
@@ -284,7 +284,7 @@ impl HostList {
                     unsafe {
                         self.list.CopyBufferRegion(&between, 0, &from.buffer, offset, len as u64);
                         self.list.ResourceBarrier(&[transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-                        wait_for_all(host, &self.list);
+                        wait_for_all(host, self);
                         self.list.CopyBufferRegion(&to.buffer, at, &between, 0, len as u64);
                     }
                 } else {
@@ -297,7 +297,7 @@ impl HostList {
             },
             (None, None) => return false,
         }
-        unsafe { wait_for_all(host, &self.list) };
+        unsafe { wait_for_all(host, self) };
         STATS[0].fetch_add(1, Ordering::Relaxed);
         STATS[1].fetch_add(len as u64, Ordering::Relaxed);
         to.gpu_writes(self, dst as u64, len as u64);
@@ -388,7 +388,7 @@ impl HostList {
                     D3D12_RESOURCE_STATE_COPY_DEST,
                 )]);
             }
-            wait_for_all(host, &self.list);
+            wait_for_all(host, self);
             self.list.CopyBufferRegion(&cbv_buf, at, &from.buffer, from.offset(src as u64), len as u64);
             self.list.ResourceBarrier(&[transition(
                 &cbv_buf,
@@ -415,10 +415,10 @@ impl HostList {
         STATS[3].fetch_add(1, Ordering::Relaxed);
         // SAFETY: an open list; live buffers, ranges inside them.
         unsafe {
-            wait_for_all(host, &self.list);
+            wait_for_all(host, self);
             self.list.CopyBufferRegion(&between, 0, &from.buffer, from.offset(src as u64), len as u64);
             self.list.ResourceBarrier(&[transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-            wait_for_all(host, &self.list);
+            wait_for_all(host, self);
         }
         Some(between)
     }

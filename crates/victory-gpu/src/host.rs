@@ -1732,6 +1732,14 @@ pub(crate) struct HostList {
     /// one, which keeps the most memory its list ever recorded into it, goes.
     allocator: Mutex<(ID3D12CommandAllocator, u64)>,
     pub(crate) list: ID3D12GraphicsCommandList,
+    /// Cached COM sub-interfaces queried once at creation so hot recording paths
+    /// (`DispatchMesh`, `OMSetDepthBounds`, `WriteBufferImmediate`, BVH builds,
+    /// enhanced barriers) avoid per-call `QueryInterface` + `Release` traffic.
+    list1: Option<ID3D12GraphicsCommandList1>,
+    list2: Option<ID3D12GraphicsCommandList2>,
+    list4: Option<ID3D12GraphicsCommandList4>,
+    list6: Option<ID3D12GraphicsCommandList6>,
+    list7: Option<ID3D12GraphicsCommandList7>,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
     /// Upload memory for data the list's draws make (expanded vertices),
@@ -5770,6 +5778,11 @@ impl Host {
             }
             Ok(HostList {
                 allocator: Mutex::new((allocator, now_ms())),
+                list1: list.cast::<ID3D12GraphicsCommandList1>().ok(),
+                list2: list.cast::<ID3D12GraphicsCommandList2>().ok(),
+                list4: list.cast::<ID3D12GraphicsCommandList4>().ok(),
+                list6: list.cast::<ID3D12GraphicsCommandList6>().ok(),
+                list7: list.cast::<ID3D12GraphicsCommandList7>().ok(),
                 list,
                 deferred: Mutex::default(),
                 scratch: Mutex::default(),
@@ -8204,6 +8217,31 @@ impl Host {
 }
 
 impl HostList {
+    #[inline]
+    pub(crate) fn list1(&self) -> Option<&ID3D12GraphicsCommandList1> {
+        self.list1.as_ref()
+    }
+
+    #[inline]
+    pub(crate) fn list2(&self) -> Option<&ID3D12GraphicsCommandList2> {
+        self.list2.as_ref()
+    }
+
+    #[inline]
+    pub(crate) fn list4(&self) -> Option<&ID3D12GraphicsCommandList4> {
+        self.list4.as_ref()
+    }
+
+    #[inline]
+    pub(crate) fn list6(&self) -> Option<&ID3D12GraphicsCommandList6> {
+        self.list6.as_ref()
+    }
+
+    #[inline]
+    pub(crate) fn list7(&self) -> Option<&ID3D12GraphicsCommandList7> {
+        self.list7.as_ref()
+    }
+
     /// Whether `ambient::after` already ran `place` + `gather` for `key` on
     /// this command list with no intervening reset, radiance update, or depth write.
     pub(crate) fn ambient_gathered(&self, key: (u64, [u32; 2])) -> bool {
@@ -9650,7 +9688,7 @@ impl HostList {
         if !card_budget() {
             return None;
         }
-        self.list.cast::<ID3D12GraphicsCommandList2>().ok()?;
+        self.list2()?;
         let buffer = host()?.uav_buffer(256)?;
         name(&buffer, || "indirect budget".to_owned());
         Some(buffer)
@@ -9660,7 +9698,7 @@ impl HostList {
     /// copy of the budget: common, written as a copy, then left for
     /// unordered access until the list closes ([`HostList::card_budget_out`]).
     fn zero_card_budget(&self, card: &ID3D12Resource) {
-        let Ok(list2) = self.list.cast::<ID3D12GraphicsCommandList2>() else {
+        let Some(list2) = self.list2() else {
             return;
         };
         // SAFETY: a live buffer.

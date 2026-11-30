@@ -3179,7 +3179,7 @@ impl HwRtManager {
     /// copies; the title's is set again before its next dispatch).
     fn execute_blas_batch(&self, list: &HostList, bound: &mut bool, builds: &[OwnedBuild]) {
         let _span = crate::timeline::span("hwrt: BLAS batch");
-        let Ok(list4) = list.list.cast::<ID3D12GraphicsCommandList4>() else {
+        let Some(list4) = list.list4() else {
             return;
         };
         let started = std::time::Instant::now();
@@ -3625,7 +3625,7 @@ impl HwRtManager {
             return;
         }
         let _span = crate::timeline::span("hwrt: TLAS build");
-        let Ok(list4) = list.list.cast::<ID3D12GraphicsCommandList4>() else {
+        let Some(list4) = list.list4() else {
             return;
         };
         if b.dest_va == 0 {
