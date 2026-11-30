@@ -100,6 +100,207 @@ const MEM_WRITE_WATCH: u32 = 0x20_0000;
 /// panels and faces (#218). Kept here: this crate does not depend on the shader crate.
 const TITLE_TOP_BITS: u32 = 37;
 
+/// Address space kept free for the title in [4 GiB, 2^37) from the start
+/// (`VICTORY_TITLE_SPARE_MB`, 8,192 by default, 0: none). On some PCs the
+/// window is full by the time the title asks for its 6.5 GB heap
+/// (`XMemVirtualAlloc refused size=6538919936 ... os error 8`, then the
+/// crash at +0x1e6c284): reservations made after ours take it. The spare
+/// is given back and the title's request is tried again.
+static TITLE_SPARE: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
+
+/// Reserves [`TITLE_SPARE`] (address space only); call it first thing.
+pub fn reserve_title_spare() {
+    const MEM_TOP_DOWN: u32 = 0x10_0000;
+    let mb = std::env::var("VICTORY_TITLE_SPARE_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(8192);
+    if mb == 0 {
+        return;
+    }
+    let (lowest, highest) = address_range(0);
+    let mut requirements = MEM_ADDRESS_REQUIREMENTS {
+        LowestStartingAddress: lowest as *mut c_void,
+        HighestEndingAddress: highest as *mut c_void,
+        Alignment: 0,
+    };
+    let mut parameter = MEM_EXTENDED_PARAMETER::default();
+    parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
+    parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+    // SAFETY: a fresh reservation; the parameter points at `requirements`,
+    // which outlives the call.
+    let at = unsafe {
+        VirtualAlloc2(
+            GetCurrentProcess(),
+            std::ptr::null(),
+            mb << 20,
+            MEM_RESERVE | MEM_TOP_DOWN,
+            PAGE_NOACCESS,
+            &mut parameter,
+            1,
+        )
+    };
+    if at.is_null() {
+        tracing::warn!(mb, error = %std::io::Error::last_os_error(), "title spare not reserved");
+        return;
+    }
+    *TITLE_SPARE.lock().unwrap_or_else(|e| e.into_inner()) = at as usize;
+    tracing::info!(mb, at = format_args!("{at:p}"), "address space kept for the title (VICTORY_TITLE_SPARE_MB)");
+}
+
+/// Gives [`TITLE_SPARE`] back: whether there was one.
+fn release_title_spare() -> bool {
+    let mut spare = TITLE_SPARE.lock().unwrap_or_else(|e| e.into_inner());
+    if *spare == 0 {
+        return false;
+    }
+    // SAFETY: our own reservation, nothing in it.
+    let freed = unsafe { VirtualFree(*spare as *mut c_void, 0, MEM_RELEASE) } != 0;
+    *spare = 0;
+    freed
+}
+
+/// The largest free run of addresses in [`lowest`, `highest`], and how many
+/// free runs there are: said when a reservation there is refused.
+fn largest_free_gap(lowest: usize, highest: usize) -> (usize, usize) {
+    const MEM_FREE: u32 = 0x1_0000;
+    let (mut at, mut best, mut runs) = (lowest, 0usize, 0usize);
+    while at < highest {
+        // SAFETY: plain data, filled by the call.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: `info` is an out-parameter of the right size.
+        let n = unsafe {
+            VirtualQueryEx(GetCurrentProcess(), at as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>())
+        };
+        if n == 0 || info.RegionSize == 0 {
+            break;
+        }
+        let end = (info.BaseAddress as usize).saturating_add(info.RegionSize).min(highest);
+        if info.State == MEM_FREE {
+            runs += 1;
+            best = best.max(end - at);
+        }
+        at = end;
+    }
+    (best, runs)
+}
+
+/// Whether the title's reservations in its window are placed at an address
+/// our own walk of the window found ([`reserve_first_fit`]), not by the
+/// system's search (`VICTORY_XMEM_OWN_SEARCH=0`: the system's, as before).
+/// On a second start with a saved pipeline library, its pipelines starting
+/// early beside the title's 3.9 GB placeholder, the system's search for that
+/// placeholder ran 27 s in the kernel (`nt!RtlFindClearBitsEx` under
+/// `MiFindEmptyAddressRange`) holding the process's address-space lock; the
+/// graphics kernel's memory manager (`dxgmms2`), waiting for that lock under
+/// its own, held up every program's GPU allocations behind it, and the PC
+/// needed its power button (a kernel dump, trustno1-coder/VIctory-NVIDIA#3765,
+/// also #2737). A walk of the regions (`VirtualQueryEx`, a few hundred) holds
+/// no lock that long, and an address given to the system is not searched for:
+/// with it, the same saved library started twice on the reporter's PC.
+fn own_search() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var_os("VICTORY_XMEM_OWN_SEARCH").is_some_and(|v| v == "0");
+        tracing::info!(
+            on,
+            "the title's reservations in its window are placed by our own walk of it, not the system's search (VICTORY_XMEM_OWN_SEARCH=0: the system's)"
+        );
+        on
+    })
+}
+
+/// The first address from `from` at which `size` bytes, `align`ed (64 KiB at
+/// least, the allocation granularity), fit inside one free region of
+/// `regions` (start, length, free; in address order) and end by `highest`
+/// (the window's last address, inclusive). Regions are read only as far as
+/// the first that holds it.
+fn first_fit(
+    regions: impl IntoIterator<Item = (usize, usize, bool)>,
+    from: usize,
+    highest: usize,
+    size: usize,
+    align: usize,
+) -> Option<usize> {
+    let align = align.max(64 << 10).next_power_of_two();
+    let limit = highest.saturating_add(1);
+    regions.into_iter().filter(|&(_, _, free)| free).find_map(|(start, len, _)| {
+        let end = start.saturating_add(len).min(limit);
+        let at = start.max(from).checked_add(align - 1)? & !(align - 1);
+        (at < end && end - at >= size).then_some(at)
+    })
+}
+
+/// This process's regions of addresses from `from` up to `highest`: start,
+/// length and whether free, in address order, each asked for as it is read.
+fn regions(from: usize, highest: usize) -> impl Iterator<Item = (usize, usize, bool)> {
+    const MEM_FREE: u32 = 0x1_0000;
+    let mut at = from;
+    std::iter::from_fn(move || {
+        if at > highest {
+            return None;
+        }
+        // SAFETY: plain data, filled by the call.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: `info` is an out-parameter of the right size.
+        let n = unsafe {
+            VirtualQueryEx(GetCurrentProcess(), at as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>())
+        };
+        let start = info.BaseAddress as usize;
+        let next = start.saturating_add(info.RegionSize);
+        if n == 0 || info.RegionSize == 0 || next <= at {
+            return None;
+        }
+        at = next;
+        Some((start, info.RegionSize, info.State == MEM_FREE))
+    })
+}
+
+/// Reserves (or reserves and commits, as `kind` says) `size` bytes in
+/// [`lowest`, `highest`] at the first place [`first_fit`] finds there, the
+/// address given to the system so that it searches nothing. Tried a few
+/// times, further on each time, as another thread may take the place between
+/// the walk and the call; `None` when nothing fits or every try was refused
+/// (the system's own search is asked then).
+fn reserve_first_fit(
+    lowest: usize,
+    highest: usize,
+    size: usize,
+    align: usize,
+    kind: u32,
+    protect: u32,
+) -> Option<*mut c_void> {
+    let step = align.max(64 << 10).next_power_of_two();
+    // Not from 0 (the 32-bit window's start): a null address is the system's
+    // to choose, anywhere.
+    let mut from = lowest.max(step);
+    for _ in 0..4 {
+        let at = first_fit(regions(from, highest), from, highest, size, align)?;
+        // SAFETY: a free range of our own addresses, as the walk just found
+        // it; the system refuses it if it has been taken since.
+        let got = unsafe { VirtualAlloc2(GetCurrentProcess(), at as *const c_void, size, kind, protect, std::ptr::null_mut(), 0) };
+        if !got.is_null() {
+            return Some(got);
+        }
+        from = at.saturating_add(step);
+    }
+    None
+}
+
+/// For tests: `VICTORY_TEST_REFUSE_MB=<n>` acts as if Windows refused the
+/// title's first reservation of `n` MiB (rounded down) at an address of our
+/// choice: 6236 for its 6.5 GB heap.
+fn refuse_for_test(size: usize) -> bool {
+    static AT_LEAST: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let Some(at_least) = *AT_LEAST.get_or_init(|| {
+        std::env::var("VICTORY_TEST_REFUSE_MB").ok()?.trim().parse::<usize>().ok().map(|mb| mb << 20)
+    }) else {
+        return false;
+    };
+    size >> 20 == at_least >> 20 && !DONE.swap(true, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The addresses XMem `flags` allow, first and last: the low 4 GiB for
 /// 32-bit memory; else from 4 GiB (kept for 32-bit requests, which the
 /// title's big pools would otherwise crowd out) up to 46 down to 40 bits
@@ -185,24 +386,56 @@ pub extern "system" fn XMemVirtualAlloc(
     if watch_placement || constrained && kind & MEM_RESERVE_PLACEHOLDER == 0 {
         kind |= MEM_WRITE_WATCH;
     }
-    // SAFETY: the title's own arguments, cleaned of console bits; the
-    // parameter points at `requirements`, which outlives the call.
-    let mut allocate = |kind| unsafe {
-        VirtualAlloc2(
-            GetCurrentProcess(),
-            base,
-            size,
-            kind,
-            protect,
-            if constrained {
-                &mut parameter
-            } else {
-                std::ptr::null_mut()
-            },
-            constrained.into(),
-        )
+    const MEM_TOP_DOWN: u32 = 0x10_0000;
+    let align = requirements.Alignment;
+    let mut allocate = |kind: u32| {
+        // In the window, at the place our own walk of it found (see
+        // [`own_search`]); from its top, as the system finds it.
+        if constrained
+            && kind & MEM_TOP_DOWN == 0
+            && own_search()
+            && let Some(at) = reserve_first_fit(lowest, highest, size, align, kind, protect)
+        {
+            return at;
+        }
+        // SAFETY: the title's own arguments, cleaned of console bits; the
+        // parameter points at `requirements`, which outlives the call.
+        unsafe {
+            VirtualAlloc2(
+                GetCurrentProcess(),
+                base,
+                size,
+                kind,
+                protect,
+                if constrained {
+                    &mut parameter
+                } else {
+                    std::ptr::null_mut()
+                },
+                constrained.into(),
+            )
+        }
     };
-    let mut at = allocate(kind);
+    let mut at = if constrained && refuse_for_test(size) { std::ptr::null_mut() } else { allocate(kind) };
+    if at.is_null() && constrained {
+        let error = std::io::Error::last_os_error();
+        let (gap, runs) = largest_free_gap(lowest, highest);
+        let spare = release_title_spare();
+        if spare {
+            at = allocate(kind);
+        }
+        tracing::warn!(
+            size,
+            kind = format_args!("{kind:#x}"),
+            flags = format_args!("{flags:#x}"),
+            %error,
+            largest_free_mb = gap >> 20,
+            free_runs = runs,
+            spare_given_back = spare,
+            at = format_args!("{at:p}"),
+            "XMemVirtualAlloc: no room at first in the title's window"
+        );
+    }
     if at.is_null() && watch_placement {
         // Keep the title's placement usable if the host refuses to watch it.
         kind &= !MEM_WRITE_WATCH;
@@ -3048,6 +3281,60 @@ mod tests {
         let process = unsafe { GetCurrentProcess() };
         assert_eq!(XMemVirtualQuery(process, address, &mut info), 1);
         info
+    }
+
+    /// The first free region that holds the size from an aligned start, in
+    /// the window: taken regions and gaps too small are passed over, the
+    /// start is aligned up, and nothing past the window's end is used.
+    #[test]
+    fn our_own_search_takes_the_first_aligned_room_in_the_window() {
+        const M2: usize = 2 << 20;
+        let regions = [
+            (0x1_0000_0000, 0x1000_0000, false), // taken
+            (0x1_1000_0000, 0x10_0000, true),    // 1 MiB free: too small
+            (0x1_1010_0000, 0x1000_0000, false), // taken
+            (0x1_2010_0000, 0x4000_0000, true),  // 1 GiB free, not 2 MiB aligned
+        ];
+        let fit = |from, highest, size, align| first_fit(regions, from, highest, size, align);
+        // 64 KiB (or no alignment asked): the second free region, at its start.
+        assert_eq!(fit(0x1_0000_0000, usize::MAX, 0x2000_0000, PAGE), Some(0x1_2010_0000));
+        assert_eq!(fit(0x1_0000_0000, usize::MAX, 0x2000_0000, 0), Some(0x1_2010_0000));
+        // 2 MiB: its start rounded up.
+        assert_eq!(fit(0x1_0000_0000, usize::MAX, 0x2000_0000, M2), Some(0x1_2020_0000));
+        // The 1 MiB gap holds 512 KiB.
+        assert_eq!(fit(0x1_0000_0000, usize::MAX, 0x8_0000, PAGE), Some(0x1_1000_0000));
+        // Bigger than any free region: nothing.
+        assert_eq!(fit(0x1_0000_0000, usize::MAX, 0x8000_0000, PAGE), None);
+        // A window that ends inside the free region: only what fits before its end.
+        assert_eq!(fit(0x1_0000_0000, 0x1_2010_0000 + 0x2000_0000 - 1, 0x2000_0000, PAGE), Some(0x1_2010_0000));
+        assert_eq!(fit(0x1_0000_0000, 0x1_2010_0000 + 0x1000_0000 - 1, 0x2000_0000, PAGE), None);
+        // Searching on from further in (a retry): past the first place.
+        assert_eq!(fit(0x1_2010_0000 + PAGE, usize::MAX, 0x2000_0000, PAGE), Some(0x1_2011_0000));
+    }
+
+    /// On this process's own addresses: a reservation lands in the window,
+    /// aligned, at the first room the walk finds, and one made after it at
+    /// that room is placed elsewhere. A window with no room gives nothing
+    /// (the system's search is asked then).
+    #[test]
+    fn our_own_search_places_reservations_in_the_window() {
+        const M2: usize = 2 << 20;
+        let (lowest, highest) = address_range(0);
+        let release = |p: *mut c_void| {
+            // SAFETY: a reservation of this test's, nothing in it.
+            assert!(unsafe { VirtualFree(p, 0, MEM_RELEASE) } != 0);
+        };
+        let reserve = |size| reserve_first_fit(lowest, highest, size, M2, MEM_RESERVE, PAGE_NOACCESS);
+        let a = reserve(8 * M2).expect("room in the title's window");
+        let at = a as usize;
+        assert!(at >= lowest && at + 8 * M2 - 1 <= highest && at.is_multiple_of(M2), "{at:#x}");
+        // The walk sees it taken: a window that is only `a` has no room.
+        assert_eq!(regions(at, at).next(), Some((at, 8 * M2, false)));
+        assert!(reserve_first_fit(at, at + 8 * M2 - 1, M2, M2, MEM_RESERVE, PAGE_NOACCESS).is_none());
+        let b = reserve(8 * M2).expect("more room in the title's window");
+        assert!(b as usize >= at + 8 * M2 || (b as usize) + 8 * M2 <= at, "{b:p} overlaps {a:p}");
+        release(b);
+        release(a);
     }
 
     #[test]

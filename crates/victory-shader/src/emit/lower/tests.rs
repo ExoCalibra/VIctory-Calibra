@@ -1269,3 +1269,116 @@ fn divergent_broadcast_quad_read_is_guarded() {
     l.quad_read(x, [0, 1, 2, 3]);
     assert_eq!(l.s.m.call_args(ballot).count(), 1, "the identity path added a guard");
 }
+
+#[test]
+fn scrub_nan_uses_bitwise_iuge_and_clamp_hdr_replaces_nan_with_zero() {
+    use super::Lower;
+    use crate::emit::bitcode::pred;
+
+    let words = [0x7E02_0281, S_ENDPGM];
+    let code: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+    let native = NativeProgram {
+        stage: HwStage::Ps,
+        wave64: false,
+        vgprs: 8,
+        layout: vec![],
+        used: vec![],
+        io: StageIo::Ps {
+            inputs: vec![],
+            input_addr: 0,
+            db_shader_control: 0,
+            patches: vec![],
+        },
+        code,
+    };
+    let p = ir::build(&native.code, false, 8).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+    let io = io::raise(&p, &native).unwrap();
+    let parts = Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: vec![],
+        outputs: vec![],
+        prims: vec![],
+        mesh_stride: 0,
+    };
+    let bad = std::collections::HashMap::new();
+    let mut l = Lower::new(&parts, &bad);
+
+    let zero = l.s.m.f32(0);
+    let max = l.s.m.f32(super::HDR_MAX.to_bits());
+    // Non-constant f32 SSA value so the emitted bit-test DAG is evaluated directly.
+    let z_i32 = l.s.m.i32(0);
+    let raw = l.s.m.bin(l.cur, crate::emit::bitcode::Bin::Add, z_i32, z_i32);
+    let sample = l.s.m.cast(l.cur, crate::emit::bitcode::Cast::Bitcast, raw, l.s.t.f32);
+
+    let preds_before = l.s.m.cmp_preds().len();
+    let scrubbed = l.scrub_nan_value(sample);
+    let scrub_preds = &l.s.m.cmp_preds()[preds_before..];
+    assert!(
+        !scrub_preds.contains(&pred::UGE),
+        "scrub_nan must not rely on FP fcmp uge (fast-math foldable)"
+    );
+    assert!(
+        scrub_preds.contains(&pred::IUGE),
+        "scrub_nan must compare masked exponent bits via integer IUGE"
+    );
+    let (scrub_cond, scrub_t, scrub_f) = l
+        .s
+        .m
+        .select_operands(scrubbed)
+        .expect("scrub_nan must emit a select");
+    assert_eq!(scrub_t, zero, "scrub_nan must select 0.0 on NaN/Inf");
+    assert_eq!(scrub_f, sample, "scrub_nan must preserve finite values");
+
+    let preds_before_clamp = l.s.m.cmp_preds().len();
+    let clamped = l.clamp_hdr_value(sample);
+    let clamp_preds = &l.s.m.cmp_preds()[preds_before_clamp..];
+    assert!(
+        clamp_preds.contains(&pred::IUGT),
+        "clamp_hdr must detect NaN via bitwise IUGT"
+    );
+    let (clamp_cond, clamp_t, _) = l
+        .s
+        .m
+        .select_operands(clamped)
+        .expect("clamp_hdr must emit a select");
+    assert_eq!(clamp_t, zero, "clamp_hdr must replace NaN with 0.0");
+    assert_ne!(clamp_t, max, "clamp_hdr must not replace NaN with +65024.0");
+
+    let cases: &[(&str, u32, bool, bool)] = &[
+        ("+0.0", 0x0000_0000, false, false),
+        ("-0.0", 0x8000_0000, false, false),
+        ("+min_subnormal", 0x0000_0001, false, false),
+        ("-min_subnormal", 0x8000_0001, false, false),
+        ("+max_subnormal", 0x007F_FFFF, false, false),
+        ("-max_subnormal", 0x807F_FFFF, false, false),
+        ("+1.5", 1.5f32.to_bits(), false, false),
+        ("-1.5", (-1.5f32).to_bits(), false, false),
+        ("+f32::MAX", f32::MAX.to_bits(), false, false),
+        ("-f32::MAX", (-f32::MAX).to_bits(), false, false),
+        ("+inf", 0x7F80_0000, true, false),
+        ("-inf", 0xFF80_0000, true, false),
+        ("+sNaN", 0x7F80_0001, true, true),
+        ("-sNaN", 0xFF80_0001, true, true),
+        ("+qNaN", 0x7FC0_0000, true, true),
+        ("-qNaN", 0xFFC0_0000, true, true),
+        ("-NaN_max_payload", 0xFFFF_FFFF, true, true),
+    ];
+    for &(label, bits, want_scrub, want_clamp_nan) in cases {
+        assert_eq!(
+            l.s.m.eval_i32_cond(scrub_cond, sample, bits),
+            Some(want_scrub),
+            "scrub_nan condition mismatch for {label} ({bits:#010x})"
+        );
+        assert_eq!(
+            l.s.m.eval_i32_cond(clamp_cond, sample, bits),
+            Some(want_clamp_nan),
+            "clamp_hdr NaN condition mismatch for {label} ({bits:#010x})"
+        );
+    }
+}

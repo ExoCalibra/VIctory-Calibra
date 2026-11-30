@@ -410,15 +410,29 @@ pub(crate) static TWINS: [std::sync::atomic::AtomicU64; 4] =
 pub(crate) static PLANES: [std::sync::atomic::AtomicU64; 3] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
-/// Whether title texture `this` already has a lazily allocated colour twin.
+/// Whether title texture `this` has a colour twin; made eagerly unless
+/// `VICTORY_LAZY_TWINS=1` so no sync into the twin is skipped.
 #[cfg(windows)]
 pub(crate) fn has_twin(this: This) -> bool {
     if this.is_null() {
         return false;
     }
+    if !lazy_twins() {
+        // Made at the first question, so no sync into the twin is skipped
+        // (a twin made later started from stale content: block artifacts).
+        return ensure_twin(this).is_some();
+    }
     let r = resource(this);
     let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
     made.as_ref().is_some_and(|(_, twin)| twin.is_some())
+}
+
+/// `VICTORY_LAZY_TWINS=1`: a depth texture's colour twin is made only when a
+/// view first needs it, and syncs into it are skipped until then.
+#[cfg(windows)]
+fn lazy_twins() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LAZY_TWINS").is_some_and(|v| v == "1"))
 }
 
 /// Ensures title texture `this`'s depth-UAV colour twin is allocated if eligible.
@@ -677,6 +691,135 @@ pub(crate) fn family(format: u32) -> u32 {
     }
 }
 
+/// Whether D3D12 allows a direct texture-to-texture `CopyTextureRegion`
+/// (or `CopyResource`) between `a` and `b` without an intermediate buffer.
+pub(crate) fn copy_compatible(a: u32, b: u32) -> bool {
+    let (fa, fb) = (family(a), family(b));
+    if fa == fb {
+        return true;
+    }
+    let pair = |p: fn(u32) -> bool, q: fn(u32) -> bool| (p(fa) && q(fb)) || (q(fa) && p(fb));
+    // BC1 (70) / BC4 (79) <-> R16G16B16A16 (9) / R32G32 (15)
+    let bc64 = |f| matches!(f, 70 | 79);
+    let raw64 = |f| matches!(f, 9 | 15);
+    // BC2 (73) / BC3 (76) / BC5 (82) / BC6H (94) / BC7 (97) <-> R32G32B32A32 (1)
+    let bc128 = |f| matches!(f, 73 | 76 | 82 | 94 | 97);
+    let raw128 = |f| f == 1;
+    // R9G9B9E5_SHAREDEXP (67) <-> R32 (39, excluding D32_FLOAT = 40)
+    let shared_exp = |f| f == 67;
+    let r32 = |f| f == 39;
+    let depth32 = a == 40 || b == 40;
+    pair(bc64, raw64) || pair(bc128, raw128) || (!depth32 && pair(shared_exp, r32))
+}
+
+/// Computes the intermediate buffer footprint `(width, height, depth, row_pitch, total_bytes)`
+/// for bouncing a cross-format texture copy of `copy_w x copy_h x copy_d` texels
+/// between `src_fmt` and `dst_fmt`, when both share the same element/block geometry.
+pub(crate) fn copy_bounce_layout(
+    src_fmt: u32,
+    dst_fmt: u32,
+    copy_w: u64,
+    copy_h: u64,
+    copy_d: u64,
+) -> Option<(u32, u32, u32, u32, u64)> {
+    let (elem, block) = element(src_fmt)?;
+    if element(dst_fmt) != Some((elem, block)) || copy_w == 0 || copy_h == 0 || copy_d == 0 {
+        return None;
+    }
+    let fp_w = copy_w.next_multiple_of(block);
+    let fp_h = copy_h.next_multiple_of(block);
+    let blocks_x = fp_w / block;
+    let blocks_y = fp_h / block;
+    let row_bytes = blocks_x * elem;
+    let row_pitch = row_bytes.max(1).next_multiple_of(256);
+    let total_bytes = row_pitch.checked_mul(blocks_y)?.checked_mul(copy_d)?;
+    Some((
+        u32::try_from(fp_w).ok()?,
+        u32::try_from(fp_h).ok()?,
+        u32::try_from(copy_d).ok()?,
+        u32::try_from(row_pitch).ok()?,
+        total_bytes,
+    ))
+}
+
+/// Whether `src_box` (or the whole `src_size`) fits within both `src_size` and
+/// `dst_size` at `dst_pos` under D3D12 `CopyTextureRegion` rules, including
+/// block-compressed alignment and raw <-> BC block-span scaling.
+pub(crate) fn copy_geometry_fits(
+    src_fmt: u32,
+    dst_fmt: u32,
+    src_size: (u64, u64, u64),
+    src_box: Option<[u32; 6]>,
+    dst_pos: (u32, u32, u32),
+    dst_size: (u64, u64, u64),
+) -> bool {
+    let (Some((_, src_block)), Some((_, dst_block))) = (element(src_fmt), element(dst_fmt)) else {
+        return true;
+    };
+    let (src_w, src_h, src_d) = src_size;
+    let (dst_w, dst_h, dst_d) = dst_size;
+    if src_w == 0 || src_h == 0 || src_d == 0 || dst_w == 0 || dst_h == 0 || dst_d == 0 {
+        return false;
+    }
+
+    let (copy_w, copy_h, copy_d) = match src_box {
+        Some([left, top, front, right, bottom, back]) => {
+            if right <= left || bottom <= top || back <= front {
+                return false;
+            }
+            let (left, top, front) = (u64::from(left), u64::from(top), u64::from(front));
+            let (right, bottom, back) = (u64::from(right), u64::from(bottom), u64::from(back));
+            if right > src_w.next_multiple_of(src_block)
+                || bottom > src_h.next_multiple_of(src_block)
+                || back > src_d
+            {
+                return false;
+            }
+            if src_block > 1 {
+                let aligned_end = |end: u64, extent: u64| end.is_multiple_of(src_block) || end == extent;
+                if !left.is_multiple_of(src_block)
+                    || !top.is_multiple_of(src_block)
+                    || !aligned_end(right, src_w)
+                    || !aligned_end(bottom, src_h)
+                {
+                    return false;
+                }
+            }
+            (right - left, bottom - top, back - front)
+        }
+        None => (src_w, src_h, src_d),
+    };
+
+    let (dst_x, dst_y, dst_z) = (u64::from(dst_pos.0), u64::from(dst_pos.1), u64::from(dst_pos.2));
+    if dst_block > 1 && (!dst_x.is_multiple_of(dst_block) || !dst_y.is_multiple_of(dst_block)) {
+        return false;
+    }
+
+    let (need_w, need_h) = if src_block == dst_block {
+        (copy_w, copy_h)
+    } else if src_block == 1 && dst_block > 1 {
+        let (Some(w), Some(h)) = (copy_w.checked_mul(dst_block), copy_h.checked_mul(dst_block)) else {
+            return false;
+        };
+        (w, h)
+    } else if src_block > 1 && dst_block == 1 {
+        (copy_w.div_ceil(src_block), copy_h.div_ceil(src_block))
+    } else {
+        return false;
+    };
+
+    let (Some(end_x), Some(end_y), Some(end_z)) = (
+        dst_x.checked_add(need_w),
+        dst_y.checked_add(need_h),
+        dst_z.checked_add(copy_d),
+    ) else {
+        return false;
+    };
+    end_x <= dst_w.next_multiple_of(dst_block)
+        && end_y <= dst_h.next_multiple_of(dst_block)
+        && end_z <= dst_d
+}
+
 /// sRGB formats and their linear twins.
 pub(crate) const SRGB: [(u32, u32); 3] = [(29, 28), (91, 87), (93, 88)];
 
@@ -800,10 +943,10 @@ fn mip_count(desc: &ResourceDesc) -> u32 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PlacedFootprint {
     pub(crate) offset: u64,
-    format: u32,
-    width: u32,
-    height: u32,
-    depth: u32,
+    pub(crate) format: u32,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) depth: u32,
     row_pitch: u32,
 }
 
@@ -831,6 +974,18 @@ impl PlacedFootprint {
             ..*self
         };
         Some((host, [pitch * lines, row, lines, u64::from(self.row_pitch)]))
+    }
+
+    /// A placeholder footprint carrying only a subresource index in `offset`.
+    pub(crate) const fn subresource_index(index: u32) -> Self {
+        Self {
+            offset: index as u64,
+            format: 0,
+            width: 0,
+            height: 0,
+            depth: 0,
+            row_pitch: 0,
+        }
     }
 }
 const _: () = assert!(size_of::<PlacedFootprint>() == 32);
@@ -1366,6 +1521,12 @@ struct Hosted {
     /// made after that came back: not taken so again for [`PROTECT_MS`].
     slot_evicted: std::sync::atomic::AtomicU64,
     slot_returned: std::sync::atomic::AtomicU64,
+    /// When [`let_go_idle`] last let its host copy go because the PC's
+    /// memory was tight (`crate::host::moment`; 0: not since it came back),
+    /// and when a copy made within [`HOST_BACK_MS`] of that came back: not
+    /// taken so again for [`HOST_PROTECT_MS`] (issue #3512).
+    host_evicted: std::sync::atomic::AtomicU64,
+    host_returned: std::sync::atomic::AtomicU64,
     /// Whether lazy depth-UAV twin creation was already attempted.
     twin_tried: std::sync::atomic::AtomicBool,
 }
@@ -1946,6 +2107,17 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             SLOT_EVICT[4].fetch_add(u64::from(!crate::host::long_ago(evicted, FAST_BACK_MS, 0)), Relaxed);
             SLOT_EVICT[5].fetch_add(now.wrapping_sub(evicted) & 0xffff_ffff, Relaxed);
             r.host.slot_returned.store(now.max(1), Relaxed);
+        }
+        // Let go under host memory pressure and wanted again soon after:
+        // the title still reads it, so letting it go only costs an upload.
+        let evicted = r.host.host_evicted.swap(0, Relaxed);
+        if evicted != 0 {
+            HOST_PRESSURE[2].fetch_add(1, Relaxed);
+            if !crate::host::long_ago(evicted, HOST_BACK_MS, 0) {
+                HOST_PRESSURE[3].fetch_add(1, Relaxed);
+                HOST_PRESSURE[4].fetch_add(made.as_ref().map_or(0, |(h, _)| h.bytes), Relaxed);
+                r.host.host_returned.store(crate::host::moment().max(1), Relaxed);
+            }
         }
     }
     let now = crate::host::moment();
@@ -3001,6 +3173,22 @@ pub(crate) fn let_go_idle() {
             if vram_bytes >= vram_most && host_idle.is_none() {
                 break;
             }
+            // Under host memory pressure a look goes on from where the last one
+            // stopped instead of holding the table for as long as it takes: with
+            // over 200,000 copies, looks took 85 ms on average, once a second,
+            // on the submitting thread (issue #3512).
+            if flush == 0
+                && host_idle.is_some()
+                && (part == PART || vram_most != u64::MAX)
+                && looked > 0
+                && look_budget().is_some_and(|b| began.elapsed() >= b)
+            {
+                if part == PART {
+                    FROM.store(at, Relaxed);
+                }
+                HOST_PRESSURE[6].fetch_add(1, Relaxed);
+                break;
+            }
             looked += 1;
             if part == PART {
                 FROM.store(if looked == PART { at + 1 } else { 0 }, Relaxed);
@@ -3024,6 +3212,11 @@ pub(crate) fn let_go_idle() {
                 r.host.placed.load(Relaxed) && crate::host::long_ago(used, g_ms, g_frames)
             });
         if !vram_now && !host_now {
+            continue;
+        }
+        if host_now && host_protected(r.host.host_returned.load(Relaxed), |at, ms| crate::host::long_ago(at, ms, 0)) {
+            // Came back soon after the last such let-go: still read.
+            HOST_PRESSURE[5].fetch_add(1, Relaxed);
             continue;
         }
         let mut by_host_pressure = false;
@@ -3082,6 +3275,7 @@ pub(crate) fn let_go_idle() {
             if by_host_pressure {
                 HOST_PRESSURE[0].fetch_add(1, Relaxed);
                 HOST_PRESSURE[1].fetch_add(host.bytes, Relaxed);
+                r.host.host_evicted.store(crate::host::moment().max(1), Relaxed);
             } else {
                 vram_bytes += host.bytes;
             }
@@ -3246,6 +3440,21 @@ fn excess(budget: u64, used: u64, percent: u64) -> u64 {
     used.saturating_sub(budget / 100 * percent)
 }
 
+/// What the [`slot_evict`] plan weighs as the card's use. Under the budget,
+/// the free ranges of the placed blocks are subtracted: a new placement
+/// reaches them without a new block, so evicting there would only churn.
+/// At or over the budget they are not subtracted: the driver's budget is
+/// spent on the committed blocks either way, and only letting a texture go
+/// — and, in time, its emptied block — gives that memory back.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn slot_plan_used(over_budget: bool, used: u64, block_room: u64) -> u64 {
+    if over_budget {
+        used
+    } else {
+        used.saturating_sub(block_room)
+    }
+}
+
 /// What a [`slot_evict`] pass does, with the card's `used` bytes of
 /// `budget`: whether eviction is on from here (`evicting`: it was on after
 /// the last pass) and how many bytes to let go now. It starts once the card
@@ -3343,10 +3552,12 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
     let need = match settings {
         _ if forced => u64::MAX,
         Some(((high, low, cap), [budget, used, ..])) => {
+            let over_budget = used >= budget;
             let line_pct = (room_line(budget) * 100 / budget.max(1)).clamp(50, 97);
             let high = high.min(line_pct);
             let low = low.min(high.saturating_sub(5).max(40));
-            let used = used.saturating_sub(crate::pool::texture_room());
+            let used = slot_plan_used(over_budget, used, crate::pool::texture_room());
+            let cap = if over_budget { cap.max(768 << 20) } else { cap };
             let (on, need) = slot_plan(EVICTING.load(Relaxed), budget, used, high, low, cap);
             EVICTING.store(on, Relaxed);
             SLOT_STATE[0].store(u64::from(on), Relaxed);
@@ -3485,18 +3696,53 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
 /// longest one's.
 #[cfg(windows)]
 pub(crate) static SWEPT_US: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
-/// Host copies the sweep let go because the PC's memory was tight, and their
-/// bytes, since the start.
+/// Since the start: host copies the sweep let go because the PC's memory was
+/// tight, and their bytes; of them, those made again, those made again
+/// within [`HOST_BACK_MS`] and their bytes; the looks that passed over a copy
+/// protected for it ([`host_protected`]); and looks [`look_budget`] cut short.
 #[cfg(windows)]
-static HOST_PRESSURE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+static HOST_PRESSURE: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+
+/// How long one part of a look of [`let_go_idle`] may hold the texture table
+/// (the host-pressure part): the rest is looked at a second later.
+/// `VICTORY_SWEEP_BUDGET_MS`, default 4; 0: no limit.
+#[cfg(windows)]
+fn look_budget() -> Option<std::time::Duration> {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let ms = *MS.get_or_init(|| {
+        std::env::var("VICTORY_SWEEP_BUDGET_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(4)
+    });
+    (ms != 0).then(|| std::time::Duration::from_millis(ms))
+}
+
+/// A host copy let go under host memory pressure and made again within this
+/// long was still read by the title (issue #3512: with the 1 s rule under
+/// 8 GiB of headroom, copies were let go and uploaded again every second).
+#[cfg(windows)]
+const HOST_BACK_MS: u64 = 10_000;
+/// How long such a copy is not let go again for host memory pressure. The
+/// card's own rule and a flush still apply to it.
+#[cfg(windows)]
+const HOST_PROTECT_MS: u64 = 120_000;
+
+/// Whether a copy that came back at `returned` (0: never) is still kept
+/// from the host-pressure sweep. `VICTORY_HOST_SWEEP_PROTECT=0` turns it off.
+#[cfg(windows)]
+fn host_protected(returned: u64, long_ago: impl Fn(u64, u64) -> bool) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HOST_SWEEP_PROTECT").is_none_or(|v| v != "0"))
+        && host_protected_for(returned, long_ago)
+}
+
+#[cfg(windows)]
+fn host_protected_for(returned: u64, long_ago: impl Fn(u64, u64) -> bool) -> bool {
+    returned != 0 && !long_ago(returned, HOST_PROTECT_MS)
+}
 
 #[cfg(windows)]
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
-pub(crate) fn host_pressure_reclaimed() -> [u64; 2] {
-    [
-        HOST_PRESSURE[0].load(std::sync::atomic::Ordering::Relaxed),
-        HOST_PRESSURE[1].load(std::sync::atomic::Ordering::Relaxed),
-    ]
+pub(crate) fn host_pressure_reclaimed() -> [u64; 7] {
+    HOST_PRESSURE.each_ref().map(|n| n.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 
@@ -4133,6 +4379,8 @@ fn hand_out_resource(
             grown: std::sync::atomic::AtomicBool::new(false),
             slot_evicted: std::sync::atomic::AtomicU64::new(0),
             slot_returned: std::sync::atomic::AtomicU64::new(0),
+            host_evicted: std::sync::atomic::AtomicU64::new(0),
+            host_returned: std::sync::atomic::AtomicU64::new(0),
             twin_tried: std::sync::atomic::AtomicBool::new(false),
         },
     });
@@ -4914,6 +5162,27 @@ mod tests {
         // Under the low line: off, and it stays off until the high one again.
         assert_eq!(slot_plan(true, budget, 750, high, low, cap), (false, 0));
         assert_eq!(slot_plan(false, budget, 840, high, low, cap), (false, 0));
+    }
+
+    /// Free ranges inside committed blocks stand in for a new placement
+    /// while the card is under its budget; over it they are still spent,
+    /// and the plan weighs the use as it is.
+    #[test]
+    fn slot_plan_used_ignores_block_room_only_when_the_card_is_over_its_budget() {
+        assert_eq!(slot_plan_used(false, 7_000, 1_698), 5_302);
+        assert_eq!(slot_plan_used(false, 500, 1_698), 0);
+        assert_eq!(slot_plan_used(true, 7_261, 1_698), 7_261);
+        assert_eq!(slot_plan_used(true, 0, 1_698), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_copy_back_soon_after_a_host_pressure_let_go_is_kept_for_a_while() {
+        let after = |elapsed: u64| move |_: u64, ms: u64| elapsed >= ms;
+        assert!(!host_protected_for(0, after(0)));
+        assert!(host_protected_for(7, after(1_000)));
+        assert!(host_protected_for(7, after(HOST_PROTECT_MS - 1)));
+        assert!(!host_protected_for(7, after(HOST_PROTECT_MS)));
     }
 
     #[test]

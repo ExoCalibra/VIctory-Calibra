@@ -302,6 +302,36 @@ fn live() -> std::sync::MutexGuard<'static, Option<Live>> {
     LIVE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The frame a pixel program of the title's full-screen blur last drew in,
+/// plus one (0: never). See [`screen_blur_recent`].
+static SCREEN_BLUR_FRAME: AtomicU64 = AtomicU64::new(0);
+/// Frames whose frame generation was told to start its history again for it.
+static BLUR_RESETS: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a pixel program is the title's full-screen blur, by its name in
+/// the container: `PS_GaussianAberrativePrePass`, which the weapon wheel
+/// (and menus like it) draws the world behind it with, together with its
+/// down- and upsample copies and `PS_LateComposite`.
+pub(crate) fn is_screen_blur(container: &[u8]) -> bool {
+    const NAME: &[u8] = b"PS_GaussianAberrativePrePass";
+    container.windows(NAME.len()).any(|w| w == NAME)
+}
+
+/// Called for every draw of the full-screen blur: notes the frame.
+pub(crate) fn note_screen_blur() {
+    SCREEN_BLUR_FRAME.store(crate::frame::current() + 1, Relaxed);
+}
+
+/// Whether the picture is the blurred world behind a menu: the blur drew in
+/// one of the last two frames (the present can come before or after the
+/// frame count moves on). `VICTORY_FG_BLUR_RESET=0`: not.
+fn screen_blur_recent() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = *ON.get_or_init(|| std::env::var("VICTORY_FG_BLUR_RESET").map_or(true, |v| v.trim() != "0"));
+    let seen = SCREEN_BLUR_FRAME.load(Relaxed);
+    on && seen != 0 && crate::frame::current() < seen + 2
+}
+
 /// `VICTORY_FSR_FRAMEGEN=1`.
 pub(crate) fn asked_from_env() -> bool {
     std::env::var("VICTORY_FSR_FRAMEGEN").is_ok_and(|v| v.trim() == "1")
@@ -431,6 +461,7 @@ pub(crate) fn swap_chain(
         tracing::warn!(code, "FSR 3 frame generation: FidelityFX did not make the swap chain; made as before, frame generation off");
         return None;
     }
+    pacing(ffx, &mut context);
     // SAFETY: the swap chain FidelityFX made, with the reference it gave us.
     let swap_chain = unsafe { IDXGISwapChain4::from_raw(made) };
     let swap_chain = match swap_chain.cast::<IDXGISwapChain3>() {
@@ -453,6 +484,58 @@ pub(crate) fn swap_chain(
         "FSR 3 frame generation: our swap chain is FidelityFX's frame interpolation swap chain"
     );
     Some(swap_chain)
+}
+
+/// `ffxConfigureDescFrameGenerationSwapChainKeyValueDX12` (ffx_api_framegeneration_dx12.h).
+#[repr(C)]
+struct SwapChainKeyValue {
+    header: Header,
+    key: u64,
+    u64: u64,
+    ptr: *mut c_void,
+}
+
+/// `FfxApiSwapchainFramePacingTuning` (ffx_framegeneration_api_types.h).
+#[repr(C)]
+struct PacingTuning {
+    safety_margin_ms: f32,
+    variance_factor: f32,
+    allow_hybrid_spin: bool,
+    hybrid_spin_time: u32,
+    allow_wait_for_single_object_on_fence: bool,
+}
+
+const CONFIGURE_SWAPCHAIN_KEYVALUE_DX12: u64 = 0x0003_0008;
+const SWAPCHAIN_KEY_FRAMEPACINGTUNING: u64 = 2;
+
+/// How the frame interpolation swap chain's presenter waits
+/// (`VICTORY_FSR_PACING`, a list of `hybrid` and `fence`, both if unset;
+/// `spin`: FidelityFX's defaults). Avoids FidelityFX's presenter and
+/// interpolation threads busy-spinning ~1 logical core while waiting for the
+/// next present or GPU fence.
+fn pacing(ffx: &Ffx, context: &mut Context) {
+    let asked = std::env::var("VICTORY_FSR_PACING").map_or_else(|_| "hybrid,fence".into(), |v| v.to_ascii_lowercase());
+    let has = |word: &str| asked.split([',', ' ', '+']).any(|w| w.trim() == word);
+    let (hybrid, fence) = (has("hybrid"), has("fence"));
+    if !hybrid && !fence {
+        return;
+    }
+    let mut tuning = PacingTuning {
+        safety_margin_ms: 0.1,
+        variance_factor: 0.1,
+        allow_hybrid_spin: hybrid,
+        hybrid_spin_time: 2,
+        allow_wait_for_single_object_on_fence: fence,
+    };
+    let desc = SwapChainKeyValue {
+        header: Header::new(CONFIGURE_SWAPCHAIN_KEYVALUE_DX12),
+        key: SWAPCHAIN_KEY_FRAMEPACINGTUNING,
+        u64: 0,
+        ptr: (&raw mut tuning).cast(),
+    };
+    // SAFETY: the swap chain context just made, and a description that lives through the call.
+    let code = unsafe { (ffx.configure)(context, (&raw const desc).cast()) };
+    tracing::info!(code, hybrid, fence, "FSR 3 frame generation: the presenter's pacing (VICTORY_FSR_PACING)");
 }
 
 /// The swap chain's buffers are about to be made again (everything sent has
@@ -642,7 +725,13 @@ pub(crate) fn before_present(
             jitter_offset: Floats { x: camera.jitter[0], y: camera.jitter[1] },
             motion_vector_scale: Floats { x: camera.motion_scale[0], y: camera.motion_scale[1] },
             frame_time_delta: inputs.frame_ms,
-            reset: camera.reset,
+            reset: camera.reset || {
+                let blur = screen_blur_recent();
+                if blur && BLUR_RESETS.fetch_add(1, Relaxed) == 0 {
+                    tracing::info!("FSR 3 frame generation: a menu's full-screen blur is drawn; its history starts again in those frames (VICTORY_FG_BLUR_RESET=0: not)");
+                }
+                blur
+            },
             // As the title gives them to its upscaler (FidelityFX's terms).
             camera_near: camera.near,
             camera_far: camera.far,
@@ -900,6 +989,17 @@ mod tests {
         assert_eq!(std::mem::offset_of!(PrepareV2, depth), 88);
         assert_eq!(std::mem::offset_of!(PrepareV2, camera_position), 184);
         assert_eq!(size_of::<PrepareV2>(), 232);
+        assert_eq!(size_of::<SwapChainKeyValue>(), 40);
+        assert_eq!(size_of::<PacingTuning>(), 20);
+        assert_eq!(std::mem::offset_of!(PacingTuning, hybrid_spin_time), 12);
+        assert_eq!(std::mem::offset_of!(PacingTuning, allow_wait_for_single_object_on_fence), 16);
+    }
+
+    #[test]
+    fn the_menu_blur_is_known_by_its_name() {
+        assert!(is_screen_blur(b"..PS_GaussianAberrativePrePass_63207683_Wrapped.."));
+        assert!(!is_screen_blur(b"..PS_LateComposite_f0b98a13_Wrapped.."));
+        assert!(!is_screen_blur(b""));
     }
 
     fn facts(dlss: bool, dlss_fg_supported: bool, fsr_loaded: bool, _series_s: bool) -> super::super::Facts {

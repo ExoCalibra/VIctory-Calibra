@@ -346,6 +346,85 @@ fn a_picked_buffer_is_read_at_its_raw_twin() {
     }
 }
 
+/// A view picked from the heap by an index at or past the title's slots on
+/// the host (`USER_TITLE_VIEWS`, which the host sets at each bind) reads the
+/// null slot at the heap's end, not what the host keeps past the title's
+/// slots: there lie the tables it makes afresh for other draws (#3222: a
+/// dispatch that picks buffers by indices in records hung the card). Tables
+/// are not held to it. Without a null slot nothing changes.
+#[test]
+fn a_picked_view_past_the_titles_slots_reads_the_null_slot() {
+    use super::host::{Dispatch, Host, Root};
+    use super::shader::{USER_TITLE_VIEWS, VIEW_LIMIT_HERE};
+    let program = |at: u32| {
+        let words = [
+            0xBE86_0301, // s_mov_b32 s6, s1
+            0xBE87_0380, // s_mov_b32 s7, 0
+            0xBE8C_03FF, // s_mov_b32 s12, at
+            at,
+            0xF408_0203, // s_load_dwordx4 s[8:11], s[6:7], s12
+            0x1800_0000,
+            0xE030_0004, // buffer_load_dword v5, off, s[8:11], 0 offset:4
+            0x8002_0500,
+            0x7E0A_0505, // v_readfirstlane_b32 s5, v5
+            0xBE84_0380, // s_mov_b32 s4, 0
+        ];
+        [TABLE, &words, STORE].concat()
+    };
+    let title_word = |shader: &HostShader| {
+        shader.user_data.iter().find(|u| u.root == RootType::Other(USER_TITLE_VIEWS)).map(|u| u.index)
+    };
+    // No host limit: the program as before, without the word.
+    let plain = build(&program(32 * 3), (8, 0)).expect("translates");
+    assert_eq!(title_word(&plain), None);
+    // Slots 0 to 2 the title's (2: the table's UAV), 3 a dynamic one, 5 null.
+    const NULL: u32 = 5;
+    VIEW_LIMIT_HERE.set(Some(NULL));
+    let built = [32, 32 * 3, 32 * 1000].map(|at| build(&program(at), (8, 0)));
+    VIEW_LIMIT_HERE.set(None);
+    let shaders = built.map(|b| b.expect("translates"));
+    for s in &shaders {
+        assert!(title_word(s).is_some(), "a picked view asks for the title's slots");
+    }
+    let (title, dynamic, null, texel) = ([1u32, 2, 3, 4], [5u32, 6, 7, 8], [0u32; 4], [[0.0; 4]; 1]);
+    let raw = |data| View::Buffer { data, stride: Stride::Raw };
+    let views = [
+        View::Texture(1, 1, &texel),
+        raw(&title),
+        View::RawUav(2),
+        raw(&dynamic),
+        View::Texture(1, 1, &texel),
+        raw(&null),
+    ];
+    let _serial = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    for (label, warp) in [("hardware", false), ("WARP", true)] {
+        let Ok(host) = Host::new(warp) else {
+            eprintln!("no SM 6.6 {label} device; skipped");
+            continue;
+        };
+        // (the program, the title slots the host says, the dword it reads)
+        for (shader, titles, want) in [
+            (&shaders[0], 3, 2),
+            (&shaders[1], 3, 0),
+            (&shaders[1], 4, 6),
+            (&shaders[1], u32::MAX, 6),
+            (&shaders[2], 3, 0),
+        ] {
+            let (root, pso) = host.compute_pipeline(shader).expect("create compute pipeline");
+            let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+            ud[title_word(shader).unwrap() as usize] = titles;
+            let dispatch = Dispatch {
+                roots: vec![(0, Root::Constants(ud))],
+                views: &views,
+                samplers: &[],
+                groups: [1, 1, 1],
+            };
+            let got = host.dispatch(&root, &pso, &dispatch).expect("dispatch");
+            assert_eq!(got[0][..2], [0, want], "{label}: title slots {titles}");
+        }
+    }
+}
+
 /// A table's buffer read as raw bytes is read at its raw twin too.
 #[test]
 fn a_tables_raw_buffer_is_read_at_its_raw_twin() {

@@ -4362,11 +4362,17 @@ impl<'a> Lower<'a> {
         if !nan_scrub() {
             return f;
         }
-        // |f| >= inf, unordered: true for NaN too (an infinity alone whitened the picture).
+        self.scrub_nan_value(f)
+    }
+
+    fn scrub_nan_value(&mut self, f: V) -> V {
+        // Integer bit test so host drivers (NVIDIA fast-math) cannot fold NaN checks away.
         let c = self.cur;
-        let a = self.unary(6, f);
-        let inf = self.s.m.f32(0x7f80_0000);
-        let bad = self.s.m.cmp(c, pred::UGE, a, inf);
+        let bits = self.as_int(f);
+        let mask = self.s.m.i32(0x7FFF_FFFF);
+        let abs = self.s.m.bin(c, Bin::And, bits, mask);
+        let inf = self.s.m.i32(0x7F80_0000);
+        let bad = self.s.m.cmp(c, pred::IUGE, abs, inf);
         let zero = self.s.m.f32(0);
         self.s.m.select(c, bad, zero, f)
     }
@@ -4536,13 +4542,18 @@ impl<'a> Lower<'a> {
         if !hdr_clamp() {
             return f;
         }
+        self.clamp_hdr_value(f)
+    }
+
+    fn clamp_hdr_value(&mut self, f: V) -> V {
         let c = self.cur;
         let min = self.s.m.f32((-HDR_MAX).to_bits());
         let max = self.s.m.f32(HDR_MAX.to_bits());
+        let zero = self.s.m.f32(0);
         let lo = self.binary(35, f, min); // FMax
         let hi = self.binary(36, lo, max); // FMin
         let nan = self.is_nan_f32(f);
-        self.s.m.select(c, nan, max, hi)
+        self.s.m.select(c, nan, zero, hi)
     }
 
     /// Whether an f32 value is NaN, tested in integer arithmetic so host
@@ -9274,7 +9285,8 @@ impl<'a> Lower<'a> {
             .scalar
             .get(&load)
             .ok_or("an untracked descriptor load")?;
-        match self.x.native.layout.get(a.param).map(|p| p.root) {
+        let root = self.x.native.layout.get(a.param).map(|p| p.root);
+        match root {
             Some(RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap) => {}
             _ => return Err("a descriptor outside the heaps"),
         }
@@ -9304,7 +9316,11 @@ impl<'a> Lower<'a> {
             .i32((offset as i32 as u32).wrapping_add(4 * u32::from(first)));
         at = self.s.m.bin(c, Bin::Add, at, k);
         let shift = self.s.m.i32(if sampler { 4 } else { 5 });
-        Ok(self.s.m.bin(c, Bin::LShr, at, shift))
+        let index = self.s.m.bin(c, Bin::LShr, at, shift);
+        if root == Some(RootType::ResourceHeap) && !sampler {
+            return Ok(self.title_view(index));
+        }
+        Ok(index)
     }
 
     /// The heap index of the descriptor at dword `first` of what the scalar
@@ -9314,7 +9330,8 @@ impl<'a> Lower<'a> {
             .scalar
             .get(&load)
             .ok_or("an untracked descriptor load")?;
-        match self.x.native.layout.get(a.param).map(|p| p.root) {
+        let root = self.x.native.layout.get(a.param).map(|p| p.root);
+        match root {
             Some(RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap) => {}
             _ => return Err("a descriptor outside the heaps"),
         }
@@ -9344,7 +9361,30 @@ impl<'a> Lower<'a> {
             addr = self.s.m.bin(c, Bin::Add, addr, so);
         }
         let shift = self.s.m.i32(if sampler { 4 } else { 5 });
-        Ok(self.s.m.bin(c, Bin::LShr, addr, shift))
+        let index = self.s.m.bin(c, Bin::LShr, addr, shift);
+        if root == Some(RootType::ResourceHeap) && !sampler {
+            return Ok(self.title_view(index));
+        }
+        Ok(index)
+    }
+
+    /// A view index the program picks from the resource heap, kept to the
+    /// title's slots on the host ([`super::shader::USER_TITLE_VIEWS`]): one
+    /// at or past them reads the null slot at the heap's end. Tables are not
+    /// held to it, as the host makes some of them afresh past the title's
+    /// slots. Without a null slot (no host limit) the index is as it was.
+    fn title_view(&mut self, index: V) -> V {
+        let null = super::shader::view_heap_limit();
+        if null == 0 {
+            return index;
+        }
+        let c = self.cur;
+        let title = self.host_word(RootType::Other(super::shader::USER_TITLE_VIEWS), 0, 0);
+        let inside = self.s.m.cmp(c, pred::IULT, index, title);
+        let null = self.s.m.i32(null);
+        let index = self.s.m.select(c, inside, index, null);
+        self.s.m.tag(index, Tag::Clamp);
+        index
     }
 
     fn valu(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {

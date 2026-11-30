@@ -2224,14 +2224,36 @@ fn view_home(
 }
 
 /// For device-removed reports: what the slots of the title's view heap that
-/// the words of user data may name hold now ([`crate::host::indirects`]).
+/// the words of user data name hold now ([`crate::host::indirects`]):
+/// `tables` says which words are tables (0: not known). A table's slots past
+/// the title's are dynamic ones, of a table made afresh, and are told as
+/// such: #3222's report left out the table its dispatch read, at slot
+/// 613,663 of a heap with 606,783 title slots.
 #[cfg(feature = "diagnostics")]
-pub(crate) fn describe_slots(words: &[u32]) -> Vec<(usize, u32, String)> {
+pub(crate) fn describe_slots(words: &[u32], tables: u16) -> Vec<(usize, u32, String)> {
     super::with_view_heap(|host| {
-        crate::host::indirects::slots(words, host.count, 6)
+        crate::host::indirects::slots(words, tables, host.count + host.dynamic, 8)
             .into_iter()
             .take(24)
-            .map(|(word, slot)| (word, slot, host.describe_slot(slot).unwrap_or_default()))
+            .map(|(word, slot)| {
+                let what = if slot < host.count {
+                    host.describe_slot(slot).unwrap_or_default()
+                } else {
+                    let at = slot - host.count;
+                    let taken = host.next.lock().unwrap_or_else(|e| e.into_inner()).1.get(at as usize);
+                    let shows = host.kept_in(slot).map(|r| {
+                        // SAFETY: a live resource the slot keeps.
+                        let d = unsafe { r.GetDesc() };
+                        if d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
+                            format!("a buffer of {} bytes", d.Width)
+                        } else {
+                            format!("a texture of {}x{}", d.Width, d.Height)
+                        }
+                    });
+                    format!("dynamic slot {at} (taken {taken:?}, shows {})", shows.as_deref().unwrap_or("no resource"))
+                };
+                (word, slot, what)
+            })
             .collect()
     })
     .unwrap_or_default()
@@ -5207,7 +5229,7 @@ fn srv_desc(words: &[u32; 10]) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
     }
 }
 
-fn uav_desc(words: &[u32; 10]) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
+pub(crate) fn uav_desc(words: &[u32; 10]) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
     let mut words = *words;
     words[0] = crate::resource::pc_format(words[0]);
     // SAFETY: 40 bytes in the host's layout.

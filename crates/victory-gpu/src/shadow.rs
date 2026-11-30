@@ -646,6 +646,61 @@ fn window_mapped_most() -> u64 {
 /// Bytes alive of windows in card memory the CPU maps.
 static WINDOW_MAPPED_BYTES: AtomicU64 = AtomicU64::new(0);
 
+/// Default share of local VRAM budget up to which windows may live in card memory.
+/// Scaled by VRAM tier: 20+ GiB -> 91%, > 12 GiB -> 89%, 10..=12 GiB -> 88%, smaller -> 80%.
+fn default_window_card_percent(budget: u64) -> u64 {
+    match budget >> 20 {
+        mb if mb >= 20 * 1024 => 91,
+        mb if mb > 12 * 1024 => 89,
+        mb if mb >= 10 * 1024 => 88,
+        _ => 80,
+    }
+}
+
+/// Share of local VRAM budget allowed for card windows (`VICTORY_WINDOWS_CARD_PERCENT`,
+/// 50..=97, or [`default_window_card_percent`]).
+fn window_card_percent(budget: u64) -> u64 {
+    static ASKED: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
+        std::env::var("VICTORY_WINDOWS_CARD_PERCENT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(|p| p.clamp(50, 97))
+    });
+    asked.unwrap_or_else(|| default_window_card_percent(budget))
+}
+
+/// VRAM ceiling for card windows: `percent` of `budget`, never passing
+/// `room_line` minus the room reserved for buffers and targets (`keep`).
+fn window_line(budget: u64, percent: u64, keep: u64, room_line: u64) -> u64 {
+    (budget / 100 * percent).min(room_line.saturating_sub(keep))
+}
+
+/// Whether a window of `size` bytes fits under `window_line` and `room_line`
+/// with `used` bytes of `budget` in use and `free_in_texture_blocks` bytes
+/// lying free inside committed texture-pool blocks (`crate::pool::texture_room`).
+///
+/// `resource::room` credits `free_in_texture_blocks` when admitting textures up
+/// to `room_line`, while guarding against allocations within 256 MiB of `budget`.
+/// Weighing raw `used` here let textures fill the card past `window_line` as
+/// idle windows were swept, permanently locking new windows out of VRAM.
+fn window_fits_in_vram(
+    budget: u64,
+    used: u64,
+    free_in_texture_blocks: u64,
+    size: u64,
+    line: u64,
+    room_line: u64,
+) -> bool {
+    const REAL_MARGIN: u64 = 256 << 20;
+    let effective = if used.saturating_add(size) < budget.saturating_sub(REAL_MARGIN) {
+        used.saturating_sub(free_in_texture_blocks)
+    } else {
+        used
+    };
+    effective.saturating_add(size) <= line.min(room_line)
+}
+
 /// A buffer for a window of `size` bytes in card memory the CPU maps, if it is
 /// to be there ([`window_mapped_most`]).
 fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
@@ -655,7 +710,7 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     }
     let host = host()?;
     if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 10 * 8
+        && used + size > budget / 100 * 88
     {
         return None;
     }
@@ -690,12 +745,19 @@ fn window_room_for(size: u64) -> Option<ID3D12Resource> {
     if !host.card_ready() {
         return None;
     }
-    // Windows keep a fifth of the budget free, as title buffers do, and never
-    // pass the texture line either.
-    if let Some([budget, used, ..]) = host.video_memory()
-        && (used + size > budget / 10 * 8 || !crate::resource::card_copy_fits(budget, used, size))
-    {
-        return None;
+    // Windows stay under their line ([`window_line`]: a share of the budget by the card's
+    // size, less the room kept) and never pass the texture line either.
+    if let Some([budget, used, ..]) = host.video_memory() {
+        let room_line = crate::resource::room_line(budget);
+        let line = window_line(
+            budget,
+            window_card_percent(budget),
+            card_room_kept() + crate::resource::targets_room_kept(),
+            room_line,
+        );
+        if !window_fits_in_vram(budget, used, crate::pool::texture_room(), size, line, room_line) {
+            return None;
+        }
     }
     if WINDOW_CARD_BYTES.fetch_add(size, Ordering::Relaxed) + size > most {
         WINDOW_CARD_BYTES.fetch_sub(size, Ordering::Relaxed);
@@ -2954,7 +3016,7 @@ fn wc_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     }
     let host = host()?;
     if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 10 * 8
+        && used + size > budget / 100 * 88
     {
         return None;
     }
@@ -7578,11 +7640,35 @@ mod window_tests {
     #[test]
     fn window_room_follows_the_budget() {
         const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
         assert_eq!(super::default_window_card_mb(None), 0);
         assert_eq!(super::default_window_card_mb(Some(6 * GIB)), 0);
         assert_eq!(super::default_window_card_mb(Some(8 * GIB)), 737);
         assert_eq!(super::default_window_card_mb(Some(11229 << 20)), 1010);
         assert_eq!(super::default_window_card_mb(Some(24 * GIB)), 1024);
+        assert_eq!(super::default_window_card_percent(7400 * MIB), 80);
+        assert_eq!(super::default_window_card_percent(11229 * MIB), 88);
+        assert_eq!(super::default_window_card_percent(12 * GIB), 88);
+        assert_eq!(super::default_window_card_percent(15450 * MIB), 89);
+        assert_eq!(super::default_window_card_percent(24 * GIB), 91);
+        assert_eq!(super::window_line(16 * GIB, 60, GIB, u64::MAX), (16 * GIB) / 100 * 60);
+    }
+
+    #[test]
+    fn window_fits_in_vram_credits_texture_pool_until_real_budget_margin() {
+        use super::window_fits_in_vram;
+        const MIB: u64 = 1 << 20;
+        let budget = 15235 * MIB;
+        let line = 12916 * MIB;
+        let room_line = 14016 * MIB;
+        // Raw usage (13,300 MiB) is past `line` (12,916 MiB), but 417 MiB lies free
+        // inside texture pool blocks (`effective = 12,883 MiB`) and we are well
+        // below `budget - 256 MiB` (14,979 MiB): a 16 MiB window fits.
+        assert!(window_fits_in_vram(budget, 13300 * MIB, 417 * MIB, 16 * MIB, line, room_line));
+        // Without free texture-pool space, 13,300 MiB exceeds `line`.
+        assert!(!window_fits_in_vram(budget, 13300 * MIB, 0, 16 * MIB, line, room_line));
+        // Within 256 MiB of `budget`, free space in texture blocks is not credited.
+        assert!(!window_fits_in_vram(budget, 15000 * MIB, 3000 * MIB, 16 * MIB, room_line, room_line));
     }
 
     /// The arenas' card room follows the budget on a card of 12 GiB or less

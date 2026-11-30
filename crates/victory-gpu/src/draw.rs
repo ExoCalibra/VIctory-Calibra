@@ -611,6 +611,11 @@ pub(crate) struct State {
     /// report of a removed device, `crate::host::indirects`).
     #[cfg(feature = "diagnostics")]
     user: Vec<u32>,
+    /// Which words of `user` are descriptor tables' byte offsets into the
+    /// view heap (bit `i`: word `i`), for that report to name their slots
+    /// and not take a root constant for one.
+    #[cfg(feature = "diagnostics")]
+    user_tables: u16,
     /// The tables the last bind made afresh for a program the stand-in for
     /// the indirect light follows (`crate::ambient`): root parameter, bytes
     /// into the view heap.
@@ -1708,7 +1713,10 @@ impl State {
         self.window = None;
         self.batch = None;
         #[cfg(feature = "diagnostics")]
-        self.user.clear();
+        {
+            self.user.clear();
+            self.user_tables = 0;
+        }
         self.ambient_tables.clear();
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
@@ -2099,6 +2107,13 @@ impl State {
         if kind == victory_shader::emit::USER_DISPATCH_THREADS_X {
             return 0;
         }
+        if kind == victory_shader::emit::USER_TITLE_VIEWS {
+            let host = match self.heaps[0] {
+                0 => None,
+                h => Some(crate::descriptor::heap(h as This)).filter(|h| !h.samplers()).and_then(|h| h.host()),
+            };
+            return title_views_word(host.map(|h| h.count()), crate::toggled!("VICTORY_TITLE_VIEWS"));
+        }
         if kind == USER_ROOT_ADDRESS || kind == USER_ROOT_ADDRESS + 1 {
             return match self.roots_ref(compute).get(usize::from(slot)) {
                 Some(&Root::View(address)) if kind == USER_ROOT_ADDRESS => address as u32,
@@ -2330,6 +2345,11 @@ impl State {
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         let l = &list.list;
+        // The title's full-screen blur behind a menu: frame generation is told
+        // (`crate::streamline::fsr::is_screen_blur`).
+        if !compute && p.stages.iter().any(|s| s.shader.blur) {
+            crate::streamline::fsr::note_screen_blur();
+        }
         // Textures picked by index, before anything asks for them.
         self.early_textures(list, p, compute);
         if crate::host::walls_trace() {
@@ -2494,6 +2514,9 @@ impl State {
                 {
                     self.user.clear();
                     self.user.extend_from_slice(values);
+                    self.user_tables = crate::host::indirects::table_words(
+                        t.host.user_data.iter().filter(|u| u.root == RootType::Table).map(|u| u.index),
+                    );
                 }
                 // SAFETY: an open list; `values` covers the parameter.
                 unsafe {
@@ -4291,6 +4314,7 @@ impl State {
             return;
         }
         if self.sky_miss_left_out(p) {
+            self.zero_miss_output(list, p);
             return;
         }
         if !self.bind(list, p, true) {
@@ -4368,8 +4392,75 @@ impl State {
     fn sky_miss_left_out(&self, p: &HostPipeline) -> bool {
         static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         !*KEEP.get_or_init(|| crate::switch::on("VICTORY_RAYMISS_KEEP"))
+            // With the structure builder running the rays that reach it really
+            // found nothing, and the sky's light is what they should take.
+            && !crate::pipeline::builder_runs()
             && p.stages.first().and_then(|s| s.shader.ambient) == Some(crate::ambient::Role::Miss)
             && matches!(self.miss_layer(p), crate::ambient::MISS_OPAQUE | crate::ambient::MISS_ALPHA)
+    }
+
+    /// In place of a left-out dispatch of the reflections' miss program: its
+    /// output (`crate::ambient::MISS_LIGHT`) cleared to zero, so the texels
+    /// the screen-space resolve does not write afterwards hold no reflection
+    /// instead of earlier frames' bytes (coloured blocks and white frost on
+    /// glass, #2440, #2464). `VICTORY_RAYMISS_ZERO=0`: left as it is, as before.
+    fn zero_miss_output(&mut self, list: &HostList, p: &HostPipeline) {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var_os("VICTORY_RAYMISS_ZERO").is_none_or(|v| v != "0")) {
+            return;
+        }
+        let (slot, offset) = crate::ambient::MISS_LIGHT;
+        let Some(t) = p.stages.first().map(|s| s.translated()) else {
+            return;
+        };
+        // The unordered view at a table place, as the title placed it.
+        let unordered_at = |(slot, offset): (u8, u32)| {
+            let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
+                return None;
+            };
+            let view = crate::descriptor::view(table + u64::from(offset) * 4)?;
+            match crate::descriptor::host::placed_texture(&view).unwrap_or(view) {
+                View::Unordered(resource, _, desc) => Some((resource, desc)),
+                _ => None,
+            }
+        };
+        let usual = t
+            .used
+            .iter()
+            .any(|u| {
+                u.kind == ResourceType::Uav
+                    && u.root == RootType::Table
+                    && (u.slot, u.table_offset_dwords) == (slot, offset)
+            })
+            .then(|| unordered_at((slot, offset)))
+            .flatten();
+        // Variants of the program bind the rays' image elsewhere in their
+        // tables (as `ambient` finds): the first 2D R11G11B10 image there.
+        let found = usual.or_else(|| {
+            const R11G11B10_FLOAT: i32 = 26;
+            t.used
+                .iter()
+                .filter(|u| u.kind == ResourceType::Uav && u.root == RootType::Table)
+                .filter_map(|u| unordered_at((u.slot, u.table_offset_dwords)))
+                .find(|&(resource, _)| {
+                    crate::resource::host_resource(resource as This).is_some_and(|host| {
+                        // SAFETY: a live resource.
+                        let d = unsafe { host.GetDesc() };
+                        d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.Format.0 == R11G11B10_FLOAT
+                    })
+                })
+        });
+        let Some((resource, desc)) = found else {
+            once!("reflections' miss program without a rays' image in its tables: not cleared");
+            return;
+        };
+        if crate::list::clear_uav_on_host(list, resource as This, desc, crate::list::ClearValues::Float([0.0; 4]), &[]) {
+            once!("reflections' miss program left out: its output cleared to zero instead (VICTORY_RAYMISS_ZERO=0: not)");
+        } else {
+            once!("reflections' miss program left out: its output could not be cleared (not a texture in the unordered state); earlier frames' bytes stay there");
+        }
+        // The clear set its own descriptor heaps on the list: the next bind sets the title's again.
+        self.host_heaps_set = false;
     }
 
     /// The stand-in for the indirect light after a dispatch of `p`
@@ -5001,7 +5092,7 @@ impl State {
                     self.mesh_scissor(list, true);
                     #[cfg(feature = "diagnostics")]
                     if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) {
-                        list.ran_indirect(p.pso.as_raw() as usize, &p.name, crate::host::indirects::DIRECT, x, &self.user);
+                        list.ran_indirect(p.pso.as_raw() as usize, &p.name, crate::host::indirects::DIRECT, x, &self.user, self.user_tables);
                     }
                     // (The host takes 65,535 groups in a dimension: more is
                     // undefined there.)
@@ -5811,6 +5902,7 @@ impl State {
         };
         if kind == DISPATCH && self.sky_miss_left_out(p) {
             once!("reflections' miss program left out for opaque and transparent surfaces (VICTORY_RAYMISS_KEEP=1 runs it)");
+            self.zero_miss_output(list, p);
             return false;
         }
         // Indirect rectangles (the title's tiled lighting, 256
@@ -6076,7 +6168,7 @@ impl State {
             }
         }
         #[cfg(feature = "diagnostics")]
-        list.ran_indirect(p.pso.as_raw() as usize, &p.name, kind, max, &self.user);
+        list.ran_indirect(p.pso.as_raw() as usize, &p.name, kind, max, &self.user, self.user_tables);
         if kind == DISPATCH {
             self.buffers_written();
         } else {
@@ -6138,6 +6230,19 @@ fn dispatch_groups(threads: [u32; 3], size: [u32; 3]) -> [u32; 3] {
     std::array::from_fn(|i| threads[i].div_ceil(size[i]))
 }
 
+/// The host's word for `victory_shader::emit::USER_TITLE_VIEWS`: the title
+/// slots the bound view heap has host slots for (`title_slots`), past which
+/// a view the shader picks by an index it computes reads the null slot.
+/// Without a title heap of ours bound (the host's fallback heap), or with
+/// `VICTORY_TITLE_VIEWS=0` (`on` false), `u32::MAX`: every index as before,
+/// up to the null slot.
+fn title_views_word(title_slots: Option<u32>, on: bool) -> u32 {
+    match title_slots {
+        Some(slots) if on => slots,
+        _ => u32::MAX,
+    }
+}
+
 /// Where a compute pipeline's user data has a word the host computes: the
 /// root parameter and the dword in it.
 fn compute_word(p: &HostPipeline, kind: u32) -> Option<(u32, u32)> {
@@ -6157,6 +6262,14 @@ mod thread_tests {
         assert_eq!(dispatch_groups([74, 1, 1], [64, 1, 1]), [2, 1, 1]);
         assert_eq!(dispatch_groups([32, 1, 1], [32, 1, 1]), [1, 1, 1]);
         assert_eq!(dispatch_groups([0, 12, 9], [64, 4, 4]), [0, 3, 3]);
+    }
+
+    #[test]
+    fn picked_views_are_kept_to_the_bound_heaps_title_slots() {
+        assert_eq!(title_views_word(Some(606_783), true), 606_783);
+        assert_eq!(title_views_word(Some(606_783), false), u32::MAX);
+        assert_eq!(title_views_word(None, true), u32::MAX);
+        assert_eq!(title_views_word(Some(0), true), 0);
     }
 }
 

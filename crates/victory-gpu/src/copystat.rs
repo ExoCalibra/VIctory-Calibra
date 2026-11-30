@@ -830,11 +830,12 @@ fn log_memory() {
         let [textures, staging] = crate::pool::memory();
         tracing::info!("memory in blocks (VICTORY_TEXTURE_POOL=0 turns them off): {textures} MB of textures, {staging} MB of their staging buffers");
     {
-        let [copies, bytes] = crate::resource::host_pressure_reclaimed();
+        let [copies, bytes, back, back_soon, back_bytes, kept, cut] = crate::resource::host_pressure_reclaimed();
         let [blocks, block_bytes] = crate::pool::let_go();
         tracing::info!(
-            "host memory reclamation since the start: {copies} unmapped texture copies let go under host pressure ({:.0} MB); {blocks} empty pool blocks let go to Windows ({:.0} MB)",
+            "host memory reclamation since the start: {copies} unmapped texture copies let go under host pressure ({:.0} MB),              {back} of them made again, {back_soon} within 10 s ({:.0} MB, then kept from it for 2 min: passed over {kept} times;              VICTORY_HOST_SWEEP_PROTECT=0 turns that off), {cut} looks cut short to go on a second later              (VICTORY_SWEEP_BUDGET_MS); {blocks} empty pool blocks let go to Windows ({:.0} MB)",
             mb(bytes),
+            mb(back_bytes),
             mb(block_bytes)
         );
     }

@@ -1225,6 +1225,115 @@ fn validate(up: &Upscale) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Whether depth and motion vectors for frame generation are copied right
+/// where the title's upscaling reads them, and the present gives FidelityFX
+/// those copies (on by default; `VICTORY_FG_SNAPSHOT=0`: the title's own
+/// textures, as before). The present comes after the rest of the frame: a
+/// title that draws more into the same depth and motion targets after its
+/// upscaling (a minimap drawn with them) handed frame generation that, not the
+/// scene's, and every generated frame broke up into grain over the whole
+/// picture while the minimap showed (in a car, where it opens by itself, and
+/// at world load); DLSS, recorded at the upscaling, was right. With the
+/// copies the grain was gone (Series X profile, 2560x1440, DLSS quality, FSR 3
+/// frame generation 2x). Two copies of the render size a frame (about 13 MB
+/// at 1706x960).
+fn snapshot_wanted() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_FG_SNAPSHOT").is_none_or(|v| v != "0");
+        tracing::info!(
+            on,
+            "frame generation reads depth and motion copied at the upscaling (VICTORY_FG_SNAPSHOT=0: the title's own textures at the present)"
+        );
+        on
+    })
+}
+
+/// The copies [`snapshot_wanted`] gives: depth and motion, three frames round.
+static SNAPSHOTS: Mutex<[[Option<ID3D12Resource>; 2]; 3]> = Mutex::new([const { [None, None] }; 3]);
+/// The state copies are in between uses: read by shaders.
+const SNAPSHOT_READ: u32 =
+    (D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0 | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0) as u32;
+
+/// Depth and motion of upscaling `id` copied on `host` (and the state the
+/// copies are in after), or `None` to read the title's textures as before.
+fn snapshot(
+    host: &crate::host::HostList,
+    up: &Upscale,
+    id: u64,
+) -> Option<((ID3D12Resource, u32), (ID3D12Resource, u32))> {
+    let device = &crate::host::host()?.device;
+    let mut kept = SNAPSHOTS.lock().unwrap_or_else(|e| e.into_inner());
+    let slot = &mut kept[(id % 3) as usize];
+    let mut out: [Option<ID3D12Resource>; 2] = [None, None];
+    for (n, i) in [DEPTH, MOTION].into_iter().enumerate() {
+        let resource = up.resources[i].0;
+        crate::external::prepare_input(host, resource)?;
+        let copy_source = D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32;
+        let (source, state) = crate::external::host_texture(host, resource, copy_source)?;
+        if state != copy_source {
+            once!(warn, i, "frame generation: an input cannot be copied (VICTORY_FG_SNAPSHOT); it reads the title's texture");
+            return None;
+        }
+        // SAFETY: a live texture.
+        let desc = unsafe { source.GetDesc() };
+        let fits = slot[n].as_ref().is_some_and(|t| {
+            // SAFETY: a live texture.
+            let d = unsafe { t.GetDesc() };
+            (d.Width, d.Height, d.Format, d.DepthOrArraySize, d.MipLevels, d.Flags)
+                == (desc.Width, desc.Height, desc.Format, desc.DepthOrArraySize, desc.MipLevels, desc.Flags)
+        });
+        let before = if fits {
+            D3D12_RESOURCE_STATES(SNAPSHOT_READ as i32)
+        } else {
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            let mut made: Option<ID3D12Resource> = None;
+            let want = D3D12_RESOURCE_DESC { Alignment: 0, ..desc };
+            // SAFETY: plain creation of a texture like the source.
+            let created = unsafe {
+                device.CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &want,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                    &mut made,
+                )
+            };
+            if let Err(e) = created {
+                once!(warn, error = %e, "frame generation: no copy of its inputs could be made (VICTORY_FG_SNAPSHOT)");
+                return None;
+            }
+            crate::host::name(made.as_ref()?, || format!("frame generation input copy {i}"));
+            slot[n] = made;
+            D3D12_RESOURCE_STATE_COPY_DEST
+        };
+        let copy = slot[n].clone()?;
+        // SAFETY: both live, the source in COPY_SOURCE, the copy alike in shape.
+        unsafe {
+            if before != D3D12_RESOURCE_STATE_COPY_DEST {
+                host.list.ResourceBarrier(&[crate::host::transition(
+                    &copy,
+                    before,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                )]);
+            }
+            host.list.CopyResource(&copy, &source);
+            host.list.ResourceBarrier(&[crate::host::transition(
+                &copy,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATES(SNAPSHOT_READ as i32),
+            )]);
+        }
+        host.keep(&copy);
+        host.keep(&source);
+        out[n] = Some(copy);
+    }
+    once!(info, id, "frame generation: depth and motion copied at the upscaling (VICTORY_FG_SNAPSHOT)");
+    let [Some(depth), Some(motion)] = out else { return None };
+    Some(((depth, SNAPSHOT_READ), (motion, SNAPSHOT_READ)))
+}
+
 /// Frame generation: what the present after this list's submission tags,
 /// noted on the host list ([`submitted`] then makes it the latest).
 fn note(host: &crate::host::HostList, up: &Upscale, id: u64) {
@@ -1233,9 +1342,15 @@ fn note(host: &crate::host::HostList, up: &Upscale, id: u64) {
     else {
         return;
     };
+    // Frame generation reads copies taken here, in the title's order, not the
+    // title's textures as they are at the present ([`snapshot_wanted`]).
+    let (depth, motion) = match (snapshot_wanted().then(|| snapshot(host, up, id)).flatten(), depth, motion) {
+        (Some((d, m)), _, _) => (Source::Fixed(d.0, d.1), Source::Fixed(m.0, m.1)),
+        (None, depth, motion) => (Source::Host(depth), Source::Host(motion)),
+    };
     let mut pending = pending();
     pending.retain(|n| id.saturating_sub(n.id) < 16);
-    pending.push(Noted { id, depth: Source::Host(depth), motion: Source::Host(motion), camera: up.camera, frame_ms: up.frame_ms });
+    pending.push(Noted { id, depth, motion, camera: up.camera, frame_ms: up.frame_ms });
     drop(pending);
     host.mark_upscale(id);
 }
@@ -1739,7 +1854,11 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
     calls.last = Some((mode, camera.render, output));
     *LAST_UPSCALE.lock().unwrap_or_else(|e| e.into_inner()) = Some((mode, camera.render, output, plan.asked.preset, std::time::Instant::now()));
     let token = frame_token(sl, id as u32).ok_or("no frame token")?;
-    let constants = camera.constants(plan.asked.jitter, plan.asked.mvec);
+    // The nearer plane as the near one, as frame generation has it: the title
+    // names the far plane first (near 10000, far 0.05, inverted depth), which
+    // as named made an endless projection from 10000 on and DLSS linearised
+    // depth against it (a smear, worst where depth tells most apart).
+    let constants = camera.planes_in_order().constants(plan.asked.jitter, plan.asked.mvec);
     // SAFETY: constants for this frame and viewport.
     let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
     if code != 0 {

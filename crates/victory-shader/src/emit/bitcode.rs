@@ -670,6 +670,81 @@ impl Module {
         live
     }
 
+    #[cfg(test)]
+    pub(crate) fn cmp_preds(&self) -> Vec<u8> {
+        self.insts
+            .iter()
+            .filter_map(|inst| match inst.op {
+                Op::Cmp(p, _, _) => Some(p),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn select_operands(&self, v: V) -> Option<(V, V, V)> {
+        let V::Inst(i) = v else {
+            return None;
+        };
+        match self.insts.get(i as usize)?.op {
+            Op::Select(c, t, f) => Some((c, t, f)),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn eval_i32_cond(&self, cond: V, input: V, input_bits: u32) -> Option<bool> {
+        fn eval_u32(m: &Module, v: V, input: V, input_bits: u32) -> Option<u32> {
+            if v == input {
+                return Some(input_bits);
+            }
+            match v {
+                V::Const(id) => match m.consts.get(id as usize)?.1 {
+                    Const::Int(n) => Some(n as u32),
+                    Const::Float(bits) => Some(bits),
+                    _ => None,
+                },
+                V::Inst(i) => match m.insts.get(i as usize)?.op {
+                    Op::Cast(Cast::Bitcast, x) => eval_u32(m, x, input, input_bits),
+                    Op::Bin(Bin::And, a, b) => {
+                        Some(eval_u32(m, a, input, input_bits)? & eval_u32(m, b, input, input_bits)?)
+                    }
+                    Op::Bin(Bin::Or, a, b) => {
+                        Some(eval_u32(m, a, input, input_bits)? | eval_u32(m, b, input, input_bits)?)
+                    }
+                    Op::Bin(Bin::Xor, a, b) => {
+                        Some(eval_u32(m, a, input, input_bits)? ^ eval_u32(m, b, input, input_bits)?)
+                    }
+                    Op::Bin(Bin::LShr, a, b) => {
+                        Some(eval_u32(m, a, input, input_bits)?.wrapping_shr(eval_u32(m, b, input, input_bits)?))
+                    }
+                    Op::Bin(Bin::Shl, a, b) => {
+                        Some(eval_u32(m, a, input, input_bits)?.wrapping_shl(eval_u32(m, b, input, input_bits)?))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            }
+        }
+        let V::Inst(i) = cond else {
+            return None;
+        };
+        let Op::Cmp(p, a, b) = self.insts.get(i as usize)?.op else {
+            return None;
+        };
+        let lhs = eval_u32(self, a, input, input_bits)?;
+        let rhs = eval_u32(self, b, input, input_bits)?;
+        Some(match p {
+            pred::EQ => lhs == rhs,
+            pred::NE => lhs != rhs,
+            pred::IUGT => lhs > rhs,
+            pred::IUGE => lhs >= rhs,
+            pred::IULT => lhs < rhs,
+            pred::IULE => lhs <= rhs,
+            _ => return None,
+        })
+    }
+
     pub fn write(&self) -> Vec<u8> {
         let mut w = Writer::default();
         w.bytes(b"BC\xC0\xDE");

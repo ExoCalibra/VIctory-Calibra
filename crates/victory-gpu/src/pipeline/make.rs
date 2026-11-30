@@ -1221,6 +1221,8 @@ mod tests {
                 #[cfg(windows)]
                 ambient: None,
                 #[cfg(windows)]
+                blur: false,
+                #[cfg(windows)]
                 translated: OnceLock::new(),
                 #[cfg(windows)]
                 masked: false,
@@ -1442,6 +1444,7 @@ mod tests {
                 hash: "1122334455667788".to_owned(),
                 container: name.to_vec(),
                 ambient: None,
+                blur: false,
                 translated: OnceLock::from(None),
                 masked: false,
                 masked_twin: OnceLock::new(),
