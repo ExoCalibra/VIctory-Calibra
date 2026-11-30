@@ -1369,7 +1369,7 @@ pub(crate) fn ask_more(ranges: &[(usize, usize)]) -> bool {
     // (Outside the journal's lock: `published` has locks of its own.)
     let all_held = ranges.iter().all(|&(start, end)| {
         let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-        start >= end || published(start, end) || held.iter().any(|&(a, b)| a <= first && last <= b)
+        start >= end || published(start, end) || covered_by(&held, first, last)
     });
     if all_held {
         return false;
@@ -1421,18 +1421,21 @@ fn ask_rest(ranges: &[(usize, usize)]) {
 /// guarded once here on the flushing thread per contiguous run of touching blocks.
 /// Each span's worker `writes` call then hits `published` bits lock-free instead of
 /// queuing on the global `guards()` mutex.
-pub(crate) fn guard_first(ranges: &mut Vec<(usize, usize)>) {
+pub(crate) fn guard_first(ranges: &mut Vec<(usize, usize)>, ahead: &[(usize, usize)]) {
     if !crate::toggled!("VICTORY_GUARD_FIRST") || !light() || ranges.len() <= 1 {
         return;
     }
-    let ahead = journal().ahead.clone();
+    let mut owned_ranges: Option<Vec<(usize, usize)>> = None;
     ranges.retain(|&(start, end)| {
+        if start >= end {
+            return false;
+        }
         let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-        start < end
-            && guarded(start, end)
-            && !published(start, end)
-            && !covered_by(&ahead, first, last)
-            && !owned(first, last)
+        if covered_by(ahead, first, last) || published(start, end) || !guarded(start, end) {
+            return false;
+        }
+        let owned_ranges = owned_ranges.get_or_insert_with(owned_snapshot);
+        !owned_in(owned_ranges, first, last)
     });
     if ranges.is_empty() {
         return;
@@ -1616,6 +1619,12 @@ fn writes_with<T>(
         }
         let j = journal();
         return Some((next_asking(), of(&j)));
+    }
+    // Asked unguarded, view memory read-only by our hand keeps no written
+    // pages: the kernel refuses the asking, and the answer is `None` without
+    // it (PR #2745: saves hundreds of refused GetWriteWatch calls/frame).
+    if !guarded && light() && self::guarded(start, end) {
+        return None;
     }
     // Asked, and the answer noted, with the range held: nothing else asks
     // about any of it in between.

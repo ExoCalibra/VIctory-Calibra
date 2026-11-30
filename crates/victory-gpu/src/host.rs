@@ -4037,9 +4037,23 @@ struct Flight {
     order: Vec<usize>,
     card: Option<CardPlan>,
     back: Vec<Declared>,
+    /// Pre-joined union of this flight's declared writes and texture readbacks,
+    /// reused across relay retirements while newer flights stay in flight (PR #3958).
+    written: Vec<(usize, usize)>,
     /// The list of ours that ran ahead of them ([`card_steps`]).
     own: Option<card_steps::Taken>,
     texture_back_ranges: Vec<(usize, usize)>,
+}
+
+fn flight_written(back: &[Declared], textures: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let mut written = Vec::new();
+    join_ranges(
+        &mut written,
+        back.iter()
+            .flat_map(|(_, r)| r.iter().copied())
+            .chain(textures.iter().copied()),
+    );
+    written
 }
 
 /// One thing in the line of what waits for the card, in order.
@@ -4136,18 +4150,21 @@ fn touches(ranges: &[(usize, usize)], from: usize, to: usize) -> bool {
     ranges.get(at).is_some_and(|r| r.0 < to)
 }
 
-/// `ranges` with `more`, in order, joined where they overlap or touch.
+/// `ranges` with `more`, in order, joined where they overlap or touch (PR #2665).
 fn join_ranges(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = (usize, usize)>) {
     ranges.extend(more.into_iter().filter(|r| r.0 < r.1));
+    compact_ranges(ranges);
+}
+
+fn compact_ranges(ranges: &mut Vec<(usize, usize)>) {
     ranges.sort_unstable();
-    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for &(from, to) in ranges.iter() {
-        match out.last_mut() {
-            Some(last) if from <= last.1 => last.1 = last.1.max(to),
-            _ => out.push((from, to)),
+    ranges.dedup_by(|next, previous| {
+        if next.0 > previous.1 {
+            return false;
         }
-    }
-    *ranges = out;
+        previous.1 = previous.1.max(next.1);
+        true
+    });
 }
 
 /// Whether anything is in the air.
@@ -4424,30 +4441,30 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
 /// refresh leaves ranges shaders are writing alone (`Shadow::update`), so
 /// the title's bytes there would reach the card a submission late.
 fn stale_under_flights(runs: &[&HostList]) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
+    stale_of(pending_refresh_spans(runs))
+}
+
+fn pending_refresh_spans(runs: &[&HostList]) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
     use std::sync::Arc;
-    // Per copy, the span of what is refreshed (a flush brings that much
-    // up to date at most).
+    // Per copy, the span of what is refreshed (only copies with pending shader
+    // writes are indexed: PR #2665).
     let mut spans: Vec<(Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
-    // Where each copy is in it, if shaders may be writing it (none begins to
-    // while this runs): a frame has 20,000 refreshes of some 4,500 copies.
-    let mut places: ByCopy<Option<usize>> = ByCopy::default();
+    let mut places: ByCopy<usize> = ByCopy::default();
     for list in runs {
         for step in &list.deferred().copies {
-            if let Step::Refresh(shadow, address, len) = step {
-                let place = places.entry(Arc::as_ptr(shadow) as usize).or_insert_with(|| {
-                    shadow.writes_pending().then(|| {
-                        spans.push((shadow.clone(), *address, *address + *len));
-                        spans.len() - 1
-                    })
-                });
-                if let Some(i) = *place {
-                    let s = &mut spans[i];
-                    (s.1, s.2) = (s.1.min(*address), s.2.max(*address + *len));
-                }
+            let Step::Refresh(shadow, address, len) = step else { continue };
+            if !shadow.writes_pending() {
+                continue;
             }
+            let place = places.entry(Arc::as_ptr(shadow) as usize).or_insert_with(|| {
+                spans.push((shadow.clone(), *address, *address + *len));
+                spans.len() - 1
+            });
+            let s = &mut spans[*place];
+            (s.1, s.2) = (s.1.min(*address), s.2.max(*address + *len));
         }
     }
-    stale_of(spans)
+    spans
 }
 
 /// Of `spans` (a copy shaders may be writing, and the span of what a
@@ -6705,15 +6722,13 @@ impl Host {
             // What is still in the air, from the flights that are.
             written.clear();
             *lists = 0;
-            let mut ranges = Vec::new();
             for item in items.iter() {
                 if let Late::Run(flight) = item {
                     *lists += flight.order.len().max(1);
-                    ranges.extend(flight.back.iter().flat_map(|(_, r)| r.iter().copied()));
-                    ranges.extend(flight.texture_back_ranges.iter().copied());
+                    written.extend_from_slice(&flight.written);
                 }
             }
-            join_ranges(written, ranges);
+            compact_ranges(written);
             *settling = false;
             // The landed lists are reset, and what queues hold looked at,
             // by the helper thread (they take locks a waiter may hold).
@@ -6933,16 +6948,11 @@ impl Host {
         let after = std::time::Instant::now();
         let told = !sent.writes.is_empty();
         let sizes = crate::memory::asked_sizes(order.iter().map(|&i| lists[i].host()));
+        let flight_w = flight_written(&sent.back, &sent.texture_back_ranges);
         let most = {
             let mut line = line();
             let Line { line: items, written, lists: flying, target, .. } = &mut *line;
-            join_ranges(
-                written,
-                sent.back
-                    .iter()
-                    .flat_map(|(_, ranges)| ranges.iter().copied())
-                    .chain(sent.texture_back_ranges.iter().copied()),
-            );
+            join_ranges(written, flight_w.iter().copied());
             *flying += order.len();
             *target = *submitted;
             items.push(Late::Run(Flight {
@@ -6952,6 +6962,7 @@ impl Host {
                 order,
                 card: sent.card,
                 back: sent.back,
+                written: flight_w,
                 own: sent.own,
                 texture_back_ranges: sent.texture_back_ranges,
             }));
@@ -6989,16 +7000,11 @@ impl Host {
             return 0;
         };
         let number = sent.number;
+        let flight_w = flight_written(&sent.back, &sent.texture_back_ranges);
         {
             let mut line = line();
             let Line { line: items, written, lists: flying, target, .. } = &mut *line;
-            join_ranges(
-                written,
-                sent.back
-                    .iter()
-                    .flat_map(|(_, ranges)| ranges.iter().copied())
-                    .chain(sent.texture_back_ranges.iter().copied()),
-            );
+            join_ranges(written, flight_w.iter().copied());
             *flying += 1;
             *target = *submitted;
             items.push(Late::Run(Flight {
@@ -7008,6 +7014,7 @@ impl Host {
                 order: Vec::new(),
                 card: sent.card,
                 back: sent.back,
+                written: flight_w,
                 own: sent.own,
                 texture_back_ranges: sent.texture_back_ranges,
             }));
@@ -7444,7 +7451,14 @@ impl Host {
         stage.next("submit: the lists' steps");
         let mut pending_preludes: Vec<(usize, PreludeJob)> = Vec::new();
         for (run_idx, list) in runs.iter().enumerate() {
+            let prelude_uploads = list.has_prelude_uploads.load(Ordering::Relaxed);
+            if prelude_uploads {
+                batch.flush_copy();
+            }
             list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
+            if prelude_uploads {
+                batch.flush_copy();
+            }
             // (None unless `VICTORY_PRELUDE_UPLOADS=1`.)
             let uploads = list.prelude_uploads(&mut batch);
             if let Some(plan) = list.prepare_prelude(uploads) {
@@ -9809,33 +9823,33 @@ impl HostList {
         #[cfg(feature = "diagnostics")]
         let (mut copies, mut refreshes, mut refreshed) = (0u64, 0u64, 0u64);
         for (i, step) in self.deferred().copies.iter().enumerate() {
-            if matches!(step, Step::Copy(..) | Step::Fill(..)) && taken(i) {
+            if let &Step::Copy(dst, src, len) = step {
+                if taken(i) {
+                    batch.flush_copy();
+                    continue;
+                }
+                #[cfg(feature = "diagnostics")]
+                {
+                    copies += 1;
+                }
+                if join_copies() && batch.join_copy((dst, src, len)) {
+                    bytes += len as u64;
+                    continue;
+                }
+                batch.flush_copy();
+                batch.copy = Some((dst, src, len));
+                if !join_copies() {
+                    batch.flush_copy();
+                }
+                bytes += len as u64;
+                continue;
+            }
+            batch.flush_copy();
+            if matches!(step, Step::Fill(..)) && taken(i) {
                 continue;
             }
             let (started, copied) = match step {
-                &Step::Copy(dst, src, len) => {
-                    let started = std::time::Instant::now();
-                    #[cfg(feature = "diagnostics")]
-                    {
-                        copies += 1;
-                    }
-                    batch.title_written_at(dst, len);
-                    // Into a heap's records: the rounds asked for earlier
-                    // did not see it (`crate::heap_marks`).
-                    if crate::heap_marks::on() && crate::descriptor::in_shader_heap(dst, len) {
-                        crate::heap_marks::prep_wrote();
-                    }
-                    crate::port::copied(dst, src, len);
-                    copy_mapped(dst as *mut u8, src as *const u8, len, true);
-                    // With the submission's one asking: the journal learns it.
-                    crate::watch::wrote(dst, len);
-                    // What the card holds there may be another value although
-                    // ours did not change.
-                    if send::own() {
-                        crate::shadow::send_copied(dst, len);
-                    }
-                    (started, len)
-                }
+                &Step::Copy(_, _, _) => unreachable!(),
                 &Step::Fill(dst, src, len, _) => {
                     #[cfg(feature = "diagnostics")]
                     {
@@ -10243,6 +10257,11 @@ struct Batch {
     placed: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, Vec<u8>)>,
     /// Fills not done yet (destination, source, bytes): [`wide_fills`].
     fills: Vec<(usize, usize, usize)>,
+    /// One CPU copy waiting for the next step, so adjacent copies in this
+    /// and the next list can be made by one `copy_mapped` call (PR #2512).
+    copy: Option<(usize, usize, usize)>,
+    /// Reusable scratch for [`crate::watch::guard_first`] to avoid per-flush allocs.
+    guard_ranges: Vec<(usize, usize)>,
     /// Copies (by address) brought up to date ahead of the steps, and the
     /// range (from, to) ([`Batch::refresh_ahead`]).
     ahead: ByCopy<(usize, usize)>,
@@ -10275,6 +10294,37 @@ thread_local! {
     /// each made them anew, grown from nothing (hash tables rehashed as
     /// they grew, about 2% of the submitting thread in profile-y-prof60).
     static SPARE_BATCH: std::cell::Cell<Option<Batch>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+mod batch_copy_tests {
+    use super::*;
+
+    #[test]
+    fn adjacent_cpu_copies_stay_pending_across_lists() {
+        let mut batch = Batch::default();
+        assert!(!batch.join_copy((100, 200, 16)));
+        batch.copy = Some((100, 200, 16));
+        assert!(batch.join_copy((116, 216, 32)));
+        assert_eq!(batch.copy, Some((100, 200, 48)));
+    }
+
+    #[test]
+    fn a_gap_keeps_the_previous_copy_pending() {
+        let mut batch = Batch { copy: Some((100, 200, 16)), ..Default::default() };
+        assert!(!batch.join_copy((120, 220, 16)));
+        assert_eq!(batch.copy, Some((100, 200, 16)));
+    }
+
+    #[test]
+    fn joining_flight_ranges_reuses_storage_and_keeps_covering_later_ranges() {
+        let mut ranges = Vec::with_capacity(16);
+        ranges.extend([(10, 40), (60, 70), (80, 110)]);
+        let storage = ranges.as_ptr();
+        join_ranges(&mut ranges, [(35, 64), (86, 90), (40, 42), (69, 80), (0, 0), (100, 90), (120, 130)]);
+        assert_eq!(ranges, [(10, 110), (120, 130)]);
+        assert_eq!(ranges.as_ptr(), storage);
+    }
 }
 
 /// Whether the copies that a submission's shaders write are brought up to
@@ -10516,12 +10566,14 @@ impl Batch {
 
     /// Emptied (the room kept) for the thread's next submission.
     fn give_back(mut self) {
+        self.flush_copy();
         self.refreshes.clear();
         self.index.clear();
         self.textures.clear();
         self.due.clear();
         self.placed.clear();
         self.fills.clear();
+        self.guard_ranges.clear();
         self.ahead.clear();
         self.front = false;
         self.last_ahead = (0, 0, 0);
@@ -10828,8 +10880,9 @@ impl Batch {
         // spans once on the submitting thread so workers hit lock-free published bits
         // instead of queuing on the global `guards()` mutex.
         if work_spans.len() > 1 {
-            let mut guard_ranges: Vec<(usize, usize)> = work_spans.iter().map(|&(_, from, to)| (from, to)).collect();
-            crate::watch::guard_first(&mut guard_ranges);
+            self.guard_ranges.clear();
+            self.guard_ranges.extend(work_spans.iter().map(|&(_, from, to)| (from, to)));
+            crate::watch::guard_first(&mut self.guard_ranges, &self.ahead_snap);
         }
         FLUSHES[3].fetch_add(work_spans.len() as u64, Ordering::Relaxed);
         let due_len = due.len();
@@ -10934,8 +10987,9 @@ impl Batch {
         let before = PREPARING[0].load(Ordering::Relaxed);
         crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
         if due.len() > 1 {
-            let mut guard_ranges: Vec<(usize, usize)> = due.iter().map(|&(_, from, to)| (from, to)).collect();
-            crate::watch::guard_first(&mut guard_ranges);
+            self.guard_ranges.clear();
+            self.guard_ranges.extend(due.iter().map(|&(_, from, to)| (from, to)));
+            crate::watch::guard_first(&mut self.guard_ranges, &self.ahead_snap);
         }
         let ahead_arc: std::sync::Arc<[(usize, usize)]> = std::sync::Arc::from(self.ahead_snap.as_slice());
         crate::shadow::wide_each(due.len(), move |i| {
@@ -10952,8 +11006,43 @@ impl Batch {
         SPLIT[9].fetch_add(ns, Ordering::Relaxed);
     }
 
+    /// Adds to the pending CPU copy when it is the same contiguous run (PR #2512).
+    fn join_copy(&mut self, next: (usize, usize, usize)) -> bool {
+        let Some(last) = self.copy.as_mut() else {
+            return false;
+        };
+        if !continues(*last, next) {
+            return false;
+        }
+        last.2 += next.2;
+        true
+    }
+
+    /// Makes the pending CPU copy and updates the same bookkeeping as one
+    /// `Step::Copy`, once for the whole contiguous range.
+    fn flush_copy(&mut self) {
+        let Some((dst, src, len)) = self.copy.take() else {
+            return;
+        };
+        self.title_written_at(dst, len);
+        let started = std::time::Instant::now();
+        if crate::heap_marks::on() && crate::descriptor::in_shader_heap(dst, len) {
+            crate::heap_marks::prep_wrote();
+        }
+        crate::port::copied(dst, src, len);
+        copy_mapped(dst as *mut u8, src as *const u8, len, true);
+        crate::watch::wrote(dst, len);
+        if send::own() {
+            crate::shadow::send_copied(dst, len);
+        }
+        let took = started.elapsed();
+        PREPARING[0].fetch_add(took.as_micros() as u64, Ordering::Relaxed);
+        SPLIT[7].fetch_add(took.as_nanos() as u64, Ordering::Relaxed);
+    }
+
     /// The fills noted are done.
     fn fill(&mut self) {
+        self.flush_copy();
         // Below this many the threads cost more than they save.
         const FEW: usize = 96;
         const PART: usize = 64;
@@ -11045,8 +11134,9 @@ impl Batch {
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
         if light && self.refreshes.len() > 1 {
-            let mut guard_ranges: Vec<(usize, usize)> = self.refreshes.iter().map(|&(_, from, to)| (from, to)).collect();
-            crate::watch::guard_first(&mut guard_ranges);
+            self.guard_ranges.clear();
+            self.guard_ranges.extend(self.refreshes.iter().map(|&(_, from, to)| (from, to)));
+            crate::watch::guard_first(&mut self.guard_ranges, &self.ahead_snap);
         }
         if wide_refresh() && self.refreshes.len() >= 4 {
             // Each copy on its own, several at a time: a copy's refresh
