@@ -6249,9 +6249,9 @@ impl Shadow {
                 if !inside {
                     // (A guard is always one of the ranges `runs` was made
                     // of; opened alone if that ever changes.)
-                    crate::land::open_guard(from, to);
+                    crate::land::open_guard(from, to, notes);
                 } else if !opened[at] {
-                    crate::land::open_guard(runs[at].0, runs[at].1);
+                    crate::land::open_guard(runs[at].0, runs[at].1, notes);
                     opened[at] = true;
                 }
             }

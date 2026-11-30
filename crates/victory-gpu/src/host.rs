@@ -3384,9 +3384,19 @@ struct CardRange {
     /// Looked at by `crate::picked`, and not declared: what is found changed
     /// there was written through a view nobody declared. Not landed.
     picked: bool,
+    /// Picked by [`lazy`]: compared and stored (mode 2), and what is found
+    /// tells `lazy` which pieces were written lately.
+    lazy: bool,
 }
 
 impl CardPlan {
+    /// [`lazy`] is told which of its pieces the compare found written.
+    fn lazy_found(&self, differs: &[u32]) {
+        for r in self.ranges.iter().filter(|r| r.lazy && r.compared) {
+            lazy::found(&r.shadow, &r.span, |p| differs.get((r.at + p) as usize).is_some_and(|&d| torn::flagged(d)));
+        }
+    }
+
     /// `crate::picked` is told where what it looked at changed, by the
     /// compare's results.
     fn picked_found(&self, differs: &[u32]) {
@@ -4074,6 +4084,9 @@ struct Line {
     /// The title memory the flights' shaders and texture readbacks may write
     /// (address, end), in order and joined.
     written: Vec<(usize, usize)>,
+    /// `written`, with big card copies' parts only where written lately
+    /// ([`lazy::narrow`]; empty when that is off): what steps wait for.
+    narrow: Vec<(usize, usize)>,
     /// Host lists in the flights.
     lists: usize,
     /// The value signalled on the host's fence behind the last flight.
@@ -4102,6 +4115,7 @@ unsafe impl Send for Line {}
 static LINE: Mutex<Line> = Mutex::new(Line {
     line: Vec::new(),
     written: Vec::new(),
+    narrow: Vec::new(),
     lists: 0,
     target: 0,
     settling: false,
@@ -4115,6 +4129,33 @@ static LINE_MOVED: std::sync::Condvar = std::sync::Condvar::new();
 
 fn line() -> std::sync::MutexGuard<'static, Line> {
     LINE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Line {
+    /// What steps of a submission wait for (or are done on the card for):
+    /// `written`, or with [`lazy::narrow`] its narrowed form.
+    fn blocking(&self) -> &Vec<(usize, usize)> {
+        if lazy::narrow() { &self.narrow } else { &self.written }
+    }
+
+    /// A flight's declared writes and texture read-backs join `written` (and
+    /// `narrow`).
+    fn joined(&mut self, written: &[(usize, usize)], back: &[Declared], textures: &[(usize, usize)]) {
+        join_ranges(&mut self.written, written.iter().copied());
+        if lazy::narrow() {
+            let mut more: Vec<(usize, usize)> = textures.to_vec();
+            for (shadow, ranges) in back {
+                if lazy::on(shadow) {
+                    for &(from, to) in ranges {
+                        lazy::hot_within(shadow, from, to, &mut more);
+                    }
+                } else {
+                    more.extend(ranges.iter().copied());
+                }
+            }
+            join_ranges(&mut self.narrow, more);
+        }
+    }
 }
 
 /// Why flights were settled ([`LATE_STATS`]' places from 2 on).
@@ -4185,10 +4226,10 @@ fn flying() -> bool {
 fn late_blocked(runs: &[&HostList]) -> Option<usize> {
     let (written, copies) = {
         let line = line();
-        if line.written.is_empty() {
+        if line.blocking().is_empty() {
             return None;
         }
-        (line.written.clone(), card_steps::copies(&line))
+        (line.blocking().clone(), card_steps::copies(&line))
     };
     blocked_by(&written, runs, true).or_else(|| card_steps::copied_read(&copies, runs).then_some(WHY_READ))
 }
@@ -4737,16 +4778,37 @@ pub(crate) fn settle_for_fence() {
     settle_now(WHY_FENCE);
 }
 
+static LAND_HELPER_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn defer_list_recycle() -> bool {
+    crate::toggled!("VICTORY_DEFER_LIST_RECYCLE")
+        && LAND_HELPER_READY.load(Ordering::Acquire)
+}
+
 /// Resets the host lists of settled flights and keeps them for reuse, as
 /// a queue does for the lists it ran (`crate::list::recycle`).
 fn land() {
+    recycle_landed(usize::MAX);
+}
+
+fn recycle_landed(flights: usize) {
     let landed: Vec<_> = {
         let mut line = line();
-        let n = line.landed.len().saturating_sub(bury_lag() as usize);
+        let eligible = line.landed.len().saturating_sub(bury_lag() as usize);
+        let n = eligible.min(flights);
+        line.poke |= eligible > n;
         line.landed.drain(..n).collect()
     };
     for (lists, order) in landed {
         crate::list::recycle(lists, &order);
+    }
+}
+
+fn recycle_on_helper() {
+    if defer_list_recycle() {
+        recycle_landed(8);
+    } else {
+        land();
     }
 }
 
@@ -4808,6 +4870,7 @@ fn late_helper() {
         tracing::warn!("no event for the thread that settles submissions sent ahead");
         return;
     };
+    LAND_HELPER_READY.store(true, Ordering::Release);
     loop {
         let target = {
             let mut line = line();
@@ -4825,7 +4888,7 @@ fn late_helper() {
         };
         let Some(target) = target else {
             let mut helping = crate::timeline::span("helper: landed lists reset and given back");
-            land();
+            recycle_on_helper();
             bury(FINISHED.load(Ordering::Acquire));
             helping.next("helper: looking at what queues hold");
             crate::queue::release_held(false);
@@ -4846,7 +4909,7 @@ fn late_helper() {
             }
             host.settle(&mut submitted, WHY_CARD_DONE);
         }
-        land();
+        recycle_on_helper();
         bury(FINISHED.load(Ordering::Acquire));
         crate::queue::release_held(false);
     }
@@ -5082,6 +5145,7 @@ impl RelayBack {
                 order.iter().map(|&p| (pieces[p].0, start(pieces[p].0) + pieces[p].1, pieces[p].2)).collect();
             let jobs = land::jobs(&cut);
             let put: Vec<std::sync::atomic::AtomicU64> = self.work.iter().map(|_| Default::default()).collect();
+            let job_notes: Vec<Mutex<land::Notes>> = (0..jobs.len()).map(|_| Default::default()).collect();
             land::each(jobs.len(), &|j| {
                 let working = std::time::Instant::now();
                 let mut notes = land::Notes::default();
@@ -5089,9 +5153,12 @@ impl RelayBack {
                     let (i, at, n) = pieces[p];
                     put[i].fetch_add(self.work[i].0.land_back(at, n, &mut notes), Ordering::Relaxed);
                 }
-                notes.flush();
+                *job_notes[j].lock().unwrap_or_else(|e| e.into_inner()) = notes;
                 land::spent(land::stat::BACK_ALL, working);
             });
+            let mut all_notes: Vec<land::Notes> =
+                job_notes.into_iter().map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner())).collect();
+            land::Notes::flush_all(&mut all_notes);
             land::count(land::stat::JOBS, jobs.len() as u64);
             written.extend(put.iter().map(|p| p.load(Ordering::Relaxed)));
         } else {
@@ -5237,6 +5304,7 @@ mod card_steps;
 pub(crate) mod indirects;
 mod font;
 mod controls_menu;
+mod lazy;
 mod menu;
 mod panel;
 pub(crate) mod place;
@@ -6009,6 +6077,12 @@ impl Host {
                         };
                         // The same pieces in fewer passes (`rehash_runs`).
                         let runs = if joins { crate::shadow::joined_piece_runs(runs) } else { runs };
+                        // Pending pieces keep their hashes (`lazy`).
+                        let runs = if lazy::on(shadow) && !whole.iter().any(|s| Arc::ptr_eq(s, shadow)) {
+                            lazy::hold_back(shadow, runs)
+                        } else {
+                            runs
+                        };
                         CARD_PASSES[0].fetch_add(runs.len() as u64, Ordering::Relaxed);
                         CARD_PASSES[1].fetch_add(runs.iter().map(|r| u64::from(r.pieces)).sum::<u64>(), Ordering::Relaxed);
                         for run in runs {
@@ -6041,12 +6115,14 @@ impl Host {
         // reserve slots in `differs` and pop a pooled compare list.
         // PR #2587 fast path: avoid cloning/sorting/allocating `spans` when
         // `ranges` is already strictly sorted and disjoint (the common case).
-        let mut prepared_ranges: Vec<(Arc<crate::shadow::Shadow>, usize, usize, crate::shadow::CardSpan, bool, bool)> =
+        let mut prepared_ranges: Vec<(Arc<crate::shadow::Shadow>, usize, usize, crate::shadow::CardSpan, bool, bool, bool)> =
             Vec::with_capacity(declared.len() + looked.len());
         let mut sorted_scratch: Vec<(usize, usize)> = Vec::new();
         let mut merged_scratch: Vec<(usize, usize)> = Vec::new();
         for (shadow, ranges) in &declared {
             let twin = shadow.card_has_before();
+            let lazy_copy = twin && lazy::on(shadow);
+            let start = shadow.span().0 as usize;
             let already_norm = ranges.windows(2).all(|w| w[0].1 < w[1].0);
             let spans: &[(usize, usize)] = if already_norm {
                 ranges.as_slice()
@@ -6067,13 +6143,52 @@ impl Host {
                 let Some(span) = shadow.card_span(from, to) else {
                     continue;
                 };
-                prepared_ranges.push((shadow.clone(), from, to, span, twin, false));
+                if lazy_copy {
+                    // Only what `lazy` picks; the rest is left pending.
+                    for (i0, i1) in lazy::select(shadow, &span) {
+                        let (lo, hi) = (shadow.card_piece(&span, i0).0, shadow.card_piece(&span, i1 - 1).1);
+                        if lo >= hi {
+                            continue;
+                        }
+                        let run = shadow.card_run(lo, hi);
+                        prepared_ranges.push((shadow.clone(), start + lo, start + hi, run, true, false, true));
+                    }
+                    continue;
+                }
+                prepared_ranges.push((shadow.clone(), from, to, span, twin, false, false));
+            }
+        }
+        // `lazy`: the pieces forced by a send and the sweep's next ones, of
+        // the copies declared or sent up here.
+        if lazy::min().is_some() {
+            let mut copies: Vec<&Arc<crate::shadow::Shadow>> = Vec::new();
+            for shadow in declared.iter().map(|d| &d.0).chain(plan._synced.iter()) {
+                if lazy::on(shadow)
+                    && shadow.card_has_before()
+                    && !copies.iter().any(|s| Arc::ptr_eq(s, shadow))
+                {
+                    copies.push(shadow);
+                }
+            }
+            for shadow in copies {
+                let start = shadow.span().0 as usize;
+                for span in lazy::sweep(shadow) {
+                    prepared_ranges.push((
+                        shadow.clone(),
+                        start + span.from as usize,
+                        start + span.to as usize,
+                        span,
+                        true,
+                        false,
+                        true,
+                    ));
+                }
             }
         }
         for (shadow, from, len) in looked {
             let twin = shadow.card_has_before();
             if twin && let Some(span) = shadow.card_span(*from, from + len) {
-                prepared_ranges.push((shadow.clone(), *from, from + len, span, true, true));
+                prepared_ranges.push((shadow.clone(), *from, from + len, span, true, true, false));
             }
         }
         let check_prelude = {
@@ -6081,7 +6196,7 @@ impl Host {
             let work = work.as_mut()?;
             let mut at = work.taken;
             let mut any_compared = false;
-            for (shadow, from, to, span, twin, picked_range) in prepared_ranges {
+            for (shadow, from, to, span, twin, picked_range, lazy_range) in prepared_ranges {
                 let fits = u64::from(at + span.pieces) * 4 <= shared.differs.2;
                 if picked_range && !fits {
                     continue;
@@ -6094,6 +6209,7 @@ impl Host {
                     at,
                     compared,
                     picked: picked_range,
+                    lazy: lazy_range,
                 });
                 if compared {
                     at += span.pieces;
@@ -6150,7 +6266,10 @@ impl Host {
                         }
                         // (What is only looked at keeps its hashes: what
                         // changed there is the next declared range's to land.)
-                        card_pass(list, &r.span, size as u32, r.at, if flown && !r.picked { 2 } else { 1 });
+                        // (`lazy`'s keep what they find: a piece left out
+                        // keeps its old hashes, one compared takes new ones.)
+                        let mode = if r.lazy || flown && !r.picked { 2 } else { 1 };
+                        card_pass(list, &r.span, size as u32, r.at, mode);
                         CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
                     }
                     list.Close()?;
@@ -6322,6 +6441,7 @@ impl Host {
             let mut fetched: Vec<(usize, u32)> = Vec::new();
             for &(plan, behind) in plans {
                 plan.picked_found(differs);
+                plan.lazy_found(differs);
                 plan.check_gpu_ro(differs);
                 fetched.clear();
                 for r in plan.ranges.iter().filter(|r| !r.picked) {
@@ -6523,6 +6643,7 @@ impl Host {
                 .collect();
             let jobs = land::jobs(&cut);
             let put = std::sync::atomic::AtomicU64::new(0);
+            let job_notes: Vec<Mutex<land::Notes>> = (0..jobs.len()).map(|_| Default::default()).collect();
             land::each(jobs.len(), &|j| {
                 let working = std::time::Instant::now();
                 let slot = jobs[j].clone();
@@ -6558,9 +6679,12 @@ impl Host {
                     );
                     at = to;
                 }
-                notes.flush();
+                *job_notes[j].lock().unwrap_or_else(|e| e.into_inner()) = notes;
                 land::spent(land::stat::CARD_ALL, working);
             });
+            let mut all_notes: Vec<land::Notes> =
+                job_notes.into_iter().map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner())).collect();
+            land::Notes::flush_all(&mut all_notes);
             land::count(land::stat::JOBS, jobs.len() as u64);
             written = put.into_inner();
         } else {
@@ -6708,6 +6832,7 @@ impl Host {
             let Line {
                 line: items,
                 written,
+                narrow,
                 lists,
                 settling,
                 poke,
@@ -6721,14 +6846,29 @@ impl Host {
             landing.clear();
             // What is still in the air, from the flights that are.
             written.clear();
+            narrow.clear();
             *lists = 0;
+            let mut narrowed = Vec::new();
             for item in items.iter() {
                 if let Late::Run(flight) = item {
                     *lists += flight.order.len().max(1);
                     written.extend_from_slice(&flight.written);
+                    if lazy::narrow() {
+                        narrowed.extend(flight.texture_back_ranges.iter().copied());
+                        for (shadow, r) in &flight.back {
+                            if lazy::on(shadow) {
+                                for &(from, to) in r {
+                                    lazy::hot_within(shadow, from, to, &mut narrowed);
+                                }
+                            } else {
+                                narrowed.extend(r.iter().copied());
+                            }
+                        }
+                    }
                 }
             }
             compact_ranges(written);
+            join_ranges(narrow, narrowed);
             *settling = false;
             // The landed lists are reset, and what queues hold looked at,
             // by the helper thread (they take locks a waiter may hold).
@@ -6769,6 +6909,7 @@ impl Host {
         let mut pieces: Vec<(usize, usize, usize, u64)> = Vec::new();
         let mut total = 0u64;
         plan.picked_found(differs);
+        plan.lazy_found(differs);
         for (i, r) in plan.ranges.iter().enumerate().filter(|(_, r)| !r.picked) {
             for p in 0..r.span.pieces {
                 if r.compared && !torn::flagged(differs[(r.at + p) as usize]) {
@@ -6951,8 +7092,8 @@ impl Host {
         let flight_w = flight_written(&sent.back, &sent.texture_back_ranges);
         let most = {
             let mut line = line();
-            let Line { line: items, written, lists: flying, target, .. } = &mut *line;
-            join_ranges(written, flight_w.iter().copied());
+            line.joined(&flight_w, &sent.back, &sent.texture_back_ranges);
+            let Line { line: items, lists: flying, target, .. } = &mut *line;
             *flying += order.len();
             *target = *submitted;
             items.push(Late::Run(Flight {
@@ -6984,8 +7125,10 @@ impl Host {
             LINE_MOVED.notify_one();
         }
         drop(submitted);
-        let _landing = crate::timeline::span("landed lists reset and given back");
-        land();
+        if !defer_list_recycle() {
+            let _landing = crate::timeline::span("landed lists reset and given back");
+            land();
+        }
         AFTER_SEND.fetch_add(after.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
 
@@ -7003,8 +7146,8 @@ impl Host {
         let flight_w = flight_written(&sent.back, &sent.texture_back_ranges);
         {
             let mut line = line();
-            let Line { line: items, written, lists: flying, target, .. } = &mut *line;
-            join_ranges(written, flight_w.iter().copied());
+            line.joined(&flight_w, &sent.back, &sent.texture_back_ranges);
+            let Line { line: items, lists: flying, target, .. } = &mut *line;
             *flying += 1;
             *target = *submitted;
             items.push(Late::Run(Flight {
@@ -7065,6 +7208,7 @@ impl Host {
                 }
                 line.settling = true;
                 line.written.clear();
+                line.narrow.clear();
                 line.lists = 0;
                 std::mem::take(&mut line.line)
             };
@@ -7293,7 +7437,7 @@ impl Host {
                 // Only until the flights that may write what is read have
                 // landed: their copy-back's end, not the card's other work.
                 relay_wait(why, |line| {
-                    blocked_by(&line.written, runs, false).is_none() && !card_steps::copied_read(&card_steps::copies(line), runs)
+                    blocked_by(line.blocking(), runs, false).is_none() && !card_steps::copied_read(&card_steps::copies(line), runs)
                 });
             } else {
                 self.settle(&mut submitted, why);
