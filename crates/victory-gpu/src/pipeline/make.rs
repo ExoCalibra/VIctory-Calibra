@@ -54,6 +54,9 @@ pub(crate) struct Pending {
     /// The last title frame a draw asked for it and found it not made
     /// ([`newest`]).
     asked_frame: AtomicU64,
+    /// Cumulative milliseconds a non-screen draw has waited for this pipeline
+    /// across the whole run ([`wait_once`], PR #3819).
+    waited_ms: AtomicU64,
 }
 
 fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
@@ -322,6 +325,7 @@ impl Pending {
             making_now: AtomicBool::new(false),
             was_slow: AtomicBool::new(false),
             asked_frame: AtomicU64::new(0),
+            waited_ms: AtomicU64::new(0),
             made: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
@@ -560,7 +564,13 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             }
             compute_spent(frame, began.elapsed());
         } else {
-            start(p, REQUESTED);
+            // PR #4255: promote pipelines that a live frame is actively about to
+            // wait on ahead of background `REQUESTED`/`EARLY` builds.
+            let will_wait = p.screen
+                || (!wait_budget().is_zero()
+                    && wait_once_left(wait_once(), p.waited_ms.load(Ordering::Relaxed))
+                        .is_none_or(|left| !left.is_zero()));
+            start(p, if will_wait { WAITED } else { REQUESTED });
             wait(p, frame);
         }
     }
@@ -766,11 +776,37 @@ fn shared_budget() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_WAIT_SHARED").is_none_or(|v| v != "0"))
 }
 
+/// `VICTORY_PIPELINE_WAIT_ONCE_MS=<ms>` (PR #3819): caps cumulative wait time
+/// per non-screen draw pipeline across the entire run so a slow cold pipeline
+/// pauses at most once instead of re-burning the 500 ms frame budget every
+/// frame while workers finish compiling it. Screen/lighting passes keep their
+/// full screen budget. Off when unset or 0.
+fn wait_once() -> Option<Duration> {
+    static ONCE: OnceLock<Option<Duration>> = OnceLock::new();
+    *ONCE.get_or_init(|| wait_once_from(std::env::var("VICTORY_PIPELINE_WAIT_ONCE_MS").ok().as_deref()))
+}
+
+fn wait_once_from(asked: Option<&str>) -> Option<Duration> {
+    let ms = asked?.trim().parse::<u64>().ok()?;
+    (ms > 0).then_some(Duration::from_millis(ms))
+}
+
+fn wait_once_left(cap: Option<Duration>, waited_ms: u64) -> Option<Duration> {
+    cap.map(|cap| cap.saturating_sub(Duration::from_millis(waited_ms)))
+}
+
+static WAITED_OUT: AtomicU64 = AtomicU64::new(0);
+
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
     let screen = p.screen && screens_first();
     let budget = if screen { screen_budget() } else { wait_budget() };
     if budget.is_zero() {
+        return;
+    }
+    let once = if screen { None } else { wait_once() };
+    let once_left = wait_once_left(once, p.waited_ms.load(Ordering::Relaxed));
+    if once_left.is_some_and(|left| left.is_zero()) {
         return;
     }
     // The frame the budget belongs to, and what was waited of it (or is
@@ -787,7 +823,10 @@ fn wait(p: &Pending, frame: u64) {
         if spent.0 != frame {
             *spent = (frame, Duration::ZERO);
         }
-        let left = budget.saturating_sub(spent.1).min(cap_left);
+        let left = budget
+            .saturating_sub(spent.1)
+            .min(cap_left)
+            .min(once_left.unwrap_or(Duration::MAX));
         if shared {
             spent.1 += left;
         }
@@ -808,6 +847,18 @@ fn wait(p: &Pending, frame: u64) {
     }
     drop(held);
     let waited = started.elapsed().min(left);
+    if let Some(cap) = once {
+        let before = p.waited_ms.fetch_add(waited.as_millis() as u64, Ordering::Relaxed);
+        if Duration::from_millis(before) < cap && Duration::from_millis(before) + waited >= cap {
+            let n = WAITED_OUT.fetch_add(1, Ordering::Relaxed) + 1;
+            if n.is_power_of_two() {
+                tracing::info!(
+                    n,
+                    "pipelines whose once-wait is spent: they finish on workers without stalling more frames (VICTORY_PIPELINE_WAIT_ONCE_MS)"
+                );
+            }
+        }
+    }
     if screen && waited > Duration::from_millis(500) {
         tracing::info!(
             ms = waited.as_millis() as u64,
@@ -837,7 +888,8 @@ fn wait(p: &Pending, frame: u64) {
 const NOT_QUEUED: u8 = 0;
 const EARLY: u8 = 1;
 const REQUESTED: u8 = 2;
-const MAKING: u8 = 3;
+const WAITED: u8 = 3;
+const MAKING: u8 = 4;
 
 /// How many workers may make pipelines at once that are known to take long
 /// and that no draw has asked for: a quarter of them. On a fresh cache (a
@@ -862,6 +914,9 @@ struct Queue {
     /// Requested passes over the screen: before all others, and the only ones
     /// [`SCREEN_WORKERS`] take.
     screen: VecDeque<Arc<Pending>>,
+    /// Non-screen pipelines a live frame is actively blocked waiting on (PR #4255):
+    /// compiled ahead of unwaited `requested`/`early`/`slow` entries.
+    waited: VecDeque<Arc<Pending>>,
     early: VecDeque<Arc<Pending>>,
     /// Those of the early ones known to take long, and how many of them are
     /// being made ([`slow_limit`]).
@@ -874,6 +929,7 @@ impl Queue {
     const fn new() -> Self {
         Self {
             screen: VecDeque::new(),
+            waited: VecDeque::new(),
             early: VecDeque::new(),
             slow: VecDeque::new(),
             slow_now: 0,
@@ -893,8 +949,12 @@ impl Queue {
             return None;
         }
         p.queue_state.store(priority, Ordering::Relaxed);
-        if priority == REQUESTED && p.screen && screens_first() {
-            self.screen.push_back(p.clone());
+        if priority >= REQUESTED && p.screen && screens_first() {
+            if prev < REQUESTED {
+                self.screen.push_back(p.clone());
+            }
+        } else if priority == WAITED {
+            self.waited.push_back(p.clone());
         } else if priority == REQUESTED {
             self.requested.push_back(p.clone());
         } else if slow {
@@ -906,15 +966,18 @@ impl Queue {
     }
 
     fn pop(&mut self, screens_only: bool, slow_limit: usize) -> Option<Arc<Pending>> {
-        // An early entry can have been promoted and claimed already.
-        let unclaimed = |list: &mut VecDeque<Arc<Pending>>| {
-            std::iter::from_fn(|| list.pop_front()).find(|p| p.queue_state.load(Ordering::Relaxed) == EARLY)
+        // An entry promoted to a higher lane can leave a stale duplicate behind.
+        let unclaimed = |list: &mut VecDeque<Arc<Pending>>, expected: u8| {
+            std::iter::from_fn(|| list.pop_front()).find(|p| p.queue_state.load(Ordering::Relaxed) == expected)
         };
-        let mut p = self.screen.pop_front();
+        let mut p = std::iter::from_fn(|| self.screen.pop_front())
+            .find(|p| matches!(p.queue_state.load(Ordering::Relaxed), REQUESTED | WAITED));
         if p.is_none() && !screens_only {
-            p = newest(&mut self.requested).or_else(|| unclaimed(&mut self.early));
+            p = newest_with(&mut self.waited, WAITED)
+                .or_else(|| newest_with(&mut self.requested, REQUESTED))
+                .or_else(|| unclaimed(&mut self.early, EARLY));
             if p.is_none() && self.slow_now < slow_limit {
-                p = unclaimed(&mut self.slow);
+                p = unclaimed(&mut self.slow, EARLY);
                 if let Some(p) = &p {
                     p.was_slow.store(true, Ordering::Relaxed);
                     self.slow_now += 1;
@@ -938,15 +1001,23 @@ fn now_first() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_NOW_FIRST").is_some_and(|v| v == "1"))
 }
 
-fn newest(list: &mut VecDeque<Arc<Pending>>) -> Option<Arc<Pending>> {
-    if !now_first() {
-        return list.pop_front();
-    }
-    let since = crate::frame::current().saturating_sub(1);
-    let at = list.iter().position(|p| p.asked_frame.load(Ordering::Relaxed) >= since);
-    match at {
-        Some(at) => list.remove(at),
-        None => list.pop_front(),
+fn newest_with(list: &mut VecDeque<Arc<Pending>>, expected: u8) -> Option<Arc<Pending>> {
+    loop {
+        let candidate = if !now_first() {
+            list.pop_front()?
+        } else {
+            let since = crate::frame::current().saturating_sub(1);
+            let at = list
+                .iter()
+                .position(|p| p.queue_state.load(Ordering::Relaxed) == expected && p.asked_frame.load(Ordering::Relaxed) >= since);
+            match at {
+                Some(at) => list.remove(at)?,
+                None => list.pop_front()?,
+            }
+        };
+        if candidate.queue_state.load(Ordering::Relaxed) == expected {
+            return Some(candidate);
+        }
     }
 }
 
@@ -1536,5 +1607,30 @@ mod tests {
         p.make_with(|| None);
         assert!(!p.making_now.load(Ordering::Acquire));
         assert!(matches!(p.made.get(), Some(None)));
+    }
+
+    #[test]
+    fn wait_once_cap_accumulates_and_waited_lane_outranks_requested() {
+        assert_eq!(wait_once_from(None), None);
+        assert_eq!(wait_once_from(Some("0")), None);
+        assert_eq!(wait_once_from(Some("500")), Some(Duration::from_millis(500)));
+        let cap = wait_once_from(Some("500"));
+        assert_eq!(wait_once_left(cap, 0), Some(Duration::from_millis(500)));
+        assert_eq!(wait_once_left(cap, 200), Some(Duration::from_millis(300)));
+        assert_eq!(wait_once_left(cap, 600), Some(Duration::ZERO));
+
+        let mut q = Queue::new();
+        let early = Arc::new(Pending::new(Vec::new(), None));
+        let req = Arc::new(Pending::new(Vec::new(), None));
+        let waited = Arc::new(Pending::new(Vec::new(), None));
+        assert_eq!(q.push_as(&early, EARLY, false), Some(true));
+        assert_eq!(q.push_as(&req, REQUESTED, false), Some(true));
+        assert_eq!(q.push_as(&waited, REQUESTED, false), Some(true));
+        // Promoting `waited` from REQUESTED -> WAITED jumps ahead of `req` without duplicating.
+        assert_eq!(q.push_as(&waited, WAITED, false), Some(false));
+        assert!(Arc::ptr_eq(&q.pop(false, 4).unwrap(), &waited));
+        assert!(Arc::ptr_eq(&q.pop(false, 4).unwrap(), &req));
+        assert!(Arc::ptr_eq(&q.pop(false, 4).unwrap(), &early));
+        assert!(q.pop(false, 4).is_none());
     }
 }

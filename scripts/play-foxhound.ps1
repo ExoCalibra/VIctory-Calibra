@@ -81,8 +81,8 @@ if ($menu.Contains('VICTORY_MENU_FRAMEGEN')) {
 if ($menu['VICTORY_MENU_FG_TYPE'] -in 'auto', 'dlss', 'fsr') { $FgType = $menu['VICTORY_MENU_FG_TYPE'] }
 if ($menu['VICTORY_MENU_FPS'] -match '^\d+$' -and [int]$menu['VICTORY_MENU_FPS'] -ge 1 -and [int]$menu['VICTORY_MENU_FPS'] -le 1000) { $fpsWanted = [int]$menu['VICTORY_MENU_FPS'] }
 $settings = @{
-    # Submission and copy machinery (wide chunking, coalesced joins, indirect merge & wait-spin cut CPU prep)
-    VICTORY_THIN = '1'; VICTORY_JOIN_PARTS = '16'; VICTORY_JOIN_LISTS = '96'
+    # Submission and copy machinery (wide chunking, coalesced joins, hot helpers, indirect merge & wait-spin)
+    VICTORY_THIN = '1'; VICTORY_JOIN_PARTS = '8'; VICTORY_JOIN_LISTS = '96'
     VICTORY_RELAY = '2'; VICTORY_RELAY_COPY = '1'; VICTORY_WIDE_BACK = '1'
     VICTORY_CARD_REHASH_RUNS = '1'; VICTORY_JOIN_COPIES = '1'; VICTORY_CARD_STEPS = '2'
     # Not VICTORY_CARD_AWAKE (a compute job kept running between submissions): slower in the game, 17.4 fps against
@@ -91,7 +91,7 @@ $settings = @{
     VICTORY_INDIRECT_WINDOW = '1'; VICTORY_INDIRECT_BATCH = '2'; VICTORY_INDIRECT_MERGE = '1'
     VICTORY_UPLOAD_AHEAD = '1'; VICTORY_SHOW_AFTER = '1'; VICTORY_MAP_THREADS = '1'
     VICTORY_WIDE_CHUNK = '64'; VICTORY_ASK_FIRST = '1'; VICTORY_WAIT_SPIN = '250'
-    VICTORY_TEXSPK_PASS_MS = '8'; VICTORY_HELPER_PRIORITY = '1'; VICTORY_SPARE_SCALE = '1'
+    VICTORY_TEXSPK_PASS_MS = '8'; VICTORY_PASSES_HOT = '1'; VICTORY_HELPER_PRIORITY = '1'; VICTORY_SPARE_SCALE = '1'
     # Wait residency on texture heaps/textures only (eliminates ~30 s of synchronous buffer MakeResident stalls)
     VICTORY_WAIT_RESIDENT = 'textures'
     # Shader writes into big write-combined copies stay on the card (-5 ms a frame)
@@ -119,9 +119,12 @@ $settings = @{
     VICTORY_WAVE_FOLDED_SKIP = 'CS_ShadowRenderTiled,CS_IrradianceCache_Shade,CS_IrradianceCache_IntegrateIrradianceSH,CS_TransmissionVolumetrics,CS_UpdateParticles,lightAtlas,CS_CollisionRaytraced,CS_DefragHeap_ComputeRelocations'
     # Left out: the face-relocation compute and the heat-haze pass
     VICTORY_LEAVE_OUT = '02384a60fda6f2d0,731a39171b568298'
-    # Pipelines the title makes are written down; current-frame requests jump ahead of stale ones;
-    # background PSO workers stay at THREAD_PRIORITY_LOWEST for early work and boost for active requests.
+    # Pipelines the title makes are written down; waited-on pipelines jump to the front;
+    # cap live-gameplay workers to 6 on 8C/16T so thin-list & submit threads are not starved
+    # (12 during offline -Preload), and cap non-screen cold draw waits to 500 ms once per run.
     VICTORY_PIPELINE_BOOK = '1'; VICTORY_PIPELINE_NOW_FIRST = '1'
+    VICTORY_PIPELINE_WORKERS = if ($preload) { '12' } else { '6' }
+    VICTORY_PIPELINE_WAIT_ONCE_MS = '500'
     # Memory stack (skornuta): unused texture slots given back, old allocators taken anew, small buffers packed
     VICTORY_SLOT_EVICT = '1'
     VICTORY_ALLOCATOR_TRIM = '1'
