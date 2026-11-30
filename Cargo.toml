@@ -71,7 +71,9 @@ opt-level = 2
 
 [profile.release]
 debug = "line-tables-only"
-lto = "thin"
+# The hot paths cross crates (list calls into translator, formats, and host)
+# and the frame is CPU-bound: optimize the whole program as one unit.
+lto = "fat"
 codegen-units = 1
 
 # The development build: release code generation plus the `diagnostics`
