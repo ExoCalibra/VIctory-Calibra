@@ -107,15 +107,16 @@ $settings = @{
     # Descriptor heaps' records (8-page batches = -5 ms vs SYNC_FINE=1; 393K dynamic slots stops area-streaming draw drops)
     VICTORY_HEAP_SYNC_FIRST = '1'; VICTORY_SYNC_IN_PLACE = '1'; VICTORY_SPANS_QUICK = '1'; VICTORY_SYNC_FINE = '0'
     VICTORY_HEAP_SYNC_AT_SUBMIT = '1'; VICTORY_DYNAMIC_SLOTS = '393216'
-    # Light without the title's ray tracing, plus diffuse probe seam smoothing (#2138) and dead BVH pass skipping
+    # Light without the title's ray tracing, plus diffuse probe seam smoothing (#2138).
+    # Leave VICTORY_RT_SKIP_DEAD off by default so CS_RaytraceVBuffer* does not leave stale
+    # reflection VBuffer state behind on water/glass (`-More @{VICTORY_RT_SKIP_DEAD='1'}` opts in).
     VICTORY_AMBIENT = '0.8'; VICTORY_AMBIENT_AIR = '1.5'; VICTORY_AMBIENT_SPECULAR = '1'; VICTORY_AMBIENT_PROBE_EDGES = '1'
-    VICTORY_RT_SKIP_DEAD = '1'; VICTORY_RT_SKIP_GATHER_COPY = '1'
-    # Pixel programs keep the console's early depth test; inverted BVH boxes missed,
-    # builder memory coherent only where asked, and BVH rehydration loops capped at 32 rounds
+    # Pixel programs keep the console's early depth test; exact Wave32 runs first (#2261/#1773),
+    # light reflection/denoiser shaders (24-69 VGPRs) fold bit-exact, while giant 128-680 KB /
+    # >126-VGPR shadow, irradiance, particle, and volumetrics shaders stay unfolded so NVIDIA
+    # avoids 30-41s PSO compile stalls and >255-register VRAM spilling.
     VICTORY_EARLY_DEPTH = '1'
-    VICTORY_BVH_INVERTED_MISS = '1'
-    VICTORY_BVH_COHERENT_GLC = '1'
-    VICTORY_SHADER_LOOP_LIMIT_OF = 'caa78b8ca62bc3d6:32,28918b7150a7aad5:32'
+    VICTORY_WAVE_FOLDED_SKIP = 'CS_ShadowRenderTiled,CS_IrradianceCache_Shade,CS_IrradianceCache_IntegrateIrradianceSH,CS_TransmissionVolumetrics,CS_UpdateParticles,lightAtlas,CS_CollisionRaytraced,CS_DefragHeap_ComputeRelocations'
     # Left out: the face-relocation compute and the heat-haze pass
     VICTORY_LEAVE_OUT = '02384a60fda6f2d0,731a39171b568298'
     # Pipelines the title makes are written down; current-frame requests jump ahead of stale ones;

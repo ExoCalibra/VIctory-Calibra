@@ -145,12 +145,12 @@ fn set() -> Set {
 /// Whether a stand-in is on (for the diffuse light or for reflections):
 /// set, and the title's rays find nothing.
 pub(crate) fn on() -> bool {
-    (set() != Set::Off || specular().is_some()) && !crate::pipeline::builder_runs()
+    (set() != Set::Off || specular().is_some()) && !crate::pipeline::rays_found()
 }
 
 /// Whether the reflection stand-in (`VICTORY_AMBIENT_SPECULAR`) is active.
 pub(crate) fn specular_on() -> bool {
-    specular().is_some() && !crate::pipeline::builder_runs()
+    specular().is_some() && !crate::pipeline::rays_found()
 }
 
 /// `VICTORY_AMBIENT_SPECULAR=<share>[,<sky>]`: reflections whose rays found
@@ -865,6 +865,9 @@ fn make_neutral(device: &ID3D12Device) -> windows::core::Result<NeutralPass> {
 /// Called after a direct nonempty dispatch, even when no matching depth exists.
 pub(crate) fn neutral_after(list: &HostList, role: Role, desc: &D3D12_RESOURCE_DESC, image: D3D12_GPU_DESCRIPTOR_HANDLE) -> bool {
     let Some(level) = neutral_level().filter(|_| neutral_image(role, desc)) else { return false };
+    if crate::pipeline::rays_found() {
+        return false;
+    }
     static PASS: OnceLock<Option<NeutralPass>> = OnceLock::new();
     let Some(pass) = PASS.get_or_init(|| {
         make_neutral(&host()?.device)

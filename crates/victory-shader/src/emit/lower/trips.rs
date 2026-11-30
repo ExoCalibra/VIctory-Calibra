@@ -155,7 +155,7 @@ pub(super) fn constant_trip(
     None
 }
 
-fn def_inst<'p>(p: &'p Program, defs: &Defs, v: Value) -> Option<&'p crate::ir::Inst> {
+fn def_inst<'p>(p: &'p Program, defs: &Defs, v: Value) -> Option<&'p Inst> {
     let (b, Some(i)) = defs.get(&v).copied()? else {
         return None;
     };
@@ -163,7 +163,7 @@ fn def_inst<'p>(p: &'p Program, defs: &Defs, v: Value) -> Option<&'p crate::ir::
 }
 
 /// The value an SGPR operand holds where `inst` reads it.
-fn scalar(inst: &crate::ir::Inst, o: &Operand) -> Option<Value> {
+fn scalar(inst: &Inst, o: &Operand) -> Option<Value> {
     match *o {
         Operand::Scalar { code, dwords: 1 } if code < VCC => inst.read(Reg::S(code)),
         _ => None,

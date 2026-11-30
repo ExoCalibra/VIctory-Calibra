@@ -29,8 +29,13 @@ use crate::gfx10::{self, Fields, Flow, Instruction, Operand};
 pub enum Reg {
     S(u8),
     Scc,
-    V(u8),
+    /// VGPRs 0-255 by machine words, past those through a rewrite's VGPR base
+    /// (`gfx10::Instruction::vgpr_base`), up to [`MAX_VGPRS`].
+    V(u16),
 }
+
+/// The VGPRs the IR can name.
+pub const MAX_VGPRS: u16 = 512;
 
 pub const VCC: u8 = 106;
 pub const M0: u8 = 124;
@@ -131,6 +136,15 @@ impl Inst {
 /// ([`ShaderError::Unsupported`]).
 pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderError> {
     let mut list = gfx10::decode(code)?;
+    // A folded program's VGPR bases (`crate::fold`)
+    let bases = crate::fold::vgpr_bases(code);
+    if !bases.is_empty() {
+        for inst in &mut list {
+            if let Ok(k) = bases.binary_search_by_key(&inst.offset, |b| b.0) {
+                inst.vgpr_base = bases[k].1;
+            }
+        }
+    }
     let lanes = 1 + u8::from(wave64);
     let isa = |offset, reason| ShaderError::Isa { offset, reason };
 
@@ -275,7 +289,7 @@ fn unspill(
     vgprs: u16,
 ) -> Vec<(usize, u8, u8)> {
     /// `v_writelane_b32 vN, sX, K` / `v_readlane_b32 sX, vN, K`: (save, N, X, K).
-    fn parked(inst: &gfx10::Instruction, fields: &Fields) -> Option<(bool, u8, u8, u32)> {
+    fn parked(inst: &gfx10::Instruction, fields: &Fields) -> Option<(bool, u16, u8, u32)> {
         let Fields::Valu(v) = fields else { return None };
         if v.abs != 0 || v.neg != 0 || v.opsel != 0 || v.clamp || v.omod != 0 || v.sdwa.is_some() || v.dpp.is_some() {
             return None;
@@ -296,10 +310,10 @@ fn unspill(
     }
     // VGPRs used by parking alone, the scalar codes the program uses, and
     // per instruction the scalar codes it writes.
-    let mut stores = [false; 256];
-    let mut other: [Option<usize>; 256] = [None; 256]; // the last such use
+    let mut stores = [false; MAX_VGPRS as usize];
+    let mut other: [Option<usize>; MAX_VGPRS as usize] = [None; MAX_VGPRS as usize]; // the last such use
     let mut used = [false; 256];
-    let mut parks: Vec<Option<(bool, u8, u8, u32)>> = Vec::with_capacity(list.len());
+    let mut parks: Vec<Option<(bool, u16, u8, u32)>> = Vec::with_capacity(list.len());
     let mut written: Vec<Vec<u8>> = Vec::with_capacity(list.len());
     let mut read: Vec<Vec<u8>> = Vec::with_capacity(list.len());
     for inst in list.iter() {
@@ -345,9 +359,9 @@ fn unspill(
         read.push(from);
     }
     let leader = |i: usize| leaders.binary_search(&list[i].offset).is_ok();
-    for reg in 0..256 {
+    for reg in 0..MAX_VGPRS as usize {
         let Some(last) = other[reg] else { continue };
-        let of = |p: &Option<(bool, u8, u8, u32)>| p.filter(|p| usize::from(p.1) == reg);
+        let of = |p: &Option<(bool, u16, u8, u32)>| p.filter(|p| usize::from(p.1) == reg);
         let first = parks.iter().position(|p| of(p).is_some_and(|p| p.0));
         let late = first.is_some_and(|first| {
             let end = parks.iter().rposition(|p| of(p).is_some()).unwrap_or(first);
@@ -422,7 +436,7 @@ fn unspill(
     };
     // The store each parking instruction uses, and what the stores are lanes
     // of: one per (VGPR, lane), or (`split`) one per life of it.
-    let stores_of = |split: bool| -> (Vec<usize>, Vec<(u8, u32)>) {
+    let stores_of = |split: bool| -> (Vec<usize>, Vec<(u16, u32)>) {
         let slot = |i: usize| parks[i].map(|p| (p.1, p.3));
         // Instructions of one store, by the first of them.
         let mut first: Vec<usize> = (0..list.len()).collect();
@@ -470,14 +484,14 @@ fn unspill(
                 first[i] = root(&mut first, i);
             }
         } else {
-            let mut of: HashMap<(u8, u32), usize> = HashMap::new();
+            let mut of: HashMap<(u16, u32), usize> = HashMap::new();
             for i in 0..list.len() {
                 if let Some(s) = slot(i) {
                     first[i] = *of.entry(s).or_insert(i);
                 }
             }
         }
-        let mut stores: Vec<((u8, u32), usize)> = (0..list.len())
+        let mut stores: Vec<((u16, u32), usize)> = (0..list.len())
             .filter(|&i| first[i] == i)
             .filter_map(|i| Some((slot(i)?, i)))
             .collect();
@@ -1123,7 +1137,7 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
 /// Placeholder before renaming.
 const NONE: Value = Value(u32::MAX);
 /// Scalar codes 0-255 (from [`PARKED`] up: parked scalars), SCC, VGPRs 0-255.
-const REGS: usize = 256 + 1 + 256;
+const REGS: usize = 256 + 1 + MAX_VGPRS as usize;
 type RegSet = [u64; REGS.div_ceil(64)];
 
 fn index(reg: Reg) -> usize {
@@ -1138,7 +1152,7 @@ fn reg_at(i: usize) -> Reg {
     match i {
         0..256 => Reg::S(i as u8),
         256 => Reg::Scc,
-        _ => Reg::V((i - 257) as u8),
+        _ => Reg::V((i - 257) as u16),
     }
 }
 
@@ -1550,6 +1564,13 @@ pub(crate) fn operand_reads(p: &Program, inst: &Inst) -> Vec<Reg> {
         .map_or_else(Vec::new, |e| e.0)
 }
 
+/// The registers a decoded machine instruction reads and writes, one per
+/// dword (`None`: the IR drops it, or cannot express it).
+pub(crate) fn machine_effects(inst: &Instruction, wave64: bool, vgprs: u16) -> Option<(Vec<Reg>, Vec<Reg>)> {
+    let name = inst.name()?;
+    effects(inst, &inst.fields(wave64), name, 1 + u8::from(wave64), vgprs).ok().flatten()
+}
+
 /// Registers an instruction reads and writes, one per dword, or `None` if
 /// the IR drops it.
 fn effects(
@@ -1574,10 +1595,12 @@ fn effects(
             reason: "register range out of bounds",
         })
     };
+    // MUBUF cache invalidations take no operands and do not depend on EXEC.
+    let buffer_inv = matches!(name, "buffer_gl0_inv" | "buffer_gl1_inv");
     let vector = !matches!(
         fields,
         Fields::Sop { .. } | Fields::Sopp { .. } | Fields::Smem { .. }
-    );
+    ) && !buffer_inv;
     match fields {
         Fields::Sop { dst, src, .. } => {
             if name.starts_with("s_movrel")
@@ -1664,8 +1687,8 @@ fn effects(
             };
             // v[reg + M0] for any M0 that stays inside the program's VGPRs.
             let indexed = |op: &Operand, out: &mut Vec<Reg>| match *op {
-                Operand::Vector { reg, .. } if u16::from(reg) < vgprs => {
-                    out.extend((u16::from(reg)..vgprs).map(|r| Reg::V(r as u8)));
+                Operand::Vector { reg, .. } if reg < vgprs => {
+                    out.extend((reg..vgprs).map(Reg::V));
                     Ok(())
                 }
                 _ => Err(ShaderError::Isa {
@@ -1739,6 +1762,7 @@ fn effects(
                 r.push(Reg::S(M0));
             }
         }
+        Fields::Buffer { .. } if buffer_inv => {}
         Fields::Buffer {
             data,
             addr,
@@ -1904,10 +1928,10 @@ fn add_regs(op: &Operand, lanes: u8, out: &mut Vec<Reg>) -> Result<(), ()> {
             out.extend((u16::from(code)..end).map(|c| Reg::S(c as u8)));
         }
         Operand::Vector { reg, dwords } => {
-            if u16::from(reg) + u16::from(dwords) > 256 {
+            if reg + u16::from(dwords) > MAX_VGPRS {
                 return Err(());
             }
-            out.extend((0..dwords).map(|i| Reg::V(reg + i)));
+            out.extend((0..dwords).map(|i| Reg::V(reg + u16::from(i))));
         }
         Operand::Const(251) => out.extend((0..lanes).map(|i| Reg::S(VCC + i))),
         Operand::Const(252) => out.extend((0..lanes).map(|i| Reg::S(EXEC + i))),
@@ -2239,7 +2263,7 @@ mod tests {
         let [movreld, movrels, _] = &p.blocks[0].insts[..] else {
             panic!()
         };
-        let vgprs = |regs: &[(Reg, Value)]| -> Vec<u8> {
+        let vgprs = |regs: &[(Reg, Value)]| -> Vec<u16> {
             regs.iter()
                 .filter_map(|r| match r.0 {
                     Reg::V(v) => Some(v),
@@ -2455,5 +2479,97 @@ mod tests {
         assert_eq!(header.insts[0].read(Reg::S(2)), Some(lp_s2));
         assert_eq!(exit.insts[0].read(Reg::S(1)), Some(next_s1));
         assert_eq!(exit.insts[0].read(Reg::S(2)), Some(lp_s2));
+    }
+
+    #[test]
+    fn buffer_cache_invalidations_have_no_register_effects() {
+        // Exact GFX10 MUBUF encodings from LLVM's gfx10_mubuf.txt:
+        // buffer_gl0_inv (0x071), buffer_gl1_inv (0x072), and SMEM s_gl1_inv
+        // (0x01f) for parity. Hardware ignores every operand field and EXEC.
+        let cases = [
+            ([0xE1C4_0000, 0x0000_0000, S_ENDPGM], "buffer_gl0_inv"),
+            ([0xE1C8_0000, 0x0000_0000, S_ENDPGM], "buffer_gl1_inv"),
+            ([0xF47C_0000, 0x0000_0000, S_ENDPGM], "s_gl1_inv"),
+        ];
+        for wave64 in [false, true] {
+            for (words, expected) in cases {
+                let p = build_words(&words, wave64);
+                let [inv, end] = &p.blocks[0].insts[..] else {
+                    panic!("{expected} (wave64={wave64}): {:?}", p.blocks[0].insts);
+                };
+                assert_eq!(inv.name(), expected);
+                assert_eq!(end.name(), "s_endpgm");
+                assert!(
+                    inv.reads.is_empty(),
+                    "{expected} (wave64={wave64}) must not read registers: {:?}",
+                    inv.reads
+                );
+                assert!(
+                    inv.writes.is_empty(),
+                    "{expected} (wave64={wave64}) must not write registers: {:?}",
+                    inv.writes
+                );
+                assert!(
+                    p.inputs.is_empty(),
+                    "{expected} (wave64={wave64}) must not fabricate program inputs: {:?}",
+                    p.inputs
+                );
+            }
+        }
+
+        // Negative control: a real MUBUF load still reads rsrc, soffset, old
+        // vdata (for disabled lanes), and EXEC, and writes vdata.
+        let load = build_words(&[0xE030_0000, 0x0302_0500, S_ENDPGM], false);
+        let inst = &load.blocks[0].insts[0];
+        assert_eq!(inst.name(), "buffer_load_dword");
+        assert!(inst.write(Reg::V(5)).is_some());
+        for reg in [
+            Reg::S(8),
+            Reg::S(9),
+            Reg::S(10),
+            Reg::S(11),
+            Reg::S(3),
+            Reg::V(5),
+            Reg::S(EXEC),
+        ] {
+            assert!(
+                inst.read(reg).is_some(),
+                "buffer_load_dword must still read {reg:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn buffer_cache_invalidations_do_not_create_phantom_phis() {
+        // Writing s0..s3 and EXEC on one side of a branch before
+        // buffer_gl0_inv / buffer_gl1_inv must not keep them live or force
+        // phantom SSA PHIs at the merge block.
+        let code = [
+            0xBF06_8004, // 0:  s_cmp_eq_u32 s4, 0
+            0xBF85_0005, // 4:  s_cbranch_scc1 -> 28
+            0xBE80_0381, // 8:  s_mov_b32 s0, 1
+            0xBE81_0382, // 12: s_mov_b32 s1, 2
+            0xBE82_0383, // 16: s_mov_b32 s2, 3
+            0xBE83_0384, // 20: s_mov_b32 s3, 4
+            0xBEFE_0380, // 24: s_mov_b32 exec_lo, 0
+            0xE1C4_0000, // 28: buffer_gl0_inv
+            0x0000_0000,
+            0xE1C8_0000, // 36: buffer_gl1_inv
+            0x0000_0000,
+            S_ENDPGM, // 44: s_endpgm
+        ];
+        for wave64 in [false, true] {
+            let p = build_words(&code, wave64);
+            let merge = p.blocks.last().unwrap();
+            assert_eq!(merge.insts[0].name(), "buffer_gl0_inv");
+            assert_eq!(merge.insts[1].name(), "buffer_gl1_inv");
+            assert!(
+                merge.phis.is_empty(),
+                "wave64={wave64}: phantom PHIs at merge: {:?}",
+                merge.phis
+            );
+            let input_regs: Vec<Reg> = p.inputs.iter().map(|&(r, _)| r).collect();
+            assert_eq!(input_regs, [Reg::S(4)], "wave64={wave64}");
+        }
     }
 }

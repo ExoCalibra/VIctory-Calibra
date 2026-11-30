@@ -2139,13 +2139,6 @@ impl State {
         if kind == victory_shader::emit::USER_DISPATCH_THREADS_X {
             return 0;
         }
-        if kind == victory_shader::emit::USER_TITLE_VIEWS {
-            let host = match self.heaps[0] {
-                0 => None,
-                h => Some(crate::descriptor::heap(h as This)).filter(|h| !h.samplers()).and_then(|h| h.host()),
-            };
-            return title_views_word(host.map(|h| h.count()), crate::toggled!("VICTORY_TITLE_VIEWS"));
-        }
         if kind == USER_ROOT_ADDRESS || kind == USER_ROOT_ADDRESS + 1 {
             return match self.roots_ref(compute).get(usize::from(slot)) {
                 Some(&Root::View(address)) if kind == USER_ROOT_ADDRESS => address as u32,
@@ -2608,6 +2601,39 @@ impl State {
                                 }
                             },
                             None => once!("a shader inspects table view kinds without a view heap set"),
+                        }
+                        continue;
+                    }
+                    #[cfg(windows)]
+                    if srv
+                        && (victory_shader::emit::SLOT_TLAS_BASE..=victory_shader::emit::SLOT_TLAS_MAX)
+                            .contains(&slot)
+                    {
+                        // Ours (`VICTORY_HW_RT=1`): the host structure of the
+                        // console structure whose address is in the buffer
+                        // descriptor the title's table holds there (an empty
+                        // structure until it is built: every ray misses).
+                        // (Ported from Leslie-d-a/VIctory-NVIDIA-HWRT 61e389e0.)
+                        let console_va = t
+                            .host
+                            .ray_queries
+                            .tlas_srvs
+                            .iter()
+                            .find(|&&(s, _, _)| s == slot)
+                            .map_or(0, |&(_, table, dword)| self.view_address(compute, table, dword));
+                        let gpu = crate::hwrt::tlas_gpu_va(list, console_va);
+                        if gpu == 0 {
+                            once!(slot, "a ray query without hardware ray tracing on: the dispatch is dropped");
+                            return false;
+                        }
+                        // SAFETY: an open list; `tlas_gpu_va` keeps the host
+                        // structure on it.
+                        unsafe {
+                            if compute {
+                                l.SetComputeRootShaderResourceView(param, gpu);
+                            } else {
+                                l.SetGraphicsRootShaderResourceView(param, gpu);
+                            }
                         }
                         continue;
                     }
@@ -4389,6 +4415,12 @@ impl State {
             }
         }
         note_defrag(p, Some(u64::from(x) * u64::from(y) * u64::from(z)));
+        #[cfg(windows)]
+        if crate::hwrt::requested()
+            && let Some(s) = p.stages.first()
+        {
+            crate::hwrt::note_dispatch(&s.translated().host.ray_queries);
+        }
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
         self.buffers_written();
@@ -4424,9 +4456,9 @@ impl State {
     fn sky_miss_left_out(&self, p: &HostPipeline) -> bool {
         static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let role = crate::ambient::Role::Miss;
-        // With the structure builder running the rays that reach it really
-        // found nothing, and the sky's light is what they should take.
-        !crate::pipeline::builder_runs()
+        // With the structure builder or hardware RT running the rays that reach
+        // it really found nothing, and the sky's light is what they should take.
+        !crate::pipeline::rays_found()
             && p.stages.first().and_then(|s| s.shader.ambient) == Some(role)
             && miss_left_out(
                 *KEEP.get_or_init(|| crate::switch::on("VICTORY_RAYMISS_KEEP")),
@@ -6266,19 +6298,6 @@ fn dispatch_groups(threads: [u32; 3], size: [u32; 3]) -> [u32; 3] {
     std::array::from_fn(|i| threads[i].div_ceil(size[i]))
 }
 
-/// The host's word for `victory_shader::emit::USER_TITLE_VIEWS`: the title
-/// slots the bound view heap has host slots for (`title_slots`), past which
-/// a view the shader picks by an index it computes reads the null slot.
-/// Without a title heap of ours bound (the host's fallback heap), or with
-/// `VICTORY_TITLE_VIEWS=0` (`on` false), `u32::MAX`: every index as before,
-/// up to the null slot.
-fn title_views_word(title_slots: Option<u32>, on: bool) -> u32 {
-    match title_slots {
-        Some(slots) if on => slots,
-        _ => u32::MAX,
-    }
-}
-
 /// Where a compute pipeline's user data has a word the host computes: the
 /// root parameter and the dword in it.
 fn compute_word(p: &HostPipeline, kind: u32) -> Option<(u32, u32)> {
@@ -6298,14 +6317,6 @@ mod thread_tests {
         assert_eq!(dispatch_groups([74, 1, 1], [64, 1, 1]), [2, 1, 1]);
         assert_eq!(dispatch_groups([32, 1, 1], [32, 1, 1]), [1, 1, 1]);
         assert_eq!(dispatch_groups([0, 12, 9], [64, 4, 4]), [0, 3, 3]);
-    }
-
-    #[test]
-    fn picked_views_are_kept_to_the_bound_heaps_title_slots() {
-        assert_eq!(title_views_word(Some(606_783), true), 606_783);
-        assert_eq!(title_views_word(Some(606_783), false), u32::MAX);
-        assert_eq!(title_views_word(None, true), u32::MAX);
-        assert_eq!(title_views_word(Some(0), true), 0);
     }
 }
 

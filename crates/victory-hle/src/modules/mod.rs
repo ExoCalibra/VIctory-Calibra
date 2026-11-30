@@ -35,6 +35,8 @@ pub mod speech;
 pub mod storage;
 pub mod xasync;
 #[cfg(windows)]
+pub mod xboxbvh;
+#[cfg(windows)]
 pub mod xaudio2;
 pub mod xg;
 pub mod xgame;
@@ -80,5 +82,10 @@ pub(crate) fn all() -> Vec<HleModule> {
     all.push(xsystem::module());
     #[cfg(windows)]
     all.push(xaudio2::module());
+    // Hardware ray tracing (`VICTORY_HW_RT=1`): the title's `XboxBvhBuilder.dll` is ours.
+    #[cfg(windows)]
+    if victory_gpu::hwrt::requested() {
+        all.push(xboxbvh::module());
+    }
     all
 }

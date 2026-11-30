@@ -69,6 +69,10 @@ pub static CURSOR_CAPTURED: std::sync::atomic::AtomicBool = std::sync::atomic::A
 mod indirect;
 #[cfg(windows)]
 mod hlsl;
+/// Hardware ray tracing (`VICTORY_HW_RT=1`): DXR 1.1 structures for the
+/// title's `XboxBvhBuilder` calls (`victory-hle`'s `xboxbvh` module).
+#[cfg(windows)]
+pub mod hwrt;
 mod mesh_rest;
 #[cfg(windows)]
 mod inplace;

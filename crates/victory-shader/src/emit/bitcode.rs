@@ -5,7 +5,7 @@
 //! it is written: functions, then constants (all at module level), then the
 //! instructions of `main` in block order.
 
-use crate::structure::FxMap;
+use std::collections::{BTreeMap, HashMap};
 
 pub mod census;
 pub mod opt;
@@ -89,7 +89,8 @@ pub(crate) enum Bin {
 pub(crate) enum Rmw {
     Xchg = 0,
     Add = 1,
-    Sub = 2,
+    // (no Sub = 2: DXIL has no atomic subtraction, and the card's compiler
+    // refuses one on LDS; see Lower::lds_sub)
     And = 3,
     Or = 5,
     Xor = 6,
@@ -147,11 +148,6 @@ pub(crate) mod pred {
 #[derive(Debug, Clone)]
 enum Op {
     Bin(Bin, V, V),
-    /// Float division with LLVM `arcp` (`ALLOW_RECIPROCAL`, fast-math bit 4),
-    /// letting the host driver lower `1.0 / x` to its single-instruction
-    /// hardware reciprocal (e.g. `MUFU.RCP` on NVIDIA) matching RDNA2
-    /// `v_rcp_f32`/`v_rcp_f16` (1 ULP).
-    FDivArcp(V, V),
     Cast(Cast, V),
     Cmp(u8, V, V),
     Select(V, V, V),
@@ -218,42 +214,23 @@ enum MdDef {
     Node(Vec<Option<Md>>),
 }
 
-struct SmallI32([Option<V>; 65]);
-
-impl Default for SmallI32 {
-    fn default() -> Self {
-        Self([None; 65])
-    }
-}
-
 #[derive(Default)]
 pub(crate) struct Module {
     types: Vec<TypeDef>,
-    type_ids: FxMap<TypeDef, u32>,
+    type_ids: HashMap<TypeDef, u32>,
     consts: Vec<(Ty, Const)>,
-    const_ids: FxMap<(Ty, Const), u32>,
+    const_ids: HashMap<(Ty, Const), u32>,
     globals: Vec<Global>,
     funcs: Vec<Func>,
-    func_ids: FxMap<String, u32>,
-    /// Fast lookup of `dx.op.<name>` by bare `<name>` without `format!`.
-    dx_op_ids: FxMap<String, V>,
+    func_ids: HashMap<String, u32>,
     insts: Vec<Inst>,
     blocks: Vec<Block>,
     mds: Vec<MdDef>,
     named: Vec<(String, Vec<Md>)>,
     /// See [`Tag`]: by instruction.
-    tags: FxMap<u32, Tag>,
+    tags: HashMap<u32, Tag>,
     /// A block that was closed by a meet: later instructions aimed at it belong in the continuation.
-    redirect: FxMap<usize, usize>,
-    // Cached common scalar types and small constants to bypass hash lookups.
-    ty_void: Option<Ty>,
-    ty_i1: Option<Ty>,
-    ty_i8: Option<Ty>,
-    ty_i32: Option<Ty>,
-    ty_f32: Option<Ty>,
-    ty_f64: Option<Ty>,
-    const_bool: [Option<V>; 2],
-    const_i32: SmallI32,
+    redirect: HashMap<usize, usize>,
 }
 
 impl Module {
@@ -304,57 +281,16 @@ impl Module {
     }
 
     pub fn void(&mut self) -> Ty {
-        if let Some(t) = self.ty_void {
-            return t;
-        }
-        let t = self.ty(TypeDef::Void);
-        self.ty_void = Some(t);
-        t
+        self.ty(TypeDef::Void)
     }
     pub fn int(&mut self, bits: u32) -> Ty {
-        match bits {
-            1 => {
-                if let Some(t) = self.ty_i1 {
-                    return t;
-                }
-                let t = self.ty(TypeDef::Int(1));
-                self.ty_i1 = Some(t);
-                t
-            }
-            8 => {
-                if let Some(t) = self.ty_i8 {
-                    return t;
-                }
-                let t = self.ty(TypeDef::Int(8));
-                self.ty_i8 = Some(t);
-                t
-            }
-            32 => {
-                if let Some(t) = self.ty_i32 {
-                    return t;
-                }
-                let t = self.ty(TypeDef::Int(32));
-                self.ty_i32 = Some(t);
-                t
-            }
-            _ => self.ty(TypeDef::Int(bits)),
-        }
+        self.ty(TypeDef::Int(bits))
     }
     pub fn float(&mut self) -> Ty {
-        if let Some(t) = self.ty_f32 {
-            return t;
-        }
-        let t = self.ty(TypeDef::Float);
-        self.ty_f32 = Some(t);
-        t
+        self.ty(TypeDef::Float)
     }
     pub fn double(&mut self) -> Ty {
-        if let Some(t) = self.ty_f64 {
-            return t;
-        }
-        let t = self.ty(TypeDef::Double);
-        self.ty_f64 = Some(t);
-        t
+        self.ty(TypeDef::Double)
     }
     pub fn ptr(&mut self, to: Ty) -> Ty {
         self.ty(TypeDef::Ptr(to, 0))
@@ -390,29 +326,16 @@ impl Module {
         self.constant(ty, Const::Int(v))
     }
     pub fn i32(&mut self, v: u32) -> V {
-        if let Some(slot) = self.const_i32.0.get(v as usize).and_then(|&c| c) {
-            return slot;
-        }
         let t = self.int(32);
-        let c = self.int_const(t, i64::from(v as i32));
-        if (v as usize) < self.const_i32.0.len() {
-            self.const_i32.0[v as usize] = Some(c);
-        }
-        c
+        self.int_const(t, i64::from(v as i32))
     }
     pub fn i8(&mut self, v: u8) -> V {
         let t = self.int(8);
         self.int_const(t, i64::from(v as i8))
     }
     pub fn bool(&mut self, v: bool) -> V {
-        let idx = usize::from(v);
-        if let Some(c) = self.const_bool[idx] {
-            return c;
-        }
         let t = self.int(1);
-        let c = self.int_const(t, -i64::from(v));
-        self.const_bool[idx] = Some(c);
-        c
+        self.int_const(t, -i64::from(v))
     }
     pub fn f32(&mut self, bits: u32) -> V {
         let t = self.float();
@@ -478,20 +401,10 @@ impl Module {
                     Bin::Add => a.wrapping_add(b),
                     Bin::Shl => a.wrapping_shl(b),
                     Bin::LShr => a.wrapping_shr(b),
+                    Bin::AShr => (a as i32).wrapping_shr(b) as u32,
                     Bin::And => a & b,
-                    Bin::Or => a | b,
                     _ => return None,
                 })
-            }
-            Op::Cast(Cast::ZExt, a) => eval(*a),
-            Op::Cmp(p, a, b) => {
-                let (a, b) = (eval(*a)?, eval(*b)?);
-                match *p {
-                    pred::EQ => Some(u32::from(a == b)),
-                    pred::NE => Some(u32::from(a != b)),
-                    pred::IULT => Some(u32::from(a < b)),
-                    _ => None,
-                }
             }
             Op::Extract(V::Inst(i), dword) => {
                 let Op::Call(f, args) = &self.insts[*i as usize].op else {
@@ -518,23 +431,6 @@ impl Module {
         if let (V::Const(o), V::Const(n)) = (old, new) {
             self.consts[o as usize] = self.consts[n as usize].clone();
         }
-    }
-
-    /// A `dx.op.<name>` declaration, looked up by bare `name` without allocating
-    /// a `String` or parameter `Vec` on cache hit.
-    pub fn dx_op(&mut self, name: &str, ret: Ty, attr: Attr, opcode_ty: Ty, args: &[V]) -> V {
-        if let Some(&f) = self.dx_op_ids.get(name) {
-            return f;
-        }
-        let mut params = Vec::with_capacity(1 + args.len());
-        params.push(opcode_ty);
-        params.extend(args.iter().map(|&a| self.type_of(a)));
-        let fty = self.func_ty(ret, params);
-        self.ptr(fty);
-        let full = format!("dx.op.{name}");
-        let f = self.function(&full, fty, Some(attr), false);
-        self.dx_op_ids.insert(name.into(), f);
-        f
     }
 
     /// A function declaration (or `main` with `body`), found by name.
@@ -640,11 +536,6 @@ impl Module {
         let ty = self.type_of(a);
         self.push(block, ty, Op::Bin(op, a, b))
     }
-    /// Float division with LLVM `arcp` (`ALLOW_RECIPROCAL`) fast-math flag.
-    pub fn fdiv_arcp(&mut self, block: usize, a: V, b: V) -> V {
-        let ty = self.type_of(a);
-        self.push(block, ty, Op::FDivArcp(a, b))
-    }
     pub fn cast(&mut self, block: usize, op: Cast, v: V, to: Ty) -> V {
         self.push(block, to, Op::Cast(op, v))
     }
@@ -732,6 +623,124 @@ impl Module {
         self.blocks[block].term = Some(t);
     }
 
+    /// Gives every loop header one back edge and every block at most one.
+    ///
+    /// vkd3d-proton's dxil-spirv conversion treats any additional edge as a
+    /// forward edge and can then recurse indefinitely over the cycle it
+    /// creates. Multiple edges into one header join in a new latch, including
+    /// their phi values. If one block branches back to nested headers, its
+    /// outer edge gets a dedicated latch and the block stays the inner loop's
+    /// exiting latch, as in DXC output.
+    ///
+    /// Adapted from powplusplus's 364c1bc and desplmfao's 91e3bdf in
+    /// Marvisak/VIctory#2309 (head ec845d633b47e4f98789a8f0353c172f3070d942).
+    pub fn single_latches(&mut self) {
+        let n = self.blocks.len();
+        if n == 0 {
+            return;
+        }
+        // Depth-first from the entry: an edge to a block still on the stack
+        // is a back edge (the control flow is reducible).
+        let mut state = vec![0u8; n];
+        let mut stack = vec![(0usize, 0usize)];
+        state[0] = 1;
+        // When each block was reached: an outer loop's header before its
+        // inner loops' headers.
+        let mut reached = vec![0; n];
+        let mut next = 1;
+        let mut latches: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        while let Some(top) = stack.last_mut() {
+            let (b, k) = *top;
+            let succ = self.successors(b);
+            if k < succ.len() {
+                top.1 += 1;
+                let t = succ[k];
+                match state[t] {
+                    0 => {
+                        state[t] = 1;
+                        reached[t] = next;
+                        next += 1;
+                        stack.push((t, 0));
+                    }
+                    1 => latches.entry(t).or_default().push(b),
+                    _ => {}
+                }
+            } else {
+                state[b] = 2;
+                stack.pop();
+            }
+        }
+
+        // Back edges left as they are: (latch, header).
+        let mut kept = Vec::new();
+        for (header, mut from) in latches {
+            from.sort_unstable();
+            from.dedup();
+            if let [b] = from[..] {
+                kept.push((b, reached[header], header));
+            }
+            if from.len() < 2 {
+                continue;
+            }
+            let latch = self.new_block();
+            for &b in &from {
+                self.redirect(b, header, latch);
+            }
+            self.blocks[latch].term = Some(Term::Br(header));
+            for id in self.blocks[header].phis.clone() {
+                let Op::Phi(incoming) = self.insts[id as usize].op.clone() else {
+                    continue;
+                };
+                let ty = self.insts[id as usize].ty;
+                let (back, mut rest): (Vec<_>, Vec<_>) =
+                    incoming.into_iter().partition(|(_, b)| from.contains(b));
+                if back.is_empty() {
+                    continue;
+                }
+                let joined = self.phi(latch, ty);
+                self.set_phi(joined, back);
+                rest.push((joined, latch));
+                self.insts[id as usize].op = Op::Phi(rest);
+            }
+        }
+
+        // A block has two successors, so at most one pair per block. Move
+        // the edge to the outer header (reached first).
+        kept.sort_unstable();
+        for pair in kept.windows(2) {
+            let [(b, _, header), (also, ..)] = *pair else {
+                unreachable!()
+            };
+            if b != also {
+                continue;
+            }
+            let latch = self.new_block();
+            self.redirect(b, header, latch);
+            self.blocks[latch].term = Some(Term::Br(header));
+            for &id in &self.blocks[header].phis {
+                if let Op::Phi(incoming) = &mut self.insts[id as usize].op {
+                    for (_, from) in incoming.iter_mut().filter(|(_, from)| *from == b) {
+                        *from = latch;
+                    }
+                }
+            }
+        }
+    }
+
+    fn successors(&self, b: usize) -> Succs {
+        successors(self.blocks[b].term)
+    }
+
+    /// Makes `b`'s edges to `from` go to `to`.
+    fn redirect(&mut self, b: usize, from: usize, to: usize) {
+        let redirect = |t: usize| if t == from { to } else { t };
+        self.blocks[b].term = match self.blocks[b].term {
+            Some(Term::Br(t)) => Some(Term::Br(redirect(t))),
+            Some(Term::CondBr(c, t, f)) => Some(Term::CondBr(c, redirect(t), redirect(f))),
+            other => other,
+        };
+    }
+
     pub fn md_str(&mut self, s: &str) -> Md {
         self.mds.push(MdDef::Str(s.into()));
         Md(self.mds.len() as u32 - 1)
@@ -785,11 +794,22 @@ impl Module {
     pub(crate) fn cmp_preds(&self) -> Vec<u8> {
         self.insts
             .iter()
-            .filter_map(|inst| match inst.op {
-                Op::Cmp(p, _, _) => Some(p),
-                _ => None,
+            .filter_map(|i| {
+                if let Op::Cmp(p, ..) = &i.op {
+                    Some(*p)
+                } else {
+                    None
+                }
             })
             .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn select_count(&self) -> usize {
+        self.insts
+            .iter()
+            .filter(|i| matches!(i.op, Op::Select(..)))
+            .count()
     }
 
     #[cfg(test)]
@@ -801,59 +821,6 @@ impl Module {
             Op::Select(c, t, f) => Some((c, t, f)),
             _ => None,
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn eval_i32_cond(&self, cond: V, input: V, input_bits: u32) -> Option<bool> {
-        fn eval_u32(m: &Module, v: V, input: V, input_bits: u32) -> Option<u32> {
-            if v == input {
-                return Some(input_bits);
-            }
-            match v {
-                V::Const(id) => match m.consts.get(id as usize)?.1 {
-                    Const::Int(n) => Some(n as u32),
-                    Const::Float(bits) => Some(bits),
-                    _ => None,
-                },
-                V::Inst(i) => match m.insts.get(i as usize)?.op {
-                    Op::Cast(Cast::Bitcast, x) => eval_u32(m, x, input, input_bits),
-                    Op::Bin(Bin::And, a, b) => {
-                        Some(eval_u32(m, a, input, input_bits)? & eval_u32(m, b, input, input_bits)?)
-                    }
-                    Op::Bin(Bin::Or, a, b) => {
-                        Some(eval_u32(m, a, input, input_bits)? | eval_u32(m, b, input, input_bits)?)
-                    }
-                    Op::Bin(Bin::Xor, a, b) => {
-                        Some(eval_u32(m, a, input, input_bits)? ^ eval_u32(m, b, input, input_bits)?)
-                    }
-                    Op::Bin(Bin::LShr, a, b) => {
-                        Some(eval_u32(m, a, input, input_bits)?.wrapping_shr(eval_u32(m, b, input, input_bits)?))
-                    }
-                    Op::Bin(Bin::Shl, a, b) => {
-                        Some(eval_u32(m, a, input, input_bits)?.wrapping_shl(eval_u32(m, b, input, input_bits)?))
-                    }
-                    _ => None,
-                },
-                _ => None,
-            }
-        }
-        let V::Inst(i) = cond else {
-            return None;
-        };
-        let Op::Cmp(p, a, b) = self.insts.get(i as usize)?.op else {
-            return None;
-        };
-        let lhs = eval_u32(self, a, input, input_bits)?;
-        let rhs = eval_u32(self, b, input, input_bits)?;
-        Some(match p {
-            pred::EQ => lhs == rhs,
-            pred::NE => lhs != rhs,
-            pred::IUGT => lhs > rhs,
-            pred::IUGE => lhs >= rhs,
-            pred::IULT => lhs < rhs,
-            pred::IULE => lhs <= rhs,
-            _ => return None,
-        })
     }
 
     pub fn write(&self) -> Vec<u8> {
@@ -1023,27 +990,42 @@ impl Module {
         // An empty latch (only a branch back to its loop header) is folded
         // into its one predecessor, so the exiting block is the latch as in
         // DXC's loops; the AMD driver hangs on divergent loops otherwise.
-        let mut preds = vec![Vec::new(); self.blocks.len()];
+        // Latch folding needs only the sole predecessor, if there is one.
+        // Count duplicate edges too, just as for distinct predecessors.
+        #[derive(Clone, Copy)]
+        enum Predecessors {
+            None,
+            One(usize),
+            Many,
+        }
+        let mut preds = vec![Predecessors::None; self.blocks.len()];
+        let mut branches_back = vec![false; self.blocks.len()];
         for &b in &post {
             for &s in succs(b).iter() {
-                preds[s].push(b);
+                preds[s] = match preds[s] {
+                    Predecessors::None => Predecessors::One(b),
+                    _ => Predecessors::Many,
+                };
+                branches_back[b] |= pos[s] <= pos[b];
             }
         }
         let mut fold = vec![None; self.blocks.len()];
         for &b in &post {
             let blk = &self.blocks[b];
-            if let (Some(Term::Br(h)), true, [p]) = (
-                blk.term,
-                blk.phis.iter().all(|&i| !live[i as usize]) && blk.body.is_empty(),
-                &preds[b][..],
-            ) && pos[h] < pos[b]
-                && !succs(*p).contains(&h)
+            if let (Some(Term::Br(h)), Predecessors::One(p)) = (blk.term, preds[b])
+                && pos[h] < pos[b]
+                && blk.body.is_empty()
+                && blk.phis.iter().all(|&i| !live[i as usize])
+                && !succs(p).contains(&h)
+                && !branches_back[p]
             {
-                fold[b] = Some((*p, h));
+                fold[b] = Some((p, h));
+                branches_back[p] = true;
             }
         }
-        let layout: Vec<usize> = post.into_iter().filter(|&b| fold[b].is_none()).collect();
-        let mut pos = vec![u64::MAX; self.blocks.len()];
+        post.retain(|&b| fold[b].is_none());
+        let layout = post;
+        pos.fill(u64::MAX);
         for (n, &b) in layout.iter().enumerate() {
             pos[b] = n as u64;
         }
@@ -1147,8 +1129,6 @@ impl Module {
                 };
                 match &inst.op {
                     Op::Bin(op, a, b) => w.record(2, &[rel(*a), rel(*b), *op as u64]),
-                    // LLVM 3.7 FastMathMap: bit 4 (0x10) = AllowReciprocal (`arcp`).
-                    Op::FDivArcp(a, b) => w.record(2, &[rel(*a), rel(*b), Bin::SDiv as u64, 1 << 4]),
                     Op::Cast(op, v) => w.record(3, &[rel(*v), u64::from(inst.ty.0), *op as u64]),
                     Op::Cmp(p, a, b) => w.record(28, &[rel(*a), rel(*b), u64::from(*p)]),
                     Op::Select(c, t, f) => w.record(29, &[rel(*t), rel(*f), rel(*c)]),
@@ -1220,11 +1200,7 @@ const TYPE_BLOCK: u64 = 17;
 /// Calls `f` with every value `op` reads, in operand order.
 fn for_each_operand(op: &Op, mut f: impl FnMut(V)) {
     match op {
-        Op::Bin(_, a, b)
-        | Op::FDivArcp(a, b)
-        | Op::Cmp(_, a, b)
-        | Op::Store(a, b)
-        | Op::AtomicRmw(_, a, b) => {
+        Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::Store(a, b) | Op::AtomicRmw(_, a, b) => {
             f(*a);
             f(*b);
         }
@@ -1293,10 +1269,11 @@ impl Writer {
     }
 
     fn emit(&mut self, v: u64, width: u32) {
-        debug_assert!(width == 64 || v >> width == 0);
+        // At most one word can fill: each emission starts with fewer than 32 bits.
+        debug_assert!(width <= 32 && v >> width == 0);
         self.cur |= v << self.bits;
         self.bits += width;
-        while self.bits >= 32 {
+        if self.bits >= 32 {
             self.words.push(self.cur as u32);
             self.cur >>= 32;
             self.bits -= 32;
@@ -1548,6 +1525,140 @@ mod tests {
             m.write()
         };
         assert_eq!(build(false), build(true));
+    }
+
+    /// A loop header with two back edges gets one, through a new block that
+    /// joins the values consumed after the loop.
+    #[test]
+    fn a_header_with_two_back_edges_joins_phi_inputs() {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let void = m.void();
+        let sink_ty = m.func_ty(void, vec![i32t]);
+        let sink = m.function("sink", sink_ty, Some(Attr::NoUnwind), false);
+        let main_ty = m.func_ty(void, vec![]);
+        m.function("main", main_ty, None, true);
+        let [entry, head, body, mid, exit] = [(); 5].map(|()| m.new_block());
+        let (zero, one, two) = (m.i32(0), m.i32(1), m.i32(2));
+        m.terminate(entry, Term::Br(head));
+        let p = m.phi(head, i32t);
+        m.terminate(head, Term::Br(body));
+        let x = m.bin(body, Bin::Add, p, one);
+        let c = m.cmp(body, pred::IULT, x, two);
+        m.terminate(body, Term::CondBr(c, head, mid));
+        let y = m.bin(mid, Bin::Add, x, one);
+        let d = m.cmp(mid, pred::IULT, y, two);
+        m.terminate(mid, Term::CondBr(d, head, exit));
+        let _ = m.call(exit, sink, vec![p]);
+        m.terminate(exit, Term::Ret);
+        m.set_phi(p, vec![(zero, entry), (x, body), (y, mid)]);
+
+        m.single_latches();
+
+        let latch = m.blocks.len() - 1;
+        assert_eq!(&*m.successors(body), &[latch, mid]);
+        assert_eq!(&*m.successors(mid), &[latch, exit]);
+        assert_eq!(&*m.successors(latch), &[head]);
+        let incoming = match p {
+            V::Inst(id) => match &m.insts[id as usize].op {
+                Op::Phi(incoming) => incoming.clone(),
+                op => panic!("{op:?}"),
+            },
+            value => panic!("{value:?}"),
+        };
+        assert_eq!(incoming[0], (zero, entry));
+        assert_eq!(incoming[1].1, latch);
+        let joined = match incoming[1].0 {
+            V::Inst(id) => match &m.insts[id as usize].op {
+                Op::Phi(incoming) => incoming.clone(),
+                op => panic!("{op:?}"),
+            },
+            value => panic!("{value:?}"),
+        };
+        assert_eq!(joined, [(x, body), (y, mid)]);
+        assert!(!m.write().is_empty());
+    }
+
+    /// An inner loop's latch that leaves straight to the outer loop's header
+    /// gets a dedicated outer edge while its consumed phis keep their sources.
+    #[test]
+    fn a_block_branching_back_to_two_headers_keeps_phi_consumers() {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let void = m.void();
+        let sink_ty = m.func_ty(void, vec![i32t]);
+        let sink = m.function("sink", sink_ty, Some(Attr::NoUnwind), false);
+        let main_ty = m.func_ty(void, vec![]);
+        m.function("main", main_ty, None, true);
+        let [entry, outer, inner, body, exit] = [(); 5].map(|()| m.new_block());
+        let (zero, one, two) = (m.i32(0), m.i32(1), m.i32(2));
+        m.terminate(entry, Term::Br(outer));
+        let o = m.phi(outer, i32t);
+        let c = m.cmp(outer, pred::IULT, o, two);
+        m.terminate(outer, Term::CondBr(c, inner, exit));
+        let i = m.phi(inner, i32t);
+        m.terminate(inner, Term::Br(body));
+        let x = m.bin(body, Bin::Add, i, one);
+        let d = m.cmp(body, pred::IULT, x, two);
+        m.terminate(body, Term::CondBr(d, inner, outer));
+        let _ = m.call(exit, sink, vec![o]);
+        m.terminate(exit, Term::Ret);
+        m.set_phi(o, vec![(zero, entry), (x, body)]);
+        m.set_phi(i, vec![(o, outer), (x, body)]);
+
+        m.single_latches();
+
+        let latch = m.blocks.len() - 1;
+        assert_eq!(&*m.successors(body), &[inner, latch]);
+        assert_eq!(&*m.successors(latch), &[outer]);
+        let incoming = |v: V| match v {
+            V::Inst(id) => match &m.insts[id as usize].op {
+                Op::Phi(incoming) => incoming.clone(),
+                op => panic!("{op:?}"),
+            },
+            value => panic!("{value:?}"),
+        };
+        assert_eq!(incoming(o), [(zero, entry), (x, latch)]);
+        assert_eq!(incoming(i), [(o, outer), (x, body)]);
+        assert!(!m.write().is_empty());
+    }
+
+    /// Folding two empty latches would recreate two back edges from one block.
+    #[test]
+    fn empty_latches_to_two_headers_fold_once() {
+        // `latches`: the inner and outer back edges each use an empty block;
+        // otherwise only the inner one does, and the outer one is direct.
+        let build = |latches: bool| {
+            let mut m = Module::default();
+            let i32t = m.int(32);
+            let void = m.void();
+            let source_ty = m.func_ty(i32t, vec![i32t]);
+            let source = m.function("source", source_ty, Some(Attr::NoUnwind), false);
+            let main_ty = m.func_ty(void, vec![]);
+            m.function("main", main_ty, None, true);
+            let [entry, outer, inner, body, exit] = [(); 5].map(|()| m.new_block());
+            let two = m.i32(2);
+            let x = m.call(entry, source, vec![two]);
+            m.terminate(entry, Term::Br(outer));
+            let c = m.cmp(outer, pred::IULT, x, two);
+            m.terminate(outer, Term::CondBr(c, inner, exit));
+            m.terminate(inner, Term::Br(body));
+            let d = m.cmp(body, pred::IULT, x, two);
+            let to_inner = m.new_block();
+            m.terminate(to_inner, Term::Br(inner));
+            let to_outer = if latches {
+                let latch = m.new_block();
+                m.terminate(latch, Term::Br(outer));
+                latch
+            } else {
+                outer
+            };
+            m.terminate(body, Term::CondBr(d, to_inner, to_outer));
+            m.terminate(exit, Term::Ret);
+            m.write()
+        };
+
+        assert_eq!(build(true), build(false));
     }
 
     #[test]

@@ -3492,6 +3492,10 @@ struct Deferred {
     /// Current per-recording GPU buffer `(buffer, capacity, used)` for
     /// inline placed constant snapshots ([`place`]).
     placed_cbv: Option<(ID3D12Resource, u64, u64)>,
+    /// What of ours the list's commands use and that may be used again only
+    /// once the list has run its last time: let go when it is reset
+    /// ([`HostList::hold`]).
+    held: Vec<Box<dyn Send>>,
 }
 
 impl Deferred {
@@ -3537,6 +3541,7 @@ impl Deferred {
         self.indirect_readable = 0;
         self.placed_written.clear();
         self.placed_cbv = None;
+        self.held.clear();
     }
 }
 
@@ -9573,6 +9578,13 @@ impl HostList {
         self.deferred().indirect_readable = scratch.as_raw() as usize;
     }
 
+    /// Keeps `object` until the list is reset, after its last execution:
+    /// what it gives back when dropped is used again only then (the scratch
+    /// memory of `crate::hwrt`'s structure builds).
+    pub(crate) fn hold(&self, object: Box<dyn Send>) {
+        self.deferred().held.push(object);
+    }
+
     /// Keeps `object` alive until the list is reset.
     pub(crate) fn keep(&self, object: &impl Interface) {
         if let Ok(object) = object.cast::<windows::core::IUnknown>() {
@@ -12197,6 +12209,7 @@ impl Meter {
                 objects = crate::descriptor::host::OBJECT_TEXTURE_SLOTS.load(Ordering::Relaxed)
             );
             let (defrag_dispatches, defrag_groups, defrag_indirect) = crate::draw::defrag_counts();
+            crate::hwrt::report_line(frames);
             if defrag_dispatches > 0 || defrag_indirect > 0 {
                 tracing::info!(
                     dispatches = defrag_dispatches,

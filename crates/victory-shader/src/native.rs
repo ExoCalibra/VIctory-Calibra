@@ -1,14 +1,14 @@
 //! Native GFX10 programs that the console compiler stores in a `DXIL` part.
 //!
 //! An `XDAT` index after the program header lists blobs stored around the
-//! bitcode; one or more of them hold native programs, zlib-packed (a vertex
-//! shader can carry two: compiled for use with and without a geometry
-//! shader). Layout as observed in shipped titles (index offsets are relative
-//! to the part data):
+//! bitcode. Native program blobs are either raw or zlib-packed. A vertex
+//! shader can carry two, compiled for use with and without a geometry shader.
+//! Index offsets are relative to the part data.
 //!
 //! ```text
 //! +0x18 "XDAT"  u32 entry count, u32 (0x24 seen), then per entry:
 //!               u32 kind, u32 offset, u32 size
+//! kind 0x0c     raw FSSM blob
 //! kind 0x0d     "XBCH" u32 version (3), u64 packed size, u64 unpacked size,
 //!               zlib stream
 //! unpacked      "FSSM" u32 version (0x101), u64 payload size, payload
@@ -68,11 +68,14 @@
 //! 0x12 16-byte blobs (0x10 is the shader hash).
 //! Unknown versions are rejected so a format change shows up as an error.
 
+use std::borrow::Cow;
+
 use crate::ShaderError::{self, Malformed};
 use crate::dxbc::{u32_at, u64_at};
 
 const XDAT_OFFSET: usize = 0x18;
 const MAX_XDAT_ENTRIES: usize = 64;
+const KIND_NATIVE_UNPACKED: u32 = 0x0c;
 const KIND_NATIVE: u32 = 0x0d;
 const XBCH_VERSION: u32 = 3;
 const XBCH_HEADER: usize = 0x18;
@@ -181,16 +184,29 @@ impl NativeProgram {
     /// 32-bit format, so exports carry the shader's values unconverted (as
     /// the console does at pipeline creation for that format).
     pub fn patched_code(&self) -> Vec<u8> {
+        self.code_for_ir().into_owned()
+    }
+
+    /// Borrows the stored code when there are no export words to replace.
+    pub(crate) fn code_for_ir(&self) -> Cow<'_, [u8]> {
+        let StageIo::Ps { patches, .. } = &self.io else {
+            return Cow::Borrowed(&self.code);
+        };
+        if patches.iter().all(|patch| {
+            // Keep the original checked offset arithmetic even for empty patches.
+            let _ = patch.offset as usize * 4;
+            patch.code.is_empty()
+        }) {
+            return Cow::Borrowed(&self.code);
+        }
         let mut code = self.code.clone();
-        if let StageIo::Ps { patches, .. } = &self.io {
-            for p in patches {
-                let at = p.offset as usize * 4;
-                for (i, word) in p.code.iter().enumerate() {
-                    code[at + 4 * i..at + 4 * i + 4].copy_from_slice(&word.to_le_bytes());
-                }
+        for p in patches {
+            let at = p.offset as usize * 4;
+            for (i, word) in p.code.iter().enumerate() {
+                code[at + 4 * i..at + 4 * i + 4].copy_from_slice(&word.to_le_bytes());
             }
         }
-        code
+        Cow::Owned(code)
     }
 }
 
@@ -437,13 +453,18 @@ pub fn native_programs(part: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
     let mut out = Vec::new();
     for i in 0..count {
         let at = XDAT_OFFSET + 12 + 12 * i;
-        if u32_at(part, at)? != KIND_NATIVE {
+        let kind = u32_at(part, at)?;
+        if !matches!(kind, KIND_NATIVE_UNPACKED | KIND_NATIVE) {
             continue;
         }
         let offset = u32_at(part, at + 4)?.into();
         let size = u32_at(part, at + 8)?.into();
         let blob = bytes(part, offset, size).ok_or(Malformed("XDAT entry out of bounds"))?;
-        out.extend(programs(&unpack(blob)?)?);
+        if kind == KIND_NATIVE {
+            out.extend(programs(&unpack(blob)?)?);
+        } else {
+            out.extend(programs(blob)?);
+        }
     }
     Ok(out)
 }
@@ -548,6 +569,8 @@ fn records(meta: &[u8], from: usize) -> Result<(Vec<RootParam>, Vec<UsedResource
         let sgprs = match root {
             RootType::Table => 1,
             RootType::Descriptor => 2,
+            // Root constants: the descriptor dwords field counts them.
+            RootType::Constants => u32::from(e[20]),
             // The code holds its words; no user data.
             RootType::ImmediateSampler => 0,
             _ => return Err(Malformed("an FSPX resource of an unknown root type")),
@@ -595,6 +618,10 @@ pub fn loose_metadata(meta: &[u8]) -> Result<LooseMetadata, ShaderError> {
     let (head, from) = match version {
         2 => (0xc, 0x10),
         3 => (0x14, 0x38),
+        // u32 0x403, u32 size - 0x14, u32 code dwords, u32 0, u32 0, u8 0x40,
+        // u8 first user-data dword, u8 count of 0x41 records, u8 0; records
+        // from +0x18 (compute, issue 3831).
+        0x403 => (0x14, FSPX_RECORDS),
         _ => return Err(Malformed("unknown loose metadata version")),
     };
     if u32_at(meta, 4)? as usize + head != meta.len() {
@@ -1200,6 +1227,142 @@ mod tests {
     }
 
     #[test]
+    fn finds_unpacked_programs() {
+        let cs_code = [13, 14, 15, 16];
+        let mut blob = fssm(&[
+            (HwStage::Vs, &VS_CODE),
+            (HwStage::Ps, &PS_CODE),
+            (HwStage::Cs, &cs_code),
+        ]);
+        let cs = stage_data_at(&blob, HwStage::Cs);
+        for (i, value) in [0x9cu32, 8, 4, 1].into_iter().enumerate() {
+            let at = cs + CS_RSRC2 + 4 * i;
+            blob[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+
+        let data = part(&[(KIND_NATIVE_UNPACKED, &blob)]);
+        assert_eq!(
+            native_programs(&data).unwrap(),
+            [
+                NativeProgram {
+                    stage: HwStage::Vs,
+                    wave64: true,
+                    vgprs: 28,
+                    layout: vec![],
+                    used: vec![],
+                    io: StageIo::Vs {
+                        inputs: vec![],
+                        outputs: vec![],
+                    },
+                    code: VS_CODE.to_vec(),
+                },
+                NativeProgram {
+                    stage: HwStage::Ps,
+                    wave64: false,
+                    vgprs: 28,
+                    layout: vec![],
+                    used: vec![],
+                    io: StageIo::Ps {
+                        inputs: vec![],
+                        input_addr: 0,
+                        db_shader_control: 0,
+                        patches: vec![],
+                    },
+                    code: PS_CODE.to_vec(),
+                },
+                NativeProgram {
+                    stage: HwStage::Cs,
+                    wave64: true,
+                    vgprs: 28,
+                    layout: vec![],
+                    used: vec![],
+                    io: StageIo::Cs(ComputeIo {
+                        rsrc2: 0x9c,
+                        threads: [8, 4, 1],
+                    }),
+                    code: cs_code.to_vec(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn reads_mixed_xdat_entries_in_order() {
+        let ps = fssm(&[(HwStage::Ps, &PS_CODE)]);
+        let cs_code = [13, 14, 15, 16];
+        let cs = xbch(&fssm(&[(HwStage::Cs, &cs_code)]));
+        let vs = fssm(&[(HwStage::Vs, &VS_CODE)]);
+        let mut data = part(&[
+            (KIND_NATIVE_UNPACKED, &ps),
+            (0xff, b"ignored"),
+            (KIND_NATIVE, &cs),
+            (KIND_NATIVE_UNPACKED, &vs),
+        ]);
+        let unknown_offset = XDAT_OFFSET + 12 + 12 + 4;
+        data[unknown_offset..unknown_offset + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+
+        let found = native_programs(&data).unwrap();
+        let programs: Vec<_> = found.iter().map(|p| (p.stage, p.code.as_slice())).collect();
+        assert_eq!(
+            programs,
+            [
+                (HwStage::Ps, PS_CODE.as_slice()),
+                (HwStage::Cs, cs_code.as_slice()),
+                (HwStage::Vs, VS_CODE.as_slice()),
+            ]
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_unpacked_headers() {
+        let good = fssm(&[(HwStage::Vs, &VS_CODE)]);
+        let parse = |blob: &[u8]| native_programs(&part(&[(KIND_NATIVE_UNPACKED, blob)]));
+        for len in 0..FSSM_HEADER {
+            assert!(
+                matches!(parse(&good[..len]), Err(Malformed(_))),
+                "header length {len}"
+            );
+        }
+
+        let mut bad = good.clone();
+        bad[..4].copy_from_slice(b"TEST");
+        assert!(matches!(parse(&bad), Err(Malformed(_))), "wrong magic");
+
+        bad = good.clone();
+        bad[4..8].copy_from_slice(&(FSSM_VERSION + 1).to_le_bytes());
+        assert!(matches!(parse(&bad), Err(Malformed(_))), "unknown version");
+
+        let payload_len = (good.len() - FSSM_HEADER) as u64;
+        bad = good;
+        for size in [payload_len - 1, payload_len + 1, u64::MAX] {
+            bad[8..FSSM_HEADER].copy_from_slice(&size.to_le_bytes());
+            assert!(
+                matches!(parse(&bad), Err(Malformed(_))),
+                "payload size {size}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_out_of_bounds_unpacked_entries() {
+        let blob = fssm(&[(HwStage::Vs, &VS_CODE)]);
+        let good = part(&[(KIND_NATIVE_UNPACKED, &blob)]);
+        let entry = XDAT_OFFSET + 12;
+        for (field, value) in [
+            (entry + 4, good.len() as u32 + 1),
+            (entry + 8, blob.len() as u32 + 1),
+            (entry + 8, u32::MAX),
+        ] {
+            let mut data = good.clone();
+            data[field..field + 4].copy_from_slice(&value.to_le_bytes());
+            assert!(matches!(
+                native_programs(&data),
+                Err(Malformed("XDAT entry out of bounds"))
+            ));
+        }
+    }
+
+    #[test]
     fn reads_root_tables() {
         let mut blob = fssm(&[(HwStage::Ps, &PS_CODE)]);
         let record = FSSM_HEADER + u64_at(&blob, FSSM_HEADER + slot(HwStage::Ps)).unwrap() as usize;
@@ -1250,6 +1413,31 @@ mod tests {
     }
 
     #[test]
+    fn code_for_ir_borrows_without_export_words() {
+        for stage in [HwStage::Cs, HwStage::Vs, HwStage::Ps] {
+            let data = part(&[(KIND_NATIVE, &xbch(&fssm(&[(stage, &VS_CODE)])))]);
+            let mut programs = native_programs(&data).unwrap();
+            let p = &mut programs[0];
+            let Cow::Borrowed(code) = p.code_for_ir() else {
+                panic!("unpatched {stage:?} code was copied");
+            };
+            assert!(std::ptr::eq(code, p.code.as_slice()));
+            let mut owned = p.patched_code();
+            owned[0] ^= 1;
+            assert_eq!(p.code, VS_CODE);
+
+            if let StageIo::Ps { patches, .. } = &mut p.io {
+                patches.push(ExportPatch {
+                    mrt: 0,
+                    offset: 0,
+                    code: Vec::new(),
+                });
+                assert!(matches!(p.code_for_ir(), Cow::Borrowed(_)));
+            }
+        }
+    }
+
+    #[test]
     fn reads_pixel_io_and_applies_the_full_export_patch() {
         let code = [0xBF80_0000u32; 4]; // s_nop
         let bytes: Vec<u8> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
@@ -1289,7 +1477,11 @@ mod tests {
         assert_eq!((&inputs[..], *input_addr), (&[input][..], 2));
         assert_eq!(patches.len(), 1);
         assert_eq!((patches[0].mrt, patches[0].offset), (1, 1));
-        let patched = p.patched_code();
+        let Cow::Owned(patched) = p.code_for_ir() else {
+            panic!("export patches need an owned copy");
+        };
+        assert_eq!(p.patched_code(), patched);
+        assert_eq!(p.code, bytes);
         assert_eq!(patched[..4], p.code[..4]);
         assert_eq!(patched[4..12], [0x1f, 0x18, 0, 0xf8, 0, 1, 2, 3]);
         assert_eq!(patched[12..], p.code[12..]);
@@ -1520,6 +1712,28 @@ mod tests {
         assert_eq!((m.version, m.code_dwords, m.used[0].kind), (2, 0x66, ResourceType::Cbv));
         v2.push(0);
         assert!(loose_metadata(&v2).is_err());
+    }
+
+    /// One the title handed over (0x118 bytes, a 0x60-dword compute program).
+    #[test]
+    fn loose_metadata_reads_version_0x403() {
+        const HEX: &str = concat!(
+            "0304000004010000600000000000000000000000400404004100000001040000",
+            "00000000030000000000000004000b00ffffffff000000004100000000030000",
+            "000000000a0100000400000008040000ffffffff000000004100000003030000",
+            "08000000170000000400000008040000ffffffff000000004100000002030000",
+            "100000001b0000000000000004040000ffffffff000000004200000000000000",
+            "010007000a0100000100000000000000ffffffff000000004200000000000000",
+            "01010700170000000100000000000000ffffffff000000004200000000000000",
+            "01020d001b0000000100000000000000ffffffff0000000043000000bfce416a",
+            "e648537f867adc1f5af0b6fd000000000000000000000000",
+        );
+        let meta: Vec<u8> =
+            (0..HEX.len()).step_by(2).map(|i| u8::from_str_radix(&HEX[i..i + 2], 16).unwrap()).collect();
+        let m = loose_metadata(&meta).unwrap();
+        assert_eq!((m.version, m.code_dwords, m.used.len()), (0x403, 0x60, 4));
+        assert_eq!(m.used.iter().map(|u| u.kind).collect::<Vec<_>>(),
+            [ResourceType::Sampler, ResourceType::Srv, ResourceType::Uav, ResourceType::Cbv]);
     }
 
     #[test]

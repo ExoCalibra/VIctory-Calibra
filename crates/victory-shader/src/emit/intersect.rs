@@ -143,9 +143,20 @@ struct Ray {
 /// plants). Ported from rorodev6's victory-nvidia-megafork. Lowered as
 /// [`no_hit`] is: a box returns no child, anything else the triangle miss,
 /// and nothing is read, so a walk ends at its first node.
-fn bvh_miss() -> bool {
+/// Part of the translation: the shader cache keys on it
+/// ([`crate::emit::bvh_miss`]).
+pub(in crate::emit) fn bvh_miss() -> bool {
     #[cfg(test)]
     if TEST_MISS.get() {
+        return true;
+    }
+    // With `VICTORY_HW_RT=1` (`hw_rt`) the title's builder is ours and never
+    // runs: the console-format structures are never written, and a loop left
+    // unlifted that walked them would read memory nobody filled (garbage
+    // nodes, a walk that may not end: a device removal). So it always misses,
+    // whatever `VICTORY_BVH_MISS` says (`victory-gpu`'s `hwrt::requested`
+    // says so once if `VICTORY_BVH_MISS=0` was asked).
+    if crate::emit::hw_rt() {
         return true;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -184,7 +195,7 @@ impl<'a> Lower<'a> {
         let mut regs = Vec::new();
         for a in addr {
             if let Operand::Vector { reg, dwords } = *a {
-                regs.extend((0..dwords).map(|k| reg + k));
+                regs.extend((0..dwords).map(|k| reg + u16::from(k)));
             }
         }
         if regs.len() != if wide { 12 } else { 11 } {
@@ -266,17 +277,20 @@ impl<'a> Lower<'a> {
                     let miss = self.s.m.i32(bvh::MISS[k].to_bits());
                     let leaf = self.s.m.select(c, is_triangle, triangle[k], miss);
                     let r = self.s.m.select(c, is_box, boxes[k], leaf);
-                    self.write(inst, Reg::V(dst + k as u8), r, guard);
+                    self.write(inst, Reg::V(dst + k as u16), r, guard);
                 }
                 return Ok(());
             }
             for (k, miss) in bvh::MISS.into_iter().enumerate() {
                 let miss = self.s.m.i32(miss.to_bits());
                 let r = self.s.m.select(c, is_box, none, miss);
-                self.write(inst, Reg::V(dst + k as u8), r, guard);
+                self.write(inst, Reg::V(dst + k as u16), r, guard);
             }
             return Ok(());
         }
+        let k7 = self.s.m.i32(7);
+        let kind = self.s.m.bin(c, Bin::And, pointer, k7);
+        let k6 = self.s.m.i32(6);
         let at = match nodes {
             BvhNodes::Resource => {
                 let src = self
@@ -305,8 +319,13 @@ impl<'a> Lower<'a> {
                 let (low, high) = self.bvh_address(words[0], words[1], pointer, pointer_high);
                 // One look for the node's copy, before the branches: a
                 // node is 64 bytes on 64, so its first half lies in one
-                // 64 KiB page whatever its kind.
-                let (handle, byte, mapped) = self.bvh_memory(low, high, guard, true);
+                // 64 KiB page whatever its kind. Only triangles and boxes
+                // read the page, so only they can ask the host to fetch it.
+                let reads_node = self.s.m.cmp(c, pred::IULT, kind, k6);
+                let fault_guard = guard.map_or(reads_node, |active| {
+                    self.s.m.bin(c, Bin::And, active, reads_node)
+                });
+                let (handle, byte, mapped) = self.bvh_memory(low, high, Some(fault_guard), true);
                 NodeAt::Memory {
                     handle,
                     byte,
@@ -319,8 +338,7 @@ impl<'a> Lower<'a> {
         let zero = self.s.m.i32(0);
         let gate = self.begin_guarded(guard);
         let head = self.cur;
-        let (k4, k6, k7) = (self.s.m.i32(4), self.s.m.i32(6), self.s.m.i32(7));
-        let kind = self.s.m.bin(head, Bin::And, pointer, k7);
+        let k4 = self.s.m.i32(4);
         let pair = self.s.m.bin(head, Bin::And, pointer, k6);
         let is_box = self.s.m.cmp(head, pred::EQ, pair, k4);
         let is_triangle = self.s.m.cmp(head, pred::IULT, kind, k4);
@@ -363,7 +381,7 @@ impl<'a> Lower<'a> {
         }
         let results = self.end_guarded(gate, &results);
         for (k, &r) in results.iter().enumerate() {
-            self.write(inst, Reg::V(dst + k as u8), r, guard);
+            self.write(inst, Reg::V(dst + k as u16), r, guard);
         }
         Ok(())
     }
@@ -643,18 +661,6 @@ impl<'a> Lower<'a> {
             let on = self.s.m.bin(c, Bin::Xor, off, on);
             let hit = self.s.m.bin(c, Bin::And, through, before);
             let hit = self.s.m.bin(c, Bin::And, hit, on);
-            // An inverted box, missed when asked ([`bvh::inverted_miss`]).
-            let hit = if bvh::inverted_miss() {
-                let mut inverted = self.s.m.cmp(c, pred::OGT, bx[0], bx[3]);
-                for a in 1..3 {
-                    let past = self.s.m.cmp(c, pred::OGT, bx[a], bx[3 + a]);
-                    inverted = self.s.m.bin(c, Bin::Or, inverted, past);
-                }
-                let ordered = self.s.m.bin(c, Bin::Xor, inverted, on);
-                self.s.m.bin(c, Bin::And, hit, ordered)
-            } else {
-                hit
-            };
             let child = self.s.m.cmp(c, pred::NE, children[n], none);
             let hit = self.s.m.bin(c, Bin::And, hit, child);
             let hit = match there {
