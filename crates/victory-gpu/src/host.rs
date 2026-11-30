@@ -607,6 +607,14 @@ fn idle_reclaim() -> bool {
 /// names any more (copies of windows of title memory, staging buffers,
 /// host copies of textures the title fills).
 /// `VICTORY_SWEEP=0` keeps everything, as before.
+/// Whether a submission that finds nothing in the air sweeps whether the
+/// sweep is due or not (`VICTORY_SWEEP_AT_REST=1`; off by default: only when
+/// due, with the present sent ahead).
+fn sweep_at_rest() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SWEEP_AT_REST").is_some_and(|v| v == "1"))
+}
+
 fn sweep() {
     // The in-place probe and census, if asked for (`VICTORY_INPLACE_PROBE`).
     crate::inplace::tick();
@@ -614,6 +622,9 @@ fn sweep() {
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_SWEEP").is_none_or(|v| v != "0")) {
         return;
     }
+    // Slot eviction chosen off this thread since the last sweep: carried out
+    // here, at every submission's sweep (`VICTORY_SLOT_EVICT_ASIDE`).
+    crate::resource::slot_evict_ready();
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = now_ms();
     let last = LAST.load(Ordering::Relaxed);
@@ -627,12 +638,16 @@ fn sweep() {
     #[cfg(feature = "diagnostics")]
     crate::book::check();
     crate::residency::refresh();
+    // (Every sweep: the send memory in use lately, which its trim keeps.)
+    send::tick();
     if crate::residency::pressured() {
         if idle_reclaim() {
             crate::list::trim_idle(now);
         }
         trim_spare_uploads();
         trim_spare_chunks();
+        send::trim();
+        crate::texture::trim_spare_linear();
     }
     crate::pool::room(host().and_then(|h| h.video_memory()));
     crate::pipeline::trim_library();
@@ -7487,13 +7502,19 @@ impl Host {
         // sweep waits for a submission that finds none in the air: there is
         // one at every present).
         static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        if !behind {
+        // With the present sent ahead, a moment with nothing in the air comes
+        // when the title was slow to give the next submission (e.g. a sudden
+        // camera turn while driving): sweeping unconditionally there stalled
+        // that frame 40-75 ms (`PR #4226`). Gate at-rest sweeps by `due` too
+        // unless `VICTORY_SWEEP_AT_REST=1`.
+        let due = now_ms() > SWEPT.load(Ordering::Relaxed) + self.sweep_every_ms();
+        if !behind && (due || !late_free_present() || sweep_at_rest()) {
             if upcheck::on() {
                 upcheck::at_rest(self);
             }
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
-        } else if late_free_present() && now_ms() > SWEPT.load(Ordering::Relaxed) + self.sweep_every_ms() {
+        } else if late_free_present() && due {
             // With the present sent ahead nothing else brings a moment
             // with nothing in the air: one is made for the sweep.
             self.settle(&mut submitted, WHY_SYNC);
@@ -13238,12 +13259,18 @@ impl Host {
     /// instead, ~150,000 slots were held back a 5 s line for a minute of the
     /// cutscene). Looked at twice a second.
     fn sweep_every_ms(&self) -> u64 {
-        const PRESSED_MS: u64 = 1500;
+        // The pressed interval, `VICTORY_SWEEP_PRESSED_MS` (1,500 by default;
+        // PR #4226): longer gaps trade idle textures let go later for fewer
+        // 100+ ms pressed sweep frames while driving.
+        static PRESSED_EVERY: OnceLock<u64> = OnceLock::new();
+        let pressed_ms = *PRESSED_EVERY.get_or_init(|| {
+            std::env::var("VICTORY_SWEEP_PRESSED_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1500)
+        });
         static EVERY: OnceLock<u64> = OnceLock::new();
         let every = *EVERY.get_or_init(|| {
             std::env::var("VICTORY_SWEEP_EVERY_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(15_000)
         });
-        if every <= PRESSED_MS {
+        if every <= pressed_ms {
             return every;
         }
         static LOOKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -13273,10 +13300,10 @@ impl Host {
             };
             let pressed = crate::residency::pressured() || card;
             if PRESSED.swap(pressed, Ordering::Relaxed) != pressed {
-                tracing::info!(pressed, every_ms = if pressed { PRESSED_MS } else { every }, "sweeps behind flights");
+                tracing::info!(pressed, every_ms = if pressed { pressed_ms } else { every }, "sweeps behind flights");
             }
         }
-        if PRESSED.load(Ordering::Relaxed) { PRESSED_MS } else { every }
+        if PRESSED.load(Ordering::Relaxed) { pressed_ms } else { every }
     }
 
     pub(crate) fn video_memory(&self) -> Option<[u64; 4]> {

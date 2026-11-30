@@ -105,9 +105,27 @@ fn texture_spares(memory: Option<[u64; 4]>, limit: usize, ripe_ahead: Option<usi
 
 fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
     match memory {
-        Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => SPARE_KEPT,
+        Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => spare_kept(),
         _ => SPARE,
     }
+}
+
+/// [`SPARE_KEPT`], or `VICTORY_SPARE_BLOCKS` (from [`SPARE`] to it): the
+/// empty blocks of textures kept while the card has room.
+fn spare_kept() -> usize {
+    static KEPT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *KEPT.get_or_init(|| {
+        std::env::var("VICTORY_SPARE_BLOCKS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map_or(SPARE_KEPT, |n| n.clamp(SPARE, SPARE_KEPT))
+    })
+}
+
+/// How many empty blocks of textures are kept now, for the log.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+pub(crate) fn spares_now() -> usize {
+    SPARES.load(Ordering::Relaxed)
 }
 
 /// Empty blocks let go to Windows, and their bytes, since the start (both

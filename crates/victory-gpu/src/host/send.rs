@@ -109,20 +109,259 @@ fn pass(host: &Host) -> Option<&'static Pass> {
 pub(super) struct Memory {
     buffer: ID3D12Resource,
     data: usize,
-    #[allow(dead_code)]
-    gpu: u64,
     size: u64,
+    /// While a submission has it, not the spares: the bytes its request
+    /// needed, at the size made for it ([`IN_USE`]).
+    lent: Option<u64>,
 }
 
 // SAFETY: a D3D12 object (free-threaded) and its mapping, with one owner.
 unsafe impl Send for Memory {}
 
+impl Drop for Memory {
+    fn drop(&mut self) {
+        if let Some(need) = self.lent {
+            IN_USE.back(self.size, need);
+        }
+    }
+}
+
 /// What submissions that have run gave back.
 static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
 
+/// The least send memory made ([`made_for`]).
+const LEAST: u64 = 8 << 20;
+
+/// Send memory is made by doubles from [`LEAST`] up to this, and past it in
+/// steps of it up to [`BIG`] ([`made_for`]).
+const STEP: u64 = 64 << 20;
+
+/// Send memory past this is made at its own size and let go as soon as its
+/// submission has run, never kept ([`give_back`]).
+const BIG: u64 = 256 << 20;
+
+/// Size classes of send memory, by doubles from [`LEAST`]: 8 MiB up to
+/// 2 GiB, and the last for every one larger.
+const CLASSES: usize = 10;
+
+/// The class of `size` bytes of send memory: one not a double (made in
+/// [`STEP`]s, or at its own size) is of the double below it.
+fn class(size: u64) -> usize {
+    ((size.max(LEAST).ilog2() - LEAST.ilog2()) as usize).min(CLASSES - 1)
+}
+
+/// What submissions have of send memory now, and the most they had at once
+/// since the sweep before ([`InUse::roll`]).
+struct InUse {
+    now: [std::sync::atomic::AtomicU32; CLASSES],
+    most: [std::sync::atomic::AtomicU32; CLASSES],
+    need_now: std::sync::atomic::AtomicU64,
+    need_most: std::sync::atomic::AtomicU64,
+}
+
+impl InUse {
+    const fn new() -> Self {
+        Self {
+            now: [const { std::sync::atomic::AtomicU32::new(0) }; CLASSES],
+            most: [const { std::sync::atomic::AtomicU32::new(0) }; CLASSES],
+            need_now: std::sync::atomic::AtomicU64::new(0),
+            need_most: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    fn lend(&self, size: u64, need: u64) {
+        let class = class(size);
+        let now = self.now[class].fetch_add(1, Ordering::Relaxed) + 1;
+        self.most[class].fetch_max(now, Ordering::Relaxed);
+        let need = self.need_now.fetch_add(need, Ordering::Relaxed) + need;
+        self.need_most.fetch_max(need, Ordering::Relaxed);
+    }
+
+    fn back(&self, size: u64, need: u64) {
+        let _ = self.now[class(size)].fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1));
+        let _ = self.need_now.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| Some(n.saturating_sub(need)));
+    }
+
+    fn roll(&self) -> Sweep {
+        let out = self.need_now.load(Ordering::Relaxed);
+        Sweep {
+            most: std::array::from_fn(|class| self.most[class].swap(self.now[class].load(Ordering::Relaxed), Ordering::Relaxed)),
+            need: self.need_most.swap(out, Ordering::Relaxed),
+            out,
+        }
+    }
+}
+
+static IN_USE: InUse = InUse::new();
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Sweep {
+    most: [u32; CLASSES],
+    need: u64,
+    out: u64,
+}
+
+static SEEN: Mutex<std::collections::VecDeque<Sweep>> = Mutex::new(std::collections::VecDeque::new());
+
+/// For how many sweeps (once a second) send memory in use is remembered
+/// (`VICTORY_SEND_KEEP_SECONDS`, 10 by default).
+fn keep_sweeps() -> usize {
+    static SWEEPS: OnceLock<usize> = OnceLock::new();
+    *SWEEPS.get_or_init(|| {
+        std::env::var("VICTORY_SEND_KEEP_SECONDS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(10).min(600)
+    })
+}
+
+/// Since the last sweep: send memory made, its bytes; let go, its bytes.
+static CHURN: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// Once a sweep, under pressure or not: remembers what submissions had in use
+/// at once since the sweep before for [`trim`].
+pub(super) fn tick() {
+    let sweep = IN_USE.roll();
+    remember(&mut SEEN.lock().unwrap_or_else(|e| e.into_inner()), sweep, keep_sweeps());
+    let [made, made_bytes, gone, gone_bytes] = std::array::from_fn(|i| CHURN[i].swap(0, Ordering::Relaxed));
+    if made + gone > 0 {
+        let spare: u64 = SPARE.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|m| m.size).sum();
+        tracing::info!(
+            made,
+            made_mib = made_bytes >> 20,
+            let_go = gone,
+            let_go_mib = gone_bytes >> 20,
+            spare_mib = spare >> 20,
+            needed_at_once_mib = sweep.need >> 20,
+            "submission send memory since the last sweep (VICTORY_SEND_OWN)"
+        );
+    }
+}
+
+fn remember(seen: &mut std::collections::VecDeque<Sweep>, sweep: Sweep, sweeps: usize) {
+    seen.push_back(sweep);
+    while seen.len() > sweeps {
+        seen.pop_front();
+    }
+}
+
+fn wanted(seen: &std::collections::VecDeque<Sweep>) -> [u32; CLASSES] {
+    seen.iter().fold([0; CLASSES], |most, sweep| std::array::from_fn(|class| most[class].max(sweep.most[class])))
+}
+
+const HOT_FLOOR: u64 = 16 << 20;
+const ROOMY: u64 = 8 << 30;
+
+fn room(cap: u64, free: u64) -> u64 {
+    (u128::from(cap) * u128::from(free.min(ROOMY)) / u128::from(ROOMY)) as u64
+}
+
 /// At most this much is kept (of the card's memory, with [`on_card`]).
 fn kept() -> u64 {
-    if on_card() { 256 << 20 } else { 768 << 20 }
+    match (on_card(), crate::residency::limited_host_ram()) {
+        (true, true) => 64 << 20,
+        (true, false) => 256 << 20,
+        (false, true) => 128 << 20,
+        (false, false) => 768 << 20,
+    }
+}
+
+/// Under host memory pressure the spares go down to what submissions used
+/// lately ([`trim_line`]), releasing extras on a background thread ([`let_go`]).
+pub(super) fn trim() {
+    let critical = crate::residency::critical_commit();
+    let free = if critical { 0 } else { crate::residency::physical_free() };
+    let line = trim_line(critical, &SEEN.lock().unwrap_or_else(|e| e.into_inner()), free, kept());
+    let going: Vec<Memory> = {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        let sizes: Vec<u64> = spare.iter().map(|m| m.size).collect();
+        let (stay, going): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut *spare).into_iter().zip(staying(&sizes, &line)).partition(|(_, stays)| *stays);
+        *spare = stay.into_iter().map(|(m, _)| m).collect();
+        going.into_iter().map(|(m, _)| m).collect()
+    };
+    let_go(going);
+    if critical {
+        SPARE_PLANS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+}
+
+#[derive(Debug, PartialEq)]
+struct Line {
+    wanted: [u32; CLASSES],
+    need: u64,
+    floor: u64,
+    room: u64,
+}
+
+fn trim_line(critical: bool, seen: &std::collections::VecDeque<Sweep>, free: u64, cap: u64) -> Line {
+    if critical {
+        return Line { wanted: [0; CLASSES], need: 0, floor: 0, room: 0 };
+    }
+    let Some(last) = seen.back() else {
+        return Line { wanted: [0; CLASSES], need: 0, floor: HOT_FLOOR, room: 0 };
+    };
+    let busiest = seen.iter().map(|sweep| sweep.need).max().unwrap_or(0);
+    Line { wanted: wanted(seen), need: busiest.saturating_sub(last.out), floor: HOT_FLOOR, room: room(cap, free) }
+}
+
+fn staying(sizes: &[u64], line: &Line) -> Vec<bool> {
+    let mut stay = vec![false; sizes.len()];
+    let mut order: Vec<usize> = (0..sizes.len()).collect();
+    order.sort_by_key(|&i| (class(sizes[i]), std::cmp::Reverse(sizes[i])));
+    let mut left = line.wanted;
+    let mut kept = 0u64;
+    for &i in &order {
+        let class = class(sizes[i]);
+        if left[class] > 0 {
+            left[class] -= 1;
+            stay[i] = true;
+            kept += sizes[i];
+        }
+    }
+    order.sort_by_key(|&i| sizes[i]);
+    for &i in &order {
+        if !stay[i] && (kept < line.need || kept + sizes[i] <= line.floor) {
+            stay[i] = true;
+            kept += sizes[i];
+        }
+    }
+    let mut beyond = 0u64;
+    for &i in &order {
+        if !stay[i] && beyond + sizes[i] <= line.room {
+            stay[i] = true;
+            beyond += sizes[i];
+        }
+    }
+    stay
+}
+
+/// Lets spares go on a thread of their own so the submitting thread does not
+/// stall while the driver unmaps and frees each upload buffer.
+fn let_go(going: Vec<Memory>) {
+    if going.is_empty() {
+        return;
+    }
+    CHURN[2].fetch_add(going.len() as u64, Ordering::Relaxed);
+    CHURN[3].fetch_add(going.iter().map(|m| m.size).sum(), Ordering::Relaxed);
+    static FREE: OnceLock<Option<std::sync::mpsc::Sender<Vec<Memory>>>> = OnceLock::new();
+    let free = FREE.get_or_init(|| {
+        let (send, gone) = std::sync::mpsc::channel::<Vec<Memory>>();
+        std::thread::Builder::new()
+            .name("victory-send-free".into())
+            .spawn(move || {
+                for going in gone {
+                    drop(going);
+                }
+            })
+            .ok()
+            .map(|_| send)
+    });
+    match free {
+        Some(send) => {
+            if let Err(back) = send.send(going) {
+                drop(back.0);
+            }
+        }
+        None => drop(going),
+    }
 }
 
 /// Whether the memory lies in the card's memory, written by the CPU through
@@ -146,56 +385,83 @@ fn writeback() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SEND_WB").is_some_and(|v| v == "1"))
 }
 
-/// The size a submission's memory is made at, for `size` bytes with `kept`
-/// bytes kept as spares. By doubles, so that the next of about this size
-/// finds it: what submissions send differs from frame to frame. One past what
-/// is kept ([`kept`]) is never kept, so it is made at its own size (in 64 KiB
-/// steps) instead of doubling 2+ GiB world-load sends into a 4 GiB refusal.
-fn made_size(size: u64, kept: u64) -> u64 {
-    let size = size.max(8 << 20);
-    if size.next_power_of_two() > kept {
-        size.next_multiple_of(64 << 10)
-    } else {
+fn fit(sizes: impl Iterator<Item = u64>, size: u64) -> Option<usize> {
+    sizes.enumerate().filter(|&(_, s)| s >= size).min_by_key(|&(_, s)| s).map(|(i, _)| i)
+}
+
+/// The size send memory for `size` bytes is made at: by doubles up to
+/// [`STEP`], in steps of it up to [`BIG`], and past that at its own size
+/// (in 64 KiB steps), since it is not kept.
+fn made_for(size: u64) -> u64 {
+    let size = size.max(LEAST);
+    if size <= STEP {
         size.next_power_of_two()
+    } else if size <= BIG {
+        size.next_multiple_of(STEP)
+    } else {
+        size.next_multiple_of(64 << 10)
     }
 }
 
 fn memory(host: &Host, size: u64) -> Option<Memory> {
-    {
+    let need = made_for(size);
+    let taken = {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        let fit = spare.iter().enumerate().filter(|(_, m)| m.size >= size).min_by_key(|(_, m)| m.size).map(|(i, _)| i);
-        if let Some(i) = fit {
-            return Some(spare.swap_remove(i));
-        }
-    }
-    let size = made_size(size, kept());
-    let mapped = if on_card() { host.mapped_card_buffer(size, false) } else { None };
-    let (buffer, data) = match mapped {
-        Some(made) => made,
+        fit(spare.iter().map(|m| m.size), size).map(|i| spare.swap_remove(i))
+    };
+    let mut memory = match taken {
+        Some(memory) => memory,
         None => {
-            let (b, d, _) = host.upload_buffer_maybe_wb(size, writeback())?;
-            (b, d)
+            let size = need;
+            let mapped = if on_card() { host.mapped_card_buffer(size, false) } else { None };
+            let (buffer, data) = match mapped {
+                Some(made) => made,
+                None => {
+                    let (b, d, _) = host.upload_buffer_maybe_wb(size, writeback())?;
+                    (b, d)
+                }
+            };
+            name(&buffer, || "bytes a submission sends up".into());
+            CHURN[0].fetch_add(1, Ordering::Relaxed);
+            CHURN[1].fetch_add(size, Ordering::Relaxed);
+            Memory {
+                buffer,
+                data: data as usize,
+                size,
+                lent: None,
+            }
         }
     };
-    name(&buffer, || "bytes a submission sends up".into());
-    // SAFETY: a live upload/card buffer.
-    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-    Some(Memory {
-        buffer,
-        data: data as usize,
-        gpu,
-        size,
-    })
+    if memory.size <= BIG {
+        IN_USE.lend(memory.size, need);
+        memory.lent = Some(need);
+    }
+    Some(memory)
 }
 
 /// The submission has run.
-pub(super) fn give_back(memory: Memory) {
-    let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-    spare.push(memory);
-    spare.sort_by_key(|m| std::cmp::Reverse(m.size));
-    while spare.iter().map(|m| m.size).sum::<u64>() > kept() {
-        spare.remove(0);
+pub(super) fn give_back(mut memory: Memory) {
+    if let Some(need) = memory.lent.take() {
+        IN_USE.back(memory.size, need);
     }
+    if memory.size > BIG {
+        let_go(vec![memory]);
+        return;
+    }
+    let most = kept();
+    let mut going = Vec::new();
+    {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        spare.push(memory);
+        spare.sort_by_key(|m| std::cmp::Reverse(m.size));
+        let mut bytes: u64 = spare.iter().map(|m| m.size).sum();
+        while bytes > most && !spare.is_empty() {
+            let gone = spare.remove(0);
+            bytes -= gone.size;
+            going.push(gone);
+        }
+    }
+    let_go(going);
 }
 
 /// Since the last frame-rate line: bytes copied, runs copied, words stored,
@@ -627,22 +893,103 @@ impl Own {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        COPY_TASK_BYTES, PARALLEL_COPY_MIN_BYTES, PARALLEL_COPY_MIN_RUNS, PARALLEL_COPY_SMALL_BYTES,
-        made_size, pack_copy_tasks, parallel_copy_work,
-    };
+    use super::*;
+    use std::collections::VecDeque;
+
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+    const CAP: u64 = 768 * MIB;
+
+    fn line(wanted: [u32; CLASSES], need: u64, room: u64) -> Line {
+        Line { wanted, need, floor: HOT_FLOOR, room }
+    }
+
+    fn trimmed(spare: Vec<u64>, line: &Line) -> Vec<u64> {
+        let stay = staying(&spare, line);
+        spare.into_iter().zip(stay).filter(|&(_, stays)| stays).map(|(size, _)| size).collect()
+    }
+
+    fn sweep(need: u64, out: u64, most: &[(u64, u32)]) -> Sweep {
+        let mut sweep = Sweep { need, out, ..Sweep::default() };
+        for &(size, n) in most {
+            sweep.most[class(size)] = n;
+        }
+        sweep
+    }
+
+    fn one_of_each(sizes: &[u64]) -> [u32; CLASSES] {
+        let mut wanted = [0; CLASSES];
+        for &size in sizes {
+            wanted[class(size)] = 1;
+        }
+        wanted
+    }
 
     #[test]
-    fn a_send_past_what_is_kept_is_made_at_its_own_size() {
-        const MB: u64 = 1 << 20;
-        let kept = 768 * MB;
-        assert_eq!(made_size(1, kept), 8 * MB);
-        assert_eq!(made_size(100 * MB, kept), 128 * MB);
-        assert_eq!(made_size(512 * MB, kept), 512 * MB);
-        assert_eq!(made_size(600 * MB + 1, kept), 600 * MB + (64 << 10));
-        assert_eq!(made_size(2150 * MB, kept), 2150 * MB);
-        assert!(made_size((2 << 30) + 1, kept) < 4 << 30);
-        assert_eq!(made_size(200 * MB, 128 * MB), 200 * MB);
+    fn send_memory_classes_are_doubles_from_8_mib() {
+        assert_eq!(class(0), 0);
+        assert_eq!(class(LEAST), 0);
+        assert_eq!(class(16 * MIB - 1), 0);
+        assert_eq!(class(16 * MIB), 1);
+        assert_eq!(class(64 * MIB), 3);
+        assert_eq!(class(192 * MIB), class(128 * MIB));
+        assert_eq!(class(2 * GIB), CLASSES - 2);
+        assert_eq!(class(4 * GIB), CLASSES - 1);
+        assert_eq!(class(u64::MAX), CLASSES - 1);
+        assert_eq!(fit([64 * MIB, 16 * MIB, 32 * MIB].into_iter(), 12 * MIB), Some(1));
+        assert_eq!(fit([8 * MIB].into_iter(), 12 * MIB), None);
+    }
+
+    #[test]
+    fn send_memory_is_made_by_doubles_then_in_steps_then_at_its_own_size() {
+        assert_eq!(made_for(1), LEAST);
+        assert_eq!(made_for(30 * MIB), 32 * MIB);
+        assert_eq!(made_for(STEP), STEP);
+        assert_eq!(made_for(STEP + 1), 2 * STEP);
+        assert_eq!(made_for(100 * MIB), 128 * MIB);
+        assert_eq!(made_for(BIG), BIG);
+        assert_eq!(made_for(257 * MIB), 257 * MIB);
+        assert_eq!(made_for(257 * MIB + 1), 257 * MIB + (64 << 10));
+        assert_eq!(made_for(2112 * MIB), 2112 * MIB);
+        assert!(made_for(2 * GIB + 1) < 4 * GIB);
+        for size in [65 * MIB, 200 * MIB + 1, BIG - 1] {
+            assert!(made_for(size) >= size && made_for(size) - size < STEP, "{size}");
+        }
+    }
+
+    #[test]
+    fn in_use_counts_the_most_at_once_between_sweeps() {
+        let used = InUse::new();
+        used.lend(32 * MIB, 32 * MIB);
+        used.lend(32 * MIB, 32 * MIB);
+        used.lend(128 * MIB, 8 * MIB);
+        used.back(32 * MIB, 32 * MIB);
+        used.back(32 * MIB, 32 * MIB);
+        used.lend(32 * MIB, 32 * MIB);
+        assert_eq!(used.roll(), sweep(72 * MIB, 40 * MIB, &[(32 * MIB, 2), (128 * MIB, 1)]));
+        assert_eq!(used.roll(), sweep(40 * MIB, 40 * MIB, &[(32 * MIB, 1), (128 * MIB, 1)]));
+        used.back(32 * MIB, 32 * MIB);
+        used.back(128 * MIB, 8 * MIB);
+        used.back(128 * MIB, 8 * MIB);
+        assert_eq!(used.roll(), sweep(40 * MIB, 0, &[(32 * MIB, 1), (128 * MIB, 1)]));
+        assert_eq!(used.roll(), Sweep::default());
+    }
+
+    #[test]
+    fn a_trim_keeps_what_was_in_use_lately_whatever_ram_is_free() {
+        let mut wanted = [0; CLASSES];
+        wanted[class(64 * MIB)] = 1;
+        wanted[class(32 * MIB)] = 1;
+        wanted[class(8 * MIB)] = 1;
+        let sizes = [32 * MIB, 64 * MIB, 8 * MIB, 32 * MIB, 16 * MIB, 8 * MIB];
+        assert_eq!(staying(&sizes, &line(wanted, 0, 0)), [true, true, true, false, false, false]);
+        let small = one_of_each(&[8 * MIB]);
+        assert_eq!(staying(&[16 * MIB, 8 * MIB, 8 * MIB], &line(small, 0, 0)), [false, true, true]);
+        assert_eq!(staying(&[128 * MIB, 192 * MIB], &line(one_of_each(&[128 * MIB]), 0, 0)), [false, true]);
+        let seen: VecDeque<_> = [sweep(32 * MIB, 0, &[(32 * MIB, 1)])].into_iter().collect();
+        assert!(trimmed(vec![32 * MIB, 8 * MIB], &trim_line(true, &seen, 16 * GIB, CAP)).is_empty());
+        assert_eq!(trimmed(vec![32 * MIB, 8 * MIB], &trim_line(false, &seen, 0, CAP)), [32 * MIB]);
+        assert_eq!(trimmed(vec![32 * MIB, 8 * MIB], &trim_line(false, &seen, 16 * GIB, CAP)), [32 * MIB, 8 * MIB]);
     }
 
     #[test]

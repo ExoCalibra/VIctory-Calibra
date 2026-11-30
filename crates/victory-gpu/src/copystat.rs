@@ -843,6 +843,12 @@ fn log_memory() {
     {
         let [textures, staging] = crate::pool::memory();
         tracing::info!("memory in blocks (VICTORY_TEXTURE_POOL=0 turns them off): {textures} MB of textures, {staging} MB of their staging buffers");
+        tracing::info!(
+            "texture memory kept: soft budget {} (VICTORY_TEXTURE_SOFT_MB), sweeps past it {}; empty texture blocks kept now at most {} (VICTORY_SPARE_BLOCKS)",
+            crate::resource::soft_budget().map_or("off".to_owned(), |b| format!("{} MB", b >> 20)),
+            crate::resource::SOFT_SWEEPS.load(Relaxed),
+            crate::pool::spares_now(),
+        );
     {
         let [copies, bytes, back, back_soon, back_bytes, kept, cut] = crate::resource::host_pressure_reclaimed();
         let [blocks, block_bytes] = crate::pool::let_go();

@@ -3859,7 +3859,7 @@ impl HostHeap {
         raws: &std::collections::HashSet<usize>,
         frame: u64,
         cutoff: u64,
-    ) -> Vec<(u32, usize, bool, bool, bool)> {
+    ) -> Vec<(u32, usize, u64, bool, bool, bool)> {
         self.kept
             .iter()
             .enumerate()
@@ -3871,21 +3871,51 @@ impl HostHeap {
                 if hint == 0 || !raws.contains(&hint) {
                     return None;
                 }
-                // (A lock to a slot: see `kept`.)
-                let raw = {
+                let i = i as u32;
+                let (raw, key) = {
+                    // (A lock to a slot: see `kept`.)
                     let r = slot.lock().unwrap_or_else(|e| e.into_inner());
-                    windows::core::Interface::as_raw(r.as_ref()?) as usize
+                    let raw = windows::core::Interface::as_raw(r.as_ref()?) as usize;
+                    if !raws.contains(&raw) {
+                        return None;
+                    }
+                    // A concurrent write may still be in progress; commit
+                    // re-checks both fields under the `made` lock (`PR #3750`).
+                    (raw, self.made.get(i)?)
                 };
-                raws.contains(&raw).then(|| {
-                    let i = i as u32;
-                    let title = i < self.count && !self.sampler;
-                    let ok = title && self.tabled_lately(i, frame);
-                    // The fifth: a title slot shaders pick by index (no
-                    // table showed it lately).
-                    (i, raw, ok, seen_since(self.tabled_stamp(i), cutoff, frame), title && !ok)
-                })
+                let title = i < self.count && !self.sampler;
+                let ok = title && tabled_out() && self.tabled_stamp(i) != 0;
+                // The sixth: a title slot shaders pick by index (never tabled).
+                Some((i, raw, key, ok, seen_since(self.tabled_stamp(i), cutoff, frame), title && !ok))
             })
             .collect()
+    }
+
+    /// Re-validates a single slot chosen by `VICTORY_SLOT_EVICT_ASIDE`
+    /// against heap identity, descriptor key, host texture pointer, and recent
+    /// table usage.
+    pub(crate) fn slot_still_evictable(
+        &self,
+        slot: &super::EvictionSlot,
+        raw: usize,
+        frame: u64,
+        cutoff: u64,
+    ) -> bool {
+        let index = slot.index;
+        let title = index < self.count && !self.sampler;
+        let stamp = self.tabled_stamp(index);
+        let ok = title && tabled_out() && stamp != 0;
+        self.id == slot.heap_id
+            && self.made.get(index) == Some(slot.key)
+            && self.raw_in(index) == Some(raw)
+            && !seen_since(stamp, cutoff, frame)
+            && if slot.indexed { title && !ok } else { ok }
+    }
+
+    fn raw_in(&self, index: u32) -> Option<usize> {
+        use windows::core::Interface;
+        let kept = self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner());
+        Some(kept.as_ref()?.as_raw() as usize)
     }
 
     /// Title slot `index`, picked by index, was put back to null by slot
@@ -3918,10 +3948,19 @@ impl HostHeap {
     /// twice (2026-11-28, `VICTORY_SAMPLED_EVICT=1`; the stacks of the second
     /// had `victory-submit` here and `victory-views-1` in `hand_out_resource`).
     /// A slot being made is in use, so it is not one to let go.
-    pub(crate) fn texture_slot_evicted(&self, index: u32) -> Option<bool> {
+    pub(crate) fn texture_slot_evicted(&self, slot: &super::EvictionSlot, raw: usize) -> Option<bool> {
+        if self.id != slot.heap_id {
+            return None;
+        }
+        let index = slot.index;
         let _made = self.made.try_lock(index)?;
-        if self.made.get(index).is_none_or(|key| key == 0) {
-            return Some(false);
+        let key = self.made.get(index).unwrap_or(0);
+        if key == 0 {
+            // `make_again` can invalidate the key while retaining the old view.
+            return (self.raw_in(index) != Some(raw)).then_some(false);
+        }
+        if key != slot.key || self.raw_in(index) != Some(raw) {
+            return None;
         }
         // (A wait of `texture_slot_gone` begun for this slot is over.)
         self.texture_slot_here(index);

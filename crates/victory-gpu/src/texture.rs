@@ -129,6 +129,22 @@ struct SpareLinear(ID3D12Resource);
 // SAFETY: a device-local buffer only lists name.
 unsafe impl Send for SpareLinear {}
 
+/// The spare detile targets, all gone: every sibling spare pool trims when
+/// the card's memory is under pressure, and this one did not — up to
+/// `LINEAR_POOL_MOST` of idle device-local bytes stayed committed while
+/// the texture queue refused uploads at the budget line. The buffers
+/// re-make on demand ([`linear_buffer`]).
+pub(crate) fn trim_spare_linear() {
+    let mut all = SPARE_LINEAR.lock().unwrap_or_else(|e| e.into_inner());
+    if all.1 == 0 {
+        return;
+    }
+    let spare = std::mem::take(&mut all.0);
+    all.1 = 0;
+    drop(all);
+    drop(spare); // The D3D12 objects go outside the lock.
+}
+
 /// A device-local buffer of `total` bytes shaders may write, in the common
 /// state, and its pool size (0: not pooled). Its contents are whatever the
 /// last texture left: the card writes every row's own bytes anew.
@@ -3454,5 +3470,25 @@ mod allocation_costs {
         // At frame 35, trust expires and hashing resumes.
         assert!(step(35, 13));
         assert_eq!(samples.get(), 8);
+    }
+
+    #[test]
+    fn the_spare_detile_pool_trims_whole() {
+        let Some(host) = crate::host::host() else {
+            return; // no host GPU
+        };
+        let Some((buffer, pooled)) = super::linear_buffer(host, 1 << 20) else {
+            return;
+        };
+        assert!(pooled != 0, "a 1 MiB detile target is pooled");
+        {
+            let mut all = super::SPARE_LINEAR.lock().unwrap_or_else(|e| e.into_inner());
+            all.1 += pooled;
+            all.0.entry(pooled).or_default().push(super::SpareLinear(buffer));
+        }
+        super::trim_spare_linear();
+        let all = super::SPARE_LINEAR.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(all.1, 0, "bytes stayed after the trim");
+        assert!(all.0.values().all(Vec::is_empty), "buffers stayed after the trim");
     }
 }
