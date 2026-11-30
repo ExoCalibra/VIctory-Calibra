@@ -19,21 +19,19 @@ On modern RTX GPUs, the host GPU spends most of the frame idle while the single-
 - **Lock-Free Buffer Refreshes & Write Watch**
   - **3-level lock-free `PageEpochs`** (`#3382`): replaces `BTreeMap` walks under `JOURNAL` with O(1) atomic page-epoch lookups (`collect_range`, `any_after`, `all_within`) and waiter-gated `ASKING` condvar wakeups.
   - **Lock-free `Shadow::copied` + 64-slot `VICTORY_RANGE_MEMO`** (`#3818`): per-page `AtomicU64` copy epochs with SeqLock `ranged` + 64-slot range memo, stopping repeated re-reads of unchanged sub-64 KiB ranges from large heap/vertex/constant buffers.
-  - **Empty-journal `copy_stale` fast exit** (`#4294`), **coalesced pending-gap watches** (`#2656`), and **`ASK_FIRST` span reuse** (avoids scanning every command list twice per submission).
-  - **`VICTORY_GUARD_FIRST`** (`#4247`): pre-guards contiguous unguarded view-memory blocks once on the submitting thread before parallel fan-out, eliminating global `guards()` mutex contention across worker threads.
-- **Card Steps, Card Copies & Relay Landing**
-  - **Batched `constant_slots_batch`** (`c2ed6561`): replaces thousands of per-slot `SHADER_HEAPS` lock acquisitions and `GetGPUVirtualAddress()` COM calls in `card_steps` with one lock per worker and one COM call.
-  - **64-stripe `Shadow::merging`** (`c2ed6561`): page-striped `RwLock` array so parallel relay landings and under-write merges do not block each other on one giant buffer lock.
-  - **Zero-churn `send::take` & `card_before`** (`#2587`): flattened `PlanBuffers` recycled via `SPARE_PLANS`, thread-local `TakeScratch` / `RecordScratch`, and zero-clone `normalized_ranges` fast path.
-  - **Relay offload** (`#3482`): moves deferred D3D12 COM drops (`bury`) off the relay landing thread onto `late_helper` and reuses `card_steps` deferred vector capacity.
-- **Command-List Translation & Fast Asset Unpacking**
-  - **Per-thread `VICTORY_SHAPE_CACHE`** (`#2804`): 1,024-entry direct-mapped cache of append-only placed-view shapes per thread, cutting `VIEW_SHAPES` `RwLock` contention across `VICTORY_THIN` translators.
-  - **Per-epoch `VICTORY_ROOT_SAME` & `VICTORY_ROOT_TAILS`**: skips redundant root SRV/CBV lookups and already-covered buffer-tail refreshes within a list epoch.
-  - **Strip-streaming branchless BCPack decoder**: faster BC1–BC7 texture decompression with exact BC7 dictionary (`f9de61c5`) and BC2/lane-termination (`b5327115`) parity fixes.
+  - **Zero-alloc refresh & submit coalescing**: in-place `join_ranges` + `pending_refresh_spans` (`#2665`), pre-joined `Flight.written` (`#3958`), cross-list contiguous `Batch::join_copy` (`#2512`), view-memory `GetWriteWatch` skip (`#2745`), empty-journal `copy_stale` fast exit (`#4294`), coalesced pending-gap watches (`#2656`), and **`VICTORY_GUARD_FIRST`** (`#4247`) reusing pre-snapshotted `ahead` spans with zero per-item locks or allocations.
+- **Card Steps, Lazy Compare, Relay Landing & Sweeps**
+  - **`VICTORY_LAZY_COMPARE_MB=64` & `VICTORY_LAZY_NARROW=1`** (`f7cc776d`): compares large heaps (e.g., 174 MB constants heap) only on recently written/swept pieces instead of whole-buffer scans on every submission, and narrows `card_steps` / `late_blocked` waits to those pieces.
+  - **Batched `constant_slots_batch`** (`c2ed6561`), **64-stripe `Shadow::merging`** (`c2ed6561`), **zero-churn `send::take` & `card_before`** (`#2587`), **batched landing notes + lock-free view bounds** (`#3480`), **deferred command-list recycling** (`#4109`), and **relay `bury()` offload** (`#3482`).
+  - **Driving streaming & memory sweeps**: single-lock `VICTORY_MAP_ONCE=1` page-mapping copies (`#3850`), skipping untouched `PageRange` spans in `land_before_remap` (`#3277`), off-thread race-safe slot eviction (`VICTORY_SLOT_EVICT_ASIDE=1`, `#3750`), soft texture budget + 512 MB VRAM reserve (`VICTORY_TEXTURE_SOFT_MB=4096`), gated at-rest sweeps (`#4226`, `VICTORY_SWEEP_PRESSED_MS=3000`), and off-thread send/detile pool trimming (`#3994`, `#2633`).
+- **Command-List Translation, Barriers & SIMD Asset Unpacking**
+  - **16-way sharded `RETIRED` + 256-item per-thread retire batching** (`#3565`): eliminates global retirement mutex contention across all `VICTORY_THIN` translator threads.
+  - **Table/Wait/Barrier elimination**: `VICTORY_TABLE_SAME=1`, `VICTORY_QUIET_WAITS=1`, `VICTORY_WAIT_SHARE=1`, `VICTORY_UAV_FOLD=1`, batched `QueueFlusher` (`#2529`), zero-alloc `Few<_, 8>` `set_targets` (`#2554`), fast `AddressHash` `ListMap` (`#2510`), `update_changed_records::<32/16>` (`#3038`), per-thread `VICTORY_SHAPE_CACHE` (`#2804`), and `VICTORY_ROOT_SAME` / `VICTORY_ROOT_TAILS`.
+  - **SIMD media & asset paths**: **Zen 4 AVX-512 BCPack** vector payload rounds (adapted from `#3798` onto exact phase-tracked BC1–BC7 decoding), **4x axis-split XOR texture detiling** (`#2543`), **AVX2 real-FFT audio DSP convolution** (`#4433`), and Series S HUD-less composite fast path (`#4282`).
 
 ### 2. Shader-Compile Stutter Reduction
 - **`WAITED` worker priority lane** (`#4255` concept): pipelines that a live frame is actively blocked on jump ahead of background `REQUESTED`/`EARLY` compiles and run at `THREAD_PRIORITY_NORMAL`.
-- **`VICTORY_PIPELINE_WAIT_ONCE_MS=500`** (`#3819`, scoped safely to non-screen draw pipelines): prevents slow cold draw pipelines from re-burning the 500 ms frame wait budget on every consecutive frame, while screen and lighting-bake passes still wait in full.
+- **`VICTORY_PIPELINE_WAIT_ONCE_MS=50`** (`#3819`, scoped safely to non-screen draw pipelines): caps cold non-screen draw waits to 50 ms once per run so newly encountered driving shaders never stall a frame for half a second, while screen and lighting-bake passes still wait in full.
 - **8C/16T worker tuning:** caps gameplay pipeline workers to `6` (`12` during offline `-Preload`) alongside `VICTORY_JOIN_PARTS=8` and `VICTORY_PASSES_HOT=1` so background compiles do not starve active rendering threads.
 
 ### 3. Visual Accuracy — Water Reflections, Hair PSO Fix & Opt-In DXR 1.1 HWRT
@@ -117,7 +115,14 @@ powershell -ExecutionPolicy Bypass -File scripts\play-foxhound.ps1 -Exe 'F:\Path
 | `VICTORY_SHAPE_CACHE` | `1` (on) | Per-thread placed-view shape cache across `VICTORY_THIN` (`0` disables) |
 | `VICTORY_ROOT_SAME` | `1` (on) | Per-epoch root SRV/CBV lookup cache (`0` disables) |
 | `VICTORY_ROOT_TAILS` | `1` (on) | Per-epoch root SRV tail-refresh deduplication (`0` disables) |
-| `VICTORY_PIPELINE_WAIT_ONCE_MS` | `500` (in launcher) | Cumulative lifetime wait cap per cold non-screen draw pipeline (`0` disables) |
+| `VICTORY_TABLE_SAME` | `1` (in launcher) | Skip identical descriptor-table rebinds within a draw stream (`0` disables) |
+| `VICTORY_QUIET_WAITS` / `VICTORY_WAIT_SHARE` | `1` (in launcher) | Skip redundant sync waits and share quiet-list wait state across `VICTORY_THIN` |
+| `VICTORY_UAV_FOLD` | `1` (in launcher) | Fold consecutive UAV barriers on the same resource (`0` disables) |
+| `VICTORY_LAZY_COMPARE_MB` / `VICTORY_LAZY_NARROW` | `64` / `1` | Incremental compare & narrowed `card_steps` waits for large card-backed heaps |
+| `VICTORY_MAP_ONCE` | `1` (in launcher) | Single-lock page-mapping copies + gathered descriptor invalidation notes |
+| `VICTORY_SLOT_EVICT_ASIDE` | `1` (in launcher) | Off-thread race-safe texture slot eviction scan (`0` runs on submit thread) |
+| `VICTORY_TEXTURE_SOFT_MB` / `VICTORY_SWEEP_PRESSED_MS` | `4096` / `3000` | Soft idle texture sweep line (never refuses uploads) and pressed-sweep interval |
+| `VICTORY_PIPELINE_WAIT_ONCE_MS` | `50` (in launcher) | Cumulative lifetime wait cap per cold non-screen draw pipeline (`0` disables) |
 | `VICTORY_PIPELINE_WORKERS` | `6` play / `12` preload | Background PSO compiler thread count |
 | `VICTORY_WAVE_FOLDED_SKIP` | Heavy shader list | Keeps light reflection shaders bit-exact while avoiding >30s NVIDIA compiles on giant shaders |
 | `VICTORY_HW_RT` | `0` (off) | Opt-in DXR 1.1 hardware ray tracing (`F1 > HARDWARE RAY TRACING`) |
@@ -139,7 +144,7 @@ powershell -ExecutionPolicy Bypass -File scripts\play-foxhound.ps1 -Exe 'F:\Path
 Built on top of the collective engineering of the VIctory ecosystem (full git history preserved):
 - **[VIctory](https://github.com/Marvisak/VIctory)** (Marvisak & contributors) — loader, HLE runtime, D3D12.X backend, and RDNA2→DXIL shader translator
 - **[foxhound](https://github.com/readmet3xt-lab/foxhound)** (readmet3xt-lab) — Series X 1440p base, Streamline DLSS/FG, ambient GI/reflection stand-ins, and async submission architecture
-- **[VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA)** (trustno1-coder & PR contributors) — NVIDIA RTX rendering/memory fixes, F1/F3 overlays, and upstream performance PRs integrated here (`#2587`, `#2656`, `#2804`, `#3382`, `#3482`, `#3706`, `#3818`, `#3819`, `#4247`, `#4255`, `#4294`, `c2ed6561`)
+- **[VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA)** (trustno1-coder & PR contributors) — NVIDIA RTX rendering/memory fixes, F1/F3 overlays, and upstream performance PRs integrated here (`#2510`, `#2512`, `#2529`, `#2543`, `#2554`, `#2587`, `#2633`, `#2656`, `#2665`, `#2745`, `#2804`, `#3038`, `#3277`, `#3382`, `#3480`, `#3482`, `#3565`, `#3706`, `#3750`, `#3798`, `#3818`, `#3819`, `#3850`, `#3958`, `#3994`, `#4109`, `#4226`, `#4247`, `#4255`, `#4282`, `#4294`, `#4433`, `c2ed6561`)
 - **[fxceless/victory-fork](https://github.com/fxceless/victory-fork)**, **[avatarmanz/VIctory-7900XTX](https://github.com/avatarmanz/VIctory-7900XTX)**, **[codec-d/cool_fox](https://github.com/codec-d/cool_fox)**, **[DexNom/VIctory](https://github.com/DexNom/VIctory)**, and **[Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD)**
 - **mimalloc** (Microsoft, MIT license) — global allocator
 
