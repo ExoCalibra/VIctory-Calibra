@@ -696,15 +696,73 @@ pub(crate) fn let_go_staging(idle_ms: u64) -> (u64, u64) {
     (went, bytes)
 }
 
+/// The keys of a table, one bit per hash of each: what every texture read
+/// asks first, without the table's lock ([`host_wrote`]). Even a `RwLock` read
+/// writes the lock's word, which all the recording threads share, twice; a
+/// `Mutex` makes them wait in turn. A clear bit says the key is not in the
+/// table; a set one that it may be, and the lock is taken then. Written only
+/// under the table's write lock: a key's bit is set once the key is in, and
+/// the words are made again from the keys left when keys go, so a key still
+/// in has its bit in the old words and the new and is never missed.
+struct KeyFilter<const WORDS: usize>([std::sync::atomic::AtomicU64; WORDS]);
+
+impl<const WORDS: usize> KeyFilter<WORDS> {
+    const fn new() -> Self {
+        KeyFilter([const { std::sync::atomic::AtomicU64::new(0) }; WORDS])
+    }
+
+    /// The word and the bit of `key`: an object's address or title memory's
+    /// (16-byte aligned or more: the low four bits say nothing).
+    fn bit(key: u64) -> (usize, u64) {
+        const { assert!(WORDS.is_power_of_two()) };
+        let bits = (WORDS * 64).trailing_zeros();
+        let h = (key >> 4).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - bits);
+        ((h >> 6) as usize, 1 << (h & 63))
+    }
+
+    /// Whether `key` may be in the table (false: it is not).
+    fn maybe(&self, key: u64) -> bool {
+        let (word, bit) = Self::bit(key);
+        self.0[word].load(std::sync::atomic::Ordering::Acquire) & bit != 0
+    }
+
+    /// `key` is in the table now.
+    fn add(&self, key: u64) {
+        let (word, bit) = Self::bit(key);
+        self.0[word].fetch_or(bit, std::sync::atomic::Ordering::Release);
+    }
+
+    /// The table holds `keys` and no others now.
+    fn only(&self, keys: impl Iterator<Item = u64>) {
+        let mut words = [0u64; WORDS];
+        for key in keys {
+            let (word, bit) = Self::bit(key);
+            words[word] |= bit;
+        }
+        for (filter, word) in self.0.iter().zip(words) {
+            filter.store(word, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
 /// Textures the host GPU wrote by a copy or resolve: their contents are on
-/// the host, not in title memory, which stays as it was.
-static HOST_WRITTEN: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
+/// the host, not in title memory, which stays as it was. [`HOST_WRITTEN_KEYS`]
+/// is asked first.
+static HOST_WRITTEN: std::sync::RwLock<Option<std::collections::HashSet<usize>>> = std::sync::RwLock::new(None);
+
+/// [`HOST_WRITTEN`]'s keys (65,536 bits for some thousands of textures:
+/// nearly every texture the host did not write is told so here).
+static HOST_WRITTEN_KEYS: KeyFilter<1024> = KeyFilter::new();
 
 /// A host copy or resolve writes `resource`.
 pub(crate) fn host_written(resource: This) {
     let new = {
-        let mut set = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
-        set.get_or_insert_with(Default::default).insert(resource as usize)
+        let mut set = HOST_WRITTEN.write().unwrap_or_else(|e| e.into_inner());
+        let new = set.get_or_insert_with(Default::default).insert(resource as usize);
+        if new {
+            HOST_WRITTEN_KEYS.add(resource as u64);
+        }
+        new
     };
     // Diagnostics (run 177): where its title memory is, for placed views
     // the title reads that memory through ([`placed_in_host_written`]).
@@ -714,7 +772,7 @@ pub(crate) fn host_written(resource: This) {
         let bytes = crate::resource::placed_bytes(&words).unwrap_or(0);
         if !at.is_null() && bytes > 0 {
             HOST_WRITTEN_AT
-                .lock()
+                .write()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(at as u64, (bytes, words[4], words[6], words[7], words[8], resource as usize));
         }
@@ -724,8 +782,8 @@ pub(crate) fn host_written(resource: This) {
 /// The title memory of textures the host copied into, by address: bytes
 /// and description words 4, 6, 7 and 8 (width, height, layers and levels,
 /// format).
-static HOST_WRITTEN_AT: Mutex<std::collections::BTreeMap<u64, (u64, u32, u32, u32, u32, usize)>> =
-    Mutex::new(std::collections::BTreeMap::new());
+static HOST_WRITTEN_AT: std::sync::RwLock<std::collections::BTreeMap<u64, (u64, u32, u32, u32, u32, usize)>> =
+    std::sync::RwLock::new(std::collections::BTreeMap::new());
 
 /// A texture the title placed at `address` (description words `desc`) was
 /// made: says so once if it lies in the memory of a texture the host
@@ -735,7 +793,7 @@ static HOST_WRITTEN_AT: Mutex<std::collections::BTreeMap<u64, (u64, u32, u32, u3
 /// them.
 pub(crate) fn placed_in_host_written(address: u64, desc: &[u32; 14]) {
     let hit = {
-        let map = HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner());
+        let map = HOST_WRITTEN_AT.read().unwrap_or_else(|e| e.into_inner());
         map.range(..=address)
             .next_back()
             .filter(|(at, d)| address < **at + d.0)
@@ -767,11 +825,12 @@ pub(crate) fn placed_in_host_written(address: u64, desc: &[u32; 14]) {
 /// ([`host_written`]): its host copy cannot be made again from title
 /// memory.
 pub(crate) fn host_wrote(resource: usize) -> bool {
-    HOST_WRITTEN
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .is_some_and(|set| set.contains(&resource))
+    HOST_WRITTEN_KEYS.maybe(resource as u64)
+        && HOST_WRITTEN
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|set| set.contains(&resource))
 }
 
 /// The title released a resource.
@@ -780,16 +839,71 @@ pub(crate) fn forget(resource: usize) {
     if let Some(map) = map.as_mut() {
         map.remove(&resource);
     }
-    let mut set = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(set) = set.as_mut() {
-        set.remove(&resource);
-    }
+    // (Each table's lock only for its own change: every texture read asks
+    // `HOST_WRITTEN`.)
+    let written = if HOST_WRITTEN_KEYS.maybe(resource as u64) {
+        let mut set = HOST_WRITTEN.write().unwrap_or_else(|e| e.into_inner());
+        let set = set.get_or_insert_with(Default::default);
+        let written = set.remove(&resource);
+        if written {
+            HOST_WRITTEN_KEYS.only(set.iter().map(|&r| r as u64));
+        }
+        written
+    } else {
+        false
+    };
     // Its memory may be given to other textures now (run 177: most of the
     // "HERO LEAD" lines were views in memory a released texture had held).
-    HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, d| d.5 != resource);
+    // (Only a texture the host wrote has an entry: [`host_written`].)
+    if written {
+        HOST_WRITTEN_AT
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, d| d.5 != resource);
+    }
     let mut through = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(through) = through.as_mut() {
         through.remove(&resource);
+    }
+}
+
+#[cfg(test)]
+mod read_tables_tests {
+    use super::*;
+
+    static ONE: Mutex<()> = Mutex::new(());
+
+    fn fake(i: usize) -> usize {
+        0x7e00_0000_0000 + i * 0x40
+    }
+
+    #[test]
+    fn host_wrote_filter_tracks_inserts_collisions_and_forget() {
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let a = fake(1);
+        let twin = (2..200_000)
+            .map(fake)
+            .find(|&v| KeyFilter::<1024>::bit(v as u64) == KeyFilter::<1024>::bit(a as u64))
+            .expect("colliding key");
+        let b = fake(3);
+        assert!(!host_wrote(a));
+        assert!(!host_wrote(twin));
+        {
+            let mut set = HOST_WRITTEN.write().unwrap_or_else(|e| e.into_inner());
+            let set = set.get_or_insert_with(Default::default);
+            assert!(set.insert(a));
+            HOST_WRITTEN_KEYS.add(a as u64);
+            assert!(set.insert(twin));
+            HOST_WRITTEN_KEYS.add(twin as u64);
+        }
+        assert!(host_wrote(a));
+        assert!(host_wrote(twin));
+        assert!(!host_wrote(b));
+        forget(a);
+        assert!(!host_wrote(a));
+        assert!(host_wrote(twin), "colliding key stays visible after removing its twin");
+        forget(twin);
+        assert!(!host_wrote(twin));
     }
 }
 
@@ -904,11 +1018,7 @@ thread_local! {
 
 pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     let first = if crate::resource::held_only() { first } else { 0 };
-    let host_written = HOST_WRITTEN
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .is_some_and(|set| set.contains(&(resource as usize)));
+    let host_written = host_wrote(resource as usize);
     // shortcut: a texture the host copied into keeps the host's contents
     // even if the title later writes its memory too.
     if host_written {
@@ -1140,7 +1250,7 @@ pub(crate) struct PreludeUpload {
 
 /// Whether a host copy or resolve has written the title's texture `resource`.
 fn is_host_written(resource: usize) -> bool {
-    HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|set| set.contains(&resource))
+    host_wrote(resource)
 }
 
 /// `VICTORY_PRELUDE_RECHECK=0`: a prelude upload is not checked again at
@@ -1823,8 +1933,8 @@ impl Staging {
         if alone && !exact && last.hash.is_some() {
             return 0;
         }
-        if !alone && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, false)) {
-            if !exact && last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked) {
+        if !alone && let Some((now, changed)) = waited(1, || crate::watch::writes_since(start, start + size, false, last.asked)) {
+            if !exact && last.asked != 0 && !changed {
                 return 0;
             }
             last.asked = now;
@@ -1853,10 +1963,10 @@ impl Staging {
         let mut blind = false;
         if !alone
             && *GUARD.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_GUARD").is_none_or(|v| v != "0"))
-            && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, true))
+            && let Some((now, changed)) = waited(1, || crate::watch::writes_since(start, start + size, true, last.asked))
         {
             const HASH_EVERY: u64 = 8;
-            let unwritten = last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked);
+            let unwritten = last.asked != 0 && !changed;
             last.asked = now;
             let frame = crate::frame::current();
             let turn = frame

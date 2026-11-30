@@ -45,10 +45,12 @@ pub(crate) struct Host {
     /// The last value signalled on `fence`, behind the submission lock.
     submitted: Mutex<u64>,
     event: HANDLE,
-    rtvs: ID3D12DescriptorHeap,
+    _rtvs: ID3D12DescriptorHeap,
+    rtv_start: usize,
     rtv_size: u32,
-    /// A ring of depth views, used as `rtvs`.
-    dsvs: ID3D12DescriptorHeap,
+    /// A ring of depth views, used as `_rtvs`.
+    _dsvs: ID3D12DescriptorHeap,
+    dsv_start: usize,
     dsv_size: u32,
     next_dsv: AtomicU32,
     /// With `VICTORY_D3D12_DEBUG` set (diagnostics builds): the debug
@@ -1310,6 +1312,8 @@ fn create() -> anyhow::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
+        let rtv_start = rtvs.GetCPUDescriptorHandleForHeapStart().ptr;
+        let dsv_start = dsvs.GetCPUDescriptorHandleForHeapStart().ptr;
         tracing::info!("host D3D12 device ready");
         crate::upload::reserve_early();
         Ok(Host {
@@ -1318,9 +1322,11 @@ fn create() -> anyhow::Result<Host> {
             fence,
             submitted: Mutex::new(0),
             event,
-            rtvs,
+            _rtvs: rtvs,
+            rtv_start,
             rtv_size,
-            dsvs,
+            _dsvs: dsvs,
+            dsv_start,
             dsv_size,
             next_dsv: AtomicU32::new(0),
             messages,
@@ -1659,6 +1665,9 @@ pub(crate) struct HostList {
     /// What the list does with depth textures that have a colour twin, by
     /// twin ([`TwinUse`]).
     twins: Mutex<std::collections::HashMap<usize, TwinUse>>,
+    /// Set once `twins` is non-empty so `twins_written` skips locking on
+    /// lists with no depth twins.
+    has_twins: std::sync::atomic::AtomicBool,
     /// Set once `deferred.prelude_uploads` is non-empty so `prelude_uploads`
     /// skips locking `deferred` on lists with none.
     has_prelude_uploads: std::sync::atomic::AtomicBool,
@@ -3455,6 +3464,33 @@ impl Deferred {
         self.gpu_written.clear();
         self.filled.clear();
     }
+
+    /// Clears all recorded entries while preserving heap allocations for reuse.
+    fn clear(&mut self) {
+        give_chunks(std::mem::take(&mut self.plane_uploads));
+        give_uploads(std::mem::take(&mut self.pooled));
+        ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
+        ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
+        self.copies.clear();
+        self.uploads.clear();
+        self.prelude_uploads.clear();
+        self.detiles.clear();
+        self.upload_bytes = 0;
+        self.kept.clear();
+        self.bound.clear();
+        self.refreshed.clear();
+        self.gpu_written.clear();
+        self.filled.clear();
+        self.textures.clear();
+        self.writes.clear();
+        self.backs.clear();
+        self.back_wanted.clear();
+        self.texture_backs.clear();
+        self.budget_zeroed = false;
+        self.indirect_readable = 0;
+        self.placed_written.clear();
+        self.placed_cbv = None;
+    }
 }
 
 impl Drop for Deferred {
@@ -5234,12 +5270,47 @@ pub(crate) fn walls_trace() -> bool {
 /// without it, so the title read a buffer nobody wrote, as before read-backs
 /// were made (the exposure metering's two small float targets, every frame).
 fn read_backs(list: &HostList) {
+    let deferred = list.deferred();
     // Textures shaders wrote that the title reads on the CPU
     // ([`crate::texback`]).
-    for back in &list.deferred().texture_backs {
-        crate::texback::land(back);
+    let tex_backs = &deferred.texture_backs;
+    for (idx, back) in tex_backs.iter().enumerate() {
+        let range = back.range();
+        if !tex_backs[idx + 1..].iter().any(|later| later.range() == range) {
+            crate::texback::land(back);
+        }
     }
-    for (buffer, at, [row, rows, pitch]) in &list.deferred().backs {
+    read_linear_backs(&deferred.backs);
+}
+
+/// Runs [`read_backs`] across `order` in a flight, skipping any texture
+/// read-back whose `(at, end)` title allocation is overwritten by a later
+/// texture read-back in the same flight before any fence signal or write.
+fn read_backs_flight(lists: &[crate::list::Detached], order: &[usize]) {
+    for (pos, &i) in order.iter().enumerate() {
+        let deferred = lists[i].host().deferred();
+        let tex_backs = &deferred.texture_backs;
+        for (idx, back) in tex_backs.iter().enumerate() {
+            let range = back.range();
+            let overwritten_later = tex_backs[idx + 1..].iter().any(|later| later.range() == range)
+                || order[pos + 1..].iter().any(|&j| {
+                    lists[j]
+                        .host()
+                        .deferred()
+                        .texture_backs
+                        .iter()
+                        .any(|later| later.range() == range)
+                });
+            if !overwritten_later {
+                crate::texback::land(back);
+            }
+        }
+        read_linear_backs(&deferred.backs);
+    }
+}
+
+fn read_linear_backs(backs: &[(ID3D12Resource, usize, [usize; 3])]) {
+    for (buffer, at, [row, rows, pitch]) in backs {
         let mut data = std::ptr::null_mut();
         // SAFETY: a read-back buffer of ours, written by the list that has
         // run; the title's destination holds every row (checked when the
@@ -5489,6 +5560,7 @@ impl Host {
                 scratch: Mutex::default(),
                 states: Mutex::default(),
                 twins: Mutex::default(),
+                has_twins: std::sync::atomic::AtomicBool::new(false),
                 has_prelude_uploads: std::sync::atomic::AtomicBool::new(false),
                 prelude,
                 pipelines,
@@ -6372,9 +6444,7 @@ impl Host {
             telling = match item {
                 Late::Run(mut flight) => {
                     last = flight.number;
-                    for &i in &flight.order {
-                        read_backs(flight.lists[i].host());
-                    }
+                    read_backs_flight(&flight.lists, &flight.order);
                     if let Some(card) = flight.card {
                         self.card_done(card);
                     }
@@ -6865,11 +6935,12 @@ impl Host {
                 match item {
                     Late::Run(mut flight) => {
                         last = flight.number;
-                        for &i in &flight.order {
-                            read_backs(flight.lists[i].host());
-                        }
+                        read_backs_flight(&flight.lists, &flight.order);
                         if let Some(card) = flight.card {
                             self.card_done(card);
+                        }
+                        if let Some(own) = flight.own {
+                            own.landed();
                         }
                         for detached in &mut flight.lists {
                             detached.release_tables();
@@ -7643,8 +7714,9 @@ impl Host {
         // SAFETY: a slot of our heap and a live resource, or none with a
         // description (a typed null view).
         unsafe {
-            let mut handle = self.rtvs.GetCPUDescriptorHandleForHeapStart();
-            handle.ptr += (slot * self.rtv_size) as usize;
+            let handle = D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: self.rtv_start + (slot * self.rtv_size) as usize,
+            };
             self.device
                 .CreateRenderTargetView(resource, desc.map(|d| d as *const _), handle);
             handle
@@ -7660,8 +7732,9 @@ impl Host {
         let slot = self.next_dsv.fetch_add(1, Ordering::Relaxed) % RTV_RING;
         // SAFETY: a slot of our heap and a live resource.
         unsafe {
-            let mut handle = self.dsvs.GetCPUDescriptorHandleForHeapStart();
-            handle.ptr += (slot * self.dsv_size) as usize;
+            let handle = D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: self.dsv_start + (slot * self.dsv_size) as usize,
+            };
             self.device
                 .CreateDepthStencilView(resource, desc.map(|d| d as *const _), handle);
             handle
@@ -7951,13 +8024,14 @@ impl HostList {
         self.upscale.store(0, Ordering::Relaxed);
         self.hudless.store(0, Ordering::Relaxed);
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        *self.deferred() = Deferred::default();
+        self.deferred().clear();
         {
             let mut book = self.states.lock().unwrap_or_else(|e| e.into_inner());
             book.map.clear();
             book.aliases.clear();
         }
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.has_twins.store(false, Ordering::Relaxed);
         self.has_prelude_uploads.store(false, Ordering::Relaxed);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         #[cfg(feature = "diagnostics")]
@@ -8356,6 +8430,7 @@ impl HostList {
             return false;
         };
         let side = usize::from(colour);
+        self.has_twins.store(true, Ordering::Relaxed);
         let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
         let u = twins
             .entry(std::sync::Arc::as_ptr(&twin) as usize)
@@ -8517,6 +8592,9 @@ impl HostList {
     /// Publish depth-plane changes before a later command in this list reads them.
     /// Returns true when the depth pass changed the list's bindings.
     pub(crate) fn twins_written(&self) -> bool {
+        if !self.has_twins.load(Ordering::Relaxed) {
+            return false;
+        }
         let mut depth_planes = false;
         {
             let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
@@ -9469,8 +9547,7 @@ impl HostList {
                     {
                         copies += 1;
                     }
-                    batch.fill();
-                    batch.title_written();
+                    batch.title_written_at(dst, len);
                     // Into a heap's records: the rounds asked for earlier
                     // did not see it (`crate::heap_marks`).
                     if crate::heap_marks::on() && crate::descriptor::in_shader_heap(dst, len) {
@@ -9508,9 +9585,10 @@ impl HostList {
                         crate::heap_marks::prep_wrote();
                     }
                     let free = !touches(air, p.src, p.src + p.len) && !touches(air, p.dst, p.dst + p.len);
-                    batch.fill();
                     if free {
-                        batch.title_written();
+                        batch.title_written_at(p.dst, p.len);
+                    } else {
+                        batch.fill();
                     }
                     if let Some(bytes) = p.prepare(free) {
                         batch.placed.push((p.shadow.clone(), p.dst, bytes));
@@ -9570,7 +9648,7 @@ impl HostList {
                     continue;
                 }
                 Step::Texture(staging) => {
-                    if batch.texture_due(staging) {
+                    if batch.texture_due_at(staging, staging.memory()) {
                         batch.due.push(staging.clone());
                         if !wide_textures() {
                             batch.refresh_textures();
@@ -9884,8 +9962,8 @@ struct Batch {
     /// comparisons a frame.
     index: ByCopy<usize>,
     /// Staging buffers (by address) refreshed since the last title write,
-    /// or due to be.
-    textures: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
+    /// or due to be, mapped to their `(start, end)` span in title memory.
+    textures: ByCopy<(usize, usize)>,
     /// Those due ([`Batch::refresh_textures`]).
     due: Vec<std::sync::Arc<crate::texture::Staging>>,
     /// What copies at their place in the submission's lists put into title
@@ -10332,17 +10410,62 @@ impl Batch {
 
     /// Whether `staging` is still to be refreshed in this submission (and
     /// notes it refreshed).
+    #[cfg_attr(not(test), allow(dead_code))]
     fn texture_due<T>(&mut self, staging: &std::sync::Arc<T>) -> bool {
-        self.textures.insert(std::sync::Arc::as_ptr(staging) as *const () as usize)
+        self.texture_due_at(staging, (0, usize::MAX))
     }
 
-    /// Before a step that writes title memory: pending refreshes are done
-    /// first, and textures are checked again after it.
+    /// Whether `staging` reading `(at, len)` of title memory is still to be
+    /// refreshed in this submission (and notes its title-memory span refreshed).
+    fn texture_due_at<T>(&mut self, staging: &std::sync::Arc<T>, (at, len): (usize, usize)) -> bool {
+        self.textures
+            .insert(
+                std::sync::Arc::as_ptr(staging) as *const () as usize,
+                (at, at.saturating_add(len)),
+            )
+            .is_none()
+    }
+
+    /// Before a step that writes title memory anywhere: pending refreshes are
+    /// done first, and textures are checked again after it.
     fn title_written(&mut self) {
         self.flush();
         self.ahead.clear();
         self.last_ahead = (0, 0, 0);
         self.textures.clear();
+    }
+
+    /// Before a step that writes title memory in `[dst, dst + len)`: only
+    /// pending fills, due textures, or buffer refreshes that read
+    /// `[dst, dst + len)` need to flush beforehand, and only `ahead` or
+    /// `textures` spans overlapping `[dst, dst + len)` are invalidated.
+    fn title_written_at(&mut self, dst: usize, len: usize) {
+        let end = dst.saturating_add(len);
+        if self
+            .fills
+            .iter()
+            .any(|&(_, src, f_len)| src < end && dst < src.saturating_add(f_len))
+        {
+            self.fill();
+        }
+        if self.due.iter().any(|staging| {
+            let (at, bytes) = staging.memory();
+            at < end && dst < at.saturating_add(bytes)
+        }) {
+            self.refresh_textures();
+        }
+        let touches_refresh = self
+            .refreshes
+            .iter()
+            .any(|&(_, from, to)| from < end && dst < to);
+        if touches_refresh {
+            self.flush();
+        }
+        self.ahead.retain(|_, &mut (from, to)| to <= dst || end <= from);
+        if self.last_ahead.0 != 0 && self.last_ahead.1 < end && dst < self.last_ahead.2 {
+            self.last_ahead = (0, 0, 0);
+        }
+        self.textures.retain(|_, &mut (from, to)| to <= dst || end <= from);
     }
 
     /// Before the steps of `runs` ([`refresh_front`]), a new part of the
@@ -10366,7 +10489,7 @@ impl Batch {
                     }
                     Step::GpuWrite(shadow, ..) => self.touches.push(Touch::Write(std::sync::Arc::as_ptr(shadow) as usize)),
                     Step::Texture(staging) if wide_textures() => {
-                        if self.texture_due(staging) {
+                        if self.texture_due_at(staging, staging.memory()) {
                             due.push(staging.clone());
                         }
                     }
@@ -13541,6 +13664,22 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert!(!batch.texture_due(&a));
         assert!(!batch.texture_due(&a.clone()));
         assert!(!batch.texture_due(&b));
+    }
+
+    #[test]
+    fn title_writes_at_range_only_invalidate_overlapping_textures() {
+        let mut batch = Batch::default();
+        let (a, b) = (Arc::new(1u32), Arc::new(2u32));
+        assert!(batch.texture_due_at(&a, (0x1000, 0x1000)));
+        assert!(batch.texture_due_at(&b, (0x4000, 0x1000)));
+        // An unrelated buffer copy does not invalidate either texture.
+        batch.title_written_at(0x2000, 0x100);
+        assert!(!batch.texture_due_at(&a, (0x1000, 0x1000)));
+        assert!(!batch.texture_due_at(&b, (0x4000, 0x1000)));
+        // A copy overlapping `a` makes only `a` due again.
+        batch.title_written_at(0x1800, 0x100);
+        assert!(batch.texture_due_at(&a, (0x1000, 0x1000)));
+        assert!(!batch.texture_due_at(&b, (0x4000, 0x1000)));
     }
 
     #[test]

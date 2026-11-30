@@ -146,6 +146,20 @@ fn writeback() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SEND_WB").is_some_and(|v| v == "1"))
 }
 
+/// The size a submission's memory is made at, for `size` bytes with `kept`
+/// bytes kept as spares. By doubles, so that the next of about this size
+/// finds it: what submissions send differs from frame to frame. One past what
+/// is kept ([`kept`]) is never kept, so it is made at its own size (in 64 KiB
+/// steps) instead of doubling 2+ GiB world-load sends into a 4 GiB refusal.
+fn made_size(size: u64, kept: u64) -> u64 {
+    let size = size.max(8 << 20);
+    if size.next_power_of_two() > kept {
+        size.next_multiple_of(64 << 10)
+    } else {
+        size.next_power_of_two()
+    }
+}
+
 fn memory(host: &Host, size: u64) -> Option<Memory> {
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
@@ -154,9 +168,7 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
             return Some(spare.swap_remove(i));
         }
     }
-    // By doubles, so that the next of about this size finds it: what
-    // submissions send differs from frame to frame.
-    let size = size.max(8 << 20).next_power_of_two();
+    let size = made_size(size, kept());
     let mapped = if on_card() { host.mapped_card_buffer(size, false) } else { None };
     let (buffer, data) = match mapped {
         Some(made) => made,
@@ -211,6 +223,17 @@ const RUNS_AT_A_TIME: usize = 4096;
 const COPY_TASK_BYTES: usize = 128 << 10;
 /// Minimum total long-run copy bytes to parallelize when there is no scatter work.
 const PARALLEL_COPY_MIN_BYTES: u64 = 256 << 10;
+/// Minimum number of long runs to parallelize even when each is small.
+const PARALLEL_COPY_MIN_RUNS: usize = 64;
+/// Minimum bytes for the many-small-runs path to create at least two tasks.
+const PARALLEL_COPY_SMALL_BYTES: u64 = COPY_TASK_BYTES as u64 + 1;
+
+fn parallel_copy_work(moves: usize, total_run_bytes: u64, scatter: bool) -> bool {
+    moves > 0
+        && (scatter
+            || total_run_bytes >= PARALLEL_COPY_MIN_BYTES
+            || (moves >= PARALLEL_COPY_MIN_RUNS && total_run_bytes >= PARALLEL_COPY_SMALL_BYTES))
+}
 
 /// Slices large copy runs into [`COPY_TASK_BYTES`] pieces and packs smaller runs
 /// into contiguous task ranges `(piece_start, piece_end)` of ~[`COPY_TASK_BYTES`]
@@ -332,7 +355,7 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow:
             }
         }
     };
-    let parallelize_copies = !moves.is_empty() && (!work.is_empty() || total_run_bytes >= PARALLEL_COPY_MIN_BYTES);
+    let parallelize_copies = parallel_copy_work(moves.len(), total_run_bytes, !work.is_empty());
     if parallelize_copies {
         let (copy_pieces, copy_tasks) = pack_copy_tasks(&moves);
         let n_scatter = work.len();
@@ -458,7 +481,32 @@ impl Own {
 
 #[cfg(test)]
 mod tests {
-    use super::{COPY_TASK_BYTES, pack_copy_tasks};
+    use super::{
+        COPY_TASK_BYTES, PARALLEL_COPY_MIN_BYTES, PARALLEL_COPY_MIN_RUNS, PARALLEL_COPY_SMALL_BYTES,
+        made_size, pack_copy_tasks, parallel_copy_work,
+    };
+
+    #[test]
+    fn a_send_past_what_is_kept_is_made_at_its_own_size() {
+        const MB: u64 = 1 << 20;
+        let kept = 768 * MB;
+        assert_eq!(made_size(1, kept), 8 * MB);
+        assert_eq!(made_size(100 * MB, kept), 128 * MB);
+        assert_eq!(made_size(512 * MB, kept), 512 * MB);
+        assert_eq!(made_size(600 * MB + 1, kept), 600 * MB + (64 << 10));
+        assert_eq!(made_size(2150 * MB, kept), 2150 * MB);
+        assert!(made_size((2 << 30) + 1, kept) < 4 << 30);
+        assert_eq!(made_size(200 * MB, 128 * MB), 200 * MB);
+    }
+
+    #[test]
+    fn parallel_copy_threshold_requires_multiple_tasks() {
+        assert!(!parallel_copy_work(PARALLEL_COPY_MIN_RUNS, COPY_TASK_BYTES as u64, false));
+        assert!(parallel_copy_work(PARALLEL_COPY_MIN_RUNS, PARALLEL_COPY_SMALL_BYTES, false));
+        assert!(!parallel_copy_work(PARALLEL_COPY_MIN_RUNS - 1, PARALLEL_COPY_SMALL_BYTES, false));
+        assert!(parallel_copy_work(1, PARALLEL_COPY_MIN_BYTES, false));
+        assert!(parallel_copy_work(1, 0, true));
+    }
 
     #[test]
     fn pack_copy_tasks_splits_large_and_groups_small() {

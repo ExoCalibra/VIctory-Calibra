@@ -104,9 +104,9 @@ $settings = @{
     VICTORY_TEXTURE_STAGE_MS = '12'; VICTORY_LEVELS_ON_DEMAND = '0'; VICTORY_TEXTURE_ROOM_PERCENT = '76'
     VICTORY_PRELUDE_UPLOADS = '1'; VICTORY_SHOW_NEW_LATER = '1'; VICTORY_POOL_SMALL = '1'; VICTORY_TABLED_REREAD = '1'
     VICTORY_QUEUE_HOST_TEXTURES = '0'
-    # Descriptor heaps' records (8-page batches = -5 ms vs SYNC_FINE=1; 262K dynamic slots = 737,856 title bindless slots)
+    # Descriptor heaps' records (8-page batches = -5 ms vs SYNC_FINE=1; 393K dynamic slots stops area-streaming draw drops)
     VICTORY_HEAP_SYNC_FIRST = '1'; VICTORY_SYNC_IN_PLACE = '1'; VICTORY_SPANS_QUICK = '1'; VICTORY_SYNC_FINE = '0'
-    VICTORY_HEAP_SYNC_AT_SUBMIT = '1'; VICTORY_DYNAMIC_SLOTS = '262144'
+    VICTORY_HEAP_SYNC_AT_SUBMIT = '1'; VICTORY_DYNAMIC_SLOTS = '393216'
     # Light without the title's ray tracing, plus diffuse probe seam smoothing (#2138) and dead BVH pass skipping
     VICTORY_AMBIENT = '0.8'; VICTORY_AMBIENT_AIR = '1.5'; VICTORY_AMBIENT_SPECULAR = '1'; VICTORY_AMBIENT_PROBE_EDGES = '1'
     VICTORY_RT_SKIP_DEAD = '1'; VICTORY_RT_SKIP_GATHER_COPY = '1'

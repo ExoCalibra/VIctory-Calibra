@@ -183,6 +183,11 @@ pub(crate) struct HostHeap {
     /// waited for most (5.6 % of their time, profile waits-1: each descriptor
     /// made for a draw takes it, and lets go of what the slot held under it).
     kept: Box<[Mutex<Option<ID3D12Resource>>]>,
+    /// Each slot's resource as a raw pointer (0: none), written under the
+    /// slot's lock with it: [`HostHeap::keep_ref`] finds a slot made again
+    /// with what it holds without taking the lock, and [`HostHeap::slots_showing`]
+    /// skips empty/non-matching slots lock-free.
+    kept_raw: Box<[std::sync::atomic::AtomicUsize]>,
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
     next: Mutex<(u32, super::taken::Taken)>,
@@ -220,8 +225,19 @@ pub(crate) struct HostHeap {
     /// table; one a shader picks by a computed index is brought up to date
     /// from here ([`HostHeap::texture_slots_due`]).
     textures: Mutex<TextureQueue>,
+    /// Deferred `WRITE` queue ops buffered off the `textures` lock and drained
+    /// by the next [`HostHeap::queue`] acquisition ([`queue_pending`]).
+    pending_ops: Mutex<Vec<QueueOp>>,
+    /// Count of ops currently waiting in `pending_ops`, read lock-free to skip
+    /// empty drains and detect undrained writes in [`HostHeap::texture_news`].
+    pending_count: std::sync::atomic::AtomicUsize,
     /// What `textures` holds, read without its lock ([`QueueMarks`]).
     marks: std::sync::Arc<QueueMarks>,
+    /// Per-slot `(seq << 2) | (pending << 1) | keeps` generation bumped on
+    /// every `TextureQueue` state change so deferred ops drop superseded work,
+    /// report pending presence via [`HostHeap::effective_queued`], and stay
+    /// linearizable with lock-free `marks` skips.
+    slot_state: Box<[std::sync::atomic::AtomicU32]>,
     /// Capacity hints for [`Due`] (`again`, `fresh`, `checked`), pre-allocated
     /// before taking `textures`'s lock so steady-state passes avoid reallocs
     /// inside the critical section.
@@ -1302,6 +1318,9 @@ pub(crate) struct TextureQueue {
     /// What the queue holds, for reading without the lock (the host heap
     /// keeps the same; none in tests made without a heap).
     marks: std::sync::Arc<QueueMarks>,
+    /// Reused scratch buffer swapped with `HostHeap::pending_ops` during drain
+    /// so ops apply outside the inbox lock without per-drain heap allocation.
+    drain_buf: Vec<QueueOp>,
 }
 
 impl TextureQueue {
@@ -1362,13 +1381,18 @@ impl TextureQueue {
     /// the host slot from a view the queue may hold already, which then
     /// stays as it is.
     fn written(&mut self, index: u32, frame: u64, due: u64, seen: bool) {
+        let _ = self.written_returning(index, frame, due, seen);
+    }
+
+    fn written_returning(&mut self, index: u32, frame: u64, due: u64, seen: bool) -> Option<u64> {
         if seen && self.by_slot.contains_key(&index) {
-            return;
+            return None;
         }
         self.writes += 1;
         let write = self.writes;
         self.marks.note_write(write);
         self.put(index, Entry { due, written: frame, write, index, looks: 0, flags: 0 });
+        Some(write)
     }
 
     fn remove(&mut self, index: u32) {
@@ -1603,8 +1627,15 @@ impl TextureQueue {
 
     /// Slot `index` is up to date: out of the queue until written again.
     fn done(&mut self, index: u32, write: u64) {
+        let _ = self.done_if(index, write);
+    }
+
+    fn done_if(&mut self, index: u32, write: u64) -> bool {
         if self.same_pos(index, write).is_some() {
             self.take_out(index);
+            true
+        } else {
+            false
         }
     }
 
@@ -1780,14 +1811,32 @@ impl TextureQueue {
     }
 }
 
+/// Whether `TextureQueue` `WRITE` updates go through the per-heap deferred
+/// inbox (`HostHeap::pending_ops`), drained on the next `TextureQueue` lock
+/// acquisition (`VICTORY_QUEUE_PENDING=0`: flush directly under `textures`).
+fn queue_pending() -> bool {
+    crate::toggled!("VICTORY_QUEUE_PENDING")
+}
+
+/// Low bit of `HostHeap::slot_state`: whether the latest write wants the slot
+/// in `TextureQueue`.
+const STATE_KEEPS: u32 = 1 << 0;
+/// Second bit of `HostHeap::slot_state`: whether a deferred op for this slot
+/// has not yet applied to `TextureQueue`.
+const STATE_PENDING: u32 = 1 << 1;
+const PENDING_SOFT_LIMIT: usize = 4096;
+const PENDING_HARD_LIMIT: usize = 32768;
+const DRAIN_BUF_MAX_CAP: usize = 8192;
+
 /// Deferred [`TextureQueue`] update buffered by [`QueueBatch`] to amortize
 /// `WRITE` lock acquisitions across bulk descriptor mirroring loops.
 #[derive(Clone, Copy, Debug)]
 enum QueueOp {
-    Write { index: u32, frame: u64, due: u64, seen: bool },
-    /// Conditional removal guarded by the `write` number observed under the
-    /// slot's [`Made`] lock so a concurrent newer write is never clobbered.
-    RemoveIf { index: u32, write: u64 },
+    Write { index: u32, state: u32, frame: u64, due: u64, seen: bool },
+    /// Conditional removal guarded by the `write` number and per-slot `state`
+    /// observed under the slot's [`Made`] lock so a concurrent newer write is
+    /// never clobbered.
+    RemoveIf { index: u32, state: u32, write: u64, frame: u64 },
 }
 
 impl QueueOp {
@@ -1798,68 +1847,118 @@ impl QueueOp {
     }
 }
 
+/// Applies deferred [`QueueOp`]s into `textures`, using per-slot `slot_state`
+/// CAS (`SeqCst`) to clear [`STATE_PENDING`] and roll back races against
+/// lock-free `QueueMarks` skips.
+fn apply_queue_ops(ops: &[QueueOp], textures: &mut TextureQueue, slot_state: &[std::sync::atomic::AtomicU32]) {
+    use std::sync::atomic::Ordering::{Acquire, SeqCst};
+    for &op in ops {
+        let atom = slot_state.get(op.index() as usize);
+        match op {
+            QueueOp::Write { index, state, frame, due, seen } => {
+                if atom.is_some_and(|a| a.load(Acquire) != state) {
+                    continue;
+                }
+                let written = textures.written_returning(index, frame, due, seen);
+                if let Some(a) = atom
+                    && let Err(after) = a.compare_exchange(state, state & !STATE_PENDING, SeqCst, Acquire)
+                    && let Some(write) = written
+                    && after & STATE_KEEPS == 0
+                {
+                    textures.done(index, write);
+                }
+            }
+            QueueOp::RemoveIf { index, state, write, frame } => {
+                if atom.is_some_and(|a| a.load(Acquire) != state) {
+                    continue;
+                }
+                let removed = textures.done_if(index, write);
+                if let Some(a) = atom
+                    && let Err(after) = a.compare_exchange(state, state & !STATE_PENDING, SeqCst, Acquire)
+                    && removed
+                    && after & STATE_KEEPS != 0
+                {
+                    textures.written(index, frame, 0, false);
+                }
+            }
+        }
+    }
+}
+
 /// Per-loop buffer of [`TextureQueue`] `WRITE` operations flushed under a
 /// single lock acquisition once [`QueueBatch::LIMIT`] ops accumulate or when
 /// flushed explicitly (prefer [`QueueFlusher`] so early returns always flush).
-#[derive(Default)]
 pub(crate) struct QueueBatch {
-    ops: Vec<QueueOp>,
+    ops: [QueueOp; Self::LIMIT],
+    len: usize,
     /// 64-bit bloom filter of `1u64 << (index & 63)` for buffered ops: zero
     /// false positives for sequential ranges up to [`Self::LIMIT`].
     seen_bits: u64,
 }
 
-/// The batch size for [QueueBatch]: ops accumulated before the texture
-/// queue's lock is taken. `VICTORY_QUEUE_BATCH_MAX=N` (1-4096; default 64)
-/// raises it to reduce lock acquisitions in descriptor-mirror loops.
-fn queue_batch_max() -> usize {
-    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *N.get_or_init(|| {
-        std::env::var("VICTORY_QUEUE_BATCH_MAX")
-            .ok()
-            .and_then(|s| s.trim().parse::<usize>().ok())
-            .filter(|n| (1..=4096).contains(n))
-            .unwrap_or(64)
-    })
+impl Default for QueueBatch {
+    fn default() -> Self {
+        QueueBatch {
+            ops: [Self::EMPTY; Self::LIMIT],
+            len: 0,
+            seen_bits: 0,
+        }
+    }
 }
 
 impl QueueBatch {
-    #[allow(dead_code)] // referenced in test comments; flush trigger uses queue_batch_max()
     const LIMIT: usize = 64;
+    const EMPTY: QueueOp = QueueOp::Write { index: 0, state: 0, frame: 0, due: 0, seen: false };
+
+    fn as_slice(&self) -> &[QueueOp] {
+        &self.ops[..self.len]
+    }
+
+    fn clear(&mut self) {
+        self.len = 0;
+        self.seen_bits = 0;
+    }
+
+    #[cfg(test)]
+    fn push_raw(&mut self, op: QueueOp) {
+        debug_assert!(self.len < Self::LIMIT);
+        self.seen_bits |= 1u64 << (op.index() & 63);
+        self.ops[self.len] = op;
+        self.len += 1;
+    }
 
     fn has_slot(&self, index: u32) -> bool {
         let bit = 1u64 << (index & 63);
-        self.seen_bits & bit != 0 && self.ops.iter().any(|op| op.index() == index)
+        self.seen_bits & bit != 0 && self.as_slice().iter().any(|op| op.index() == index)
     }
 
     fn push(&mut self, host: &HostHeap, op: QueueOp) {
         self.seen_bits |= 1u64 << (op.index() & 63);
-        self.ops.push(op);
-        if self.ops.len() >= queue_batch_max() {
+        self.ops[self.len] = op;
+        self.len += 1;
+        if self.len >= Self::LIMIT {
             self.flush(host);
         }
     }
 
-    fn apply(&mut self, textures: &mut TextureQueue) {
-        self.seen_bits = 0;
-        for op in self.ops.drain(..) {
-            match op {
-                QueueOp::Write { index, frame, due, seen } => {
-                    textures.written(index, frame, due, seen);
-                }
-                QueueOp::RemoveIf { index, write } => {
-                    textures.done(index, write);
-                }
-            }
-        }
+    #[cfg(test)]
+    fn apply(&mut self, textures: &mut TextureQueue, slot_state: &[std::sync::atomic::AtomicU32]) {
+        apply_queue_ops(self.as_slice(), textures, slot_state);
+        self.clear();
     }
 
     pub(crate) fn flush(&mut self, host: &HostHeap) {
-        if self.ops.is_empty() {
+        if self.len == 0 {
+            return;
+        }
+        if queue_pending() {
+            host.enqueue_pending(self.as_slice());
+            self.clear();
             return;
         }
         let mut textures = host.queue(super::queue_site::WRITE);
-        self.apply(&mut textures);
+        apply_queue_ops(self.as_slice(), &mut textures, &host.slot_state);
+        self.clear();
     }
 }
 
@@ -1871,7 +1970,7 @@ pub(crate) struct QueueFlusher<'a> {
 }
 
 impl<'a> QueueFlusher<'a> {
-    pub(crate) fn new_unpublished(host: &'a mut HostHeap) -> Self {
+    pub(crate) fn new(host: &'a HostHeap) -> Self {
         QueueFlusher { host, batch: QueueBatch::default() }
     }
 
@@ -2337,6 +2436,10 @@ pub(crate) const DYNAMIC: u32 = 1 << 18;
 /// `null - extra` can never underflow.
 const PORTABLE_DYNAMIC_CAP: u32 = DYNAMIC << 1;
 
+/// The dynamic slots of a capped host heap without `VICTORY_DYNAMIC_SLOTS`:
+/// 393,216, leaving the title 606,783 (stops area-streaming draw drops).
+const PORTABLE_DYNAMIC_DEFAULT: u32 = DYNAMIC + (DYNAMIC >> 1);
+
 fn dynamic_slots_override() -> Option<u32> {
     static OVERRIDE: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
     *OVERRIDE.get_or_init(|| {
@@ -2371,7 +2474,7 @@ fn dynamic_slots_for(count: u32, null: u32, requested: Option<u32>) -> (u32, boo
                 // `count`, while still granting unused headroom up to `ceiling`
                 // (even count so dynamic pairs stay aligned).
                 let spare = (null.saturating_sub(count) & !1).min(ceiling);
-                (spare.max(floor), false)
+                (spare.max(PORTABLE_DYNAMIC_DEFAULT.min(ceiling)).max(floor), false)
             }
         };
     }
@@ -2536,6 +2639,7 @@ impl HostHeap {
             away: Mutex::default(),
             away_nonempty: std::sync::atomic::AtomicBool::new(false),
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
+            kept_raw: (0..count + extra).map(|_| std::sync::atomic::AtomicUsize::new(0)).collect(),
             next: Mutex::new((0, super::taken::Taken::new(extra as usize))),
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
@@ -2543,7 +2647,12 @@ impl HostHeap {
             buffers: Slots::new(count as usize),
             changed: Slots::new(count as usize),
             textures: Mutex::new(TextureQueue::with_marks(marks.clone())),
+            pending_ops: Mutex::new(Vec::new()),
+            pending_count: std::sync::atomic::AtomicUsize::new(0),
             marks,
+            slot_state: (0..if sampler { 0 } else { count as usize })
+                .map(|_| std::sync::atomic::AtomicU32::new(0))
+                .collect(),
             due_hints: [const { std::sync::atomic::AtomicUsize::new(0) }; 3],
             tabled: (0..if sampler { 0 } else { count })
                 .map(|_| std::sync::atomic::AtomicU32::new(0))
@@ -2680,7 +2789,7 @@ impl HostHeap {
     fn queue(&self, site: usize) -> QueueGuard<'_> {
         use super::queue_site::{DUE, MADE_DUE, STALE};
         use std::sync::atomic::Ordering::Relaxed;
-        let queue = match self.textures.try_lock() {
+        let mut queue = match self.textures.try_lock() {
             Ok(queue) => queue,
             Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) => {
@@ -2692,15 +2801,81 @@ impl HostHeap {
         };
         super::QUEUE_LOCK[0][site].fetch_add(1, Relaxed);
         let held = matches!(site, DUE | MADE_DUE | STALE).then(|| (site, std::time::Instant::now()));
+        self.drain_pending_into(&mut queue);
         QueueGuard { queue, held }
     }
 
-    /// Whether the queue holds title slot `index`, by its marks
+    fn enqueue_pending(&self, ops: &[QueueOp]) {
+        use std::sync::atomic::Ordering::Release;
+        if ops.is_empty() {
+            return;
+        }
+        let len = {
+            let mut pending = self.pending_ops.lock().unwrap_or_else(|e| e.into_inner());
+            pending.extend_from_slice(ops);
+            let len = pending.len();
+            self.pending_count.store(len, Release);
+            len
+        };
+        // Lock order is strictly `textures` -> `pending_ops`; `pending_ops`
+        // is already dropped before attempting any drain under `textures`.
+        if len >= PENDING_HARD_LIMIT {
+            let _ = self.queue(super::queue_site::WRITE);
+        } else if len >= PENDING_SOFT_LIMIT {
+            match self.textures.try_lock() {
+                Ok(mut textures) => self.drain_pending_into(&mut textures),
+                Err(std::sync::TryLockError::Poisoned(e)) => {
+                    let mut textures = e.into_inner();
+                    self.drain_pending_into(&mut textures);
+                }
+                Err(std::sync::TryLockError::WouldBlock) => {}
+            }
+        }
+    }
+
+    fn drain_pending_into(&self, textures: &mut TextureQueue) {
+        use std::sync::atomic::Ordering::{Acquire, Release};
+        if self.pending_count.load(Acquire) == 0 {
+            return;
+        }
+        let mut buf = std::mem::take(&mut textures.drain_buf);
+        buf.clear();
+        {
+            let mut pending = self.pending_ops.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::swap(&mut *pending, &mut buf);
+            self.pending_count.store(0, Release);
+        }
+        if !buf.is_empty() {
+            apply_queue_ops(&buf, textures, &self.slot_state);
+            buf.clear();
+            if buf.capacity() > DRAIN_BUF_MAX_CAP {
+                buf.shrink_to(DRAIN_BUF_MAX_CAP);
+            }
+        }
+        textures.drain_buf = buf;
+    }
+
+    /// Whether the queue holds title slot `index`, by its raw marks
     /// ([`QueueMarks`]), without its lock; `None`: ask the queue (the marks
     /// are not used, or do not reach the slot).
     fn queued(&self, index: u32) -> Option<bool> {
         if !queue_marks() {
             return None;
+        }
+        self.marks.get(index).map(|write| write != 0)
+    }
+
+    /// Whether title slot `index` is effectively queued, accounting for any
+    /// undrained op in `pending_ops` via [`STATE_PENDING`].
+    fn effective_queued(&self, index: u32) -> Option<bool> {
+        if !queue_marks() {
+            return None;
+        }
+        if let Some(atom) = self.slot_state.get(index as usize) {
+            let s = atom.load(std::sync::atomic::Ordering::Acquire);
+            if s & STATE_PENDING != 0 {
+                return Some((s & STATE_KEEPS) != 0);
+            }
         }
         self.marks.get(index).map(|write| write != 0)
     }
@@ -2842,7 +3017,7 @@ impl HostHeap {
     /// A number that changes when a slot is written or made due anew, and
     /// whether memory was noted since a pass last took the notes.
     pub(crate) fn texture_news(&self) -> (u64, bool) {
-        let writes = if queue_marks() {
+        let writes = if queue_marks() && self.pending_count.load(std::sync::atomic::Ordering::Acquire) == 0 {
             self.marks.writes()
         } else {
             self.queue(super::queue_site::OTHER).writes
@@ -3614,6 +3789,13 @@ impl HostHeap {
             .iter()
             .enumerate()
             .filter_map(|(i, slot)| {
+                let hint = self
+                    .kept_raw
+                    .get(i)
+                    .map_or(0, |a| a.load(std::sync::atomic::Ordering::Acquire));
+                if hint == 0 || !raws.contains(&hint) {
+                    return None;
+                }
                 // (A lock to a slot: see `kept`.)
                 let raw = {
                     let r = slot.lock().unwrap_or_else(|e| e.into_inner());
@@ -3637,7 +3819,13 @@ impl HostHeap {
     /// picked by index makes its texture and the slot again.
     pub(crate) fn texture_slot_sampled_again(&self, index: u32) {
         let frame = crate::frame::current();
-        self.queue(super::queue_site::WRITE).written(index, frame, 0, false);
+        if queue_pending() {
+            let state = self.bump_slot_state(index, true, true);
+            self.enqueue_pending(&[QueueOp::Write { index, state, frame, due: 0, seen: false }]);
+        } else {
+            self.bump_slot_state(index, true, false);
+            self.queue(super::queue_site::WRITE).written(index, frame, 0, false);
+        }
     }
 
     /// Title slot `index` goes back to null at once, its host copy about to
@@ -3752,6 +3940,9 @@ impl HostHeap {
         if old != now | TABLED_READ {
             stamp.store(now | TABLED_READ, Relaxed);
             if tabled_out() {
+                if self.slot_state_keeps(index) {
+                    self.bump_slot_state(index, false, false);
+                }
                 // Not in the queue: nothing to take out.
                 if self.queued(index) == Some(false) {
                     not_taken(super::queue_site::TABLE);
@@ -3762,23 +3953,29 @@ impl HostHeap {
                     TABLED_WRITES[1].fetch_add(1, Relaxed);
                 }
             }
-        } else if tabled_out() && reread && self.queued(index) == Some(true) {
-            // Read again in the frame of its first read, and queued since
-            // that read (the title wrote it again, due `TABLED_GRACE` frames
-            // on): this draw brought it up to date too. Asked by the marks
-            // alone (without them, every read would take the lock).
-            let mut textures = self.queue(super::queue_site::TABLE);
-            if textures.take_out(index) {
-                TABLED_WRITES[1].fetch_add(1, Relaxed);
-                TABLED_WRITES[2].fetch_add(1, Relaxed);
+        } else if tabled_out() && reread {
+            if self.slot_state_keeps(index) {
+                self.bump_slot_state(index, false, false);
+            }
+            if self.queued(index) == Some(true) {
+                // Read again in the frame of its first read, and queued since
+                // that read (the title wrote it again, due `TABLED_GRACE` frames
+                // on): this draw brought it up to date too. Asked by the marks
+                // alone (without them, every read would take the lock).
+                let mut textures = self.queue(super::queue_site::TABLE);
+                if textures.take_out(index) {
+                    TABLED_WRITES[1].fetch_add(1, Relaxed);
+                    TABLED_WRITES[2].fetch_add(1, Relaxed);
+                }
             }
         }
     }
 
     /// Whether title slot `index` is in the queue of textures picked by
-    /// index, by its marks ([`QueueMarks`]; false if they are not used).
+    /// index, by its marks and pending inbox state ([`QueueMarks`]; false if
+    /// marks are not used).
     pub(crate) fn texture_slot_queued(&self, index: u32) -> bool {
-        self.queued(index) == Some(true)
+        self.effective_queued(index) == Some(true)
     }
 
     /// Whether title slot `index` was a table's within the last
@@ -3803,6 +4000,48 @@ impl HostHeap {
     #[cfg(test)]
     fn queue_texture(&self, index: u32, texture: bool, seen: bool, frame: u64) {
         self.queue_texture_inner(index, texture, seen, frame, None);
+    }
+
+    fn slot_state_keeps(&self, index: u32) -> bool {
+        self.slot_state
+            .get(index as usize)
+            .is_some_and(|a| a.load(std::sync::atomic::Ordering::Acquire) & STATE_KEEPS != 0)
+    }
+
+    fn bump_slot_state(&self, index: u32, keeps: bool, pending: bool) -> u32 {
+        let flags = u32::from(keeps) | (u32::from(pending) << 1);
+        let Some(atom) = self.slot_state.get(index as usize) else {
+            return flags;
+        };
+        let mut prev = atom.load(std::sync::atomic::Ordering::Relaxed);
+        loop {
+            let next = (prev.wrapping_add(4) & !3) | flags;
+            match atom.compare_exchange_weak(
+                prev,
+                next,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    // Pairs with `apply_queue_ops`'s `SeqCst` CAS so Dekker ordering holds
+                    // against `QueueMarks` `Release`/`Acquire` accesses under the mutex.
+                    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+                    return next;
+                }
+                Err(cur) => prev = cur,
+            }
+        }
+    }
+
+    fn clear_slot_pending(&self, index: u32, state: u32) {
+        if let Some(atom) = self.slot_state.get(index as usize) {
+            let _ = atom.compare_exchange(
+                state,
+                state & !STATE_PENDING,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::Acquire,
+            );
+        }
     }
 
     fn queue_texture_inner(
@@ -3838,46 +4077,81 @@ impl HostHeap {
             (true, false) => None,
             (false, _) => Some(false),
         };
-        if unchanged_if_queued.is_some() && self.queued(index) == unchanged_if_queued {
+        let cur_state = self
+            .slot_state
+            .get(index as usize)
+            .map(|a| a.load(std::sync::atomic::Ordering::Acquire));
+        let skip_before_bump = match unchanged_if_queued {
+            Some(true) => {
+                let keeps_matches = cur_state.is_none_or(|s| s & STATE_KEEPS != 0);
+                keeps_matches
+                    && ((queue_marks() && cur_state.is_some_and(|s| s & STATE_PENDING != 0))
+                        || self.queued(index) == Some(true))
+            }
+            Some(false) => {
+                let keeps_matches = cur_state.is_none_or(|s| s & STATE_KEEPS == 0);
+                keeps_matches && self.queued(index) == Some(false)
+            }
+            None => false,
+        };
+        if skip_before_bump {
             not_taken(super::queue_site::WRITE);
             return;
         }
-        if let Some(batch) = batch {
-            if keeps {
-                let due = if lately && !seen {
-                    TABLED_WRITES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    frame + TABLED_GRACE
-                } else {
-                    0
-                };
-                batch.push(self, QueueOp::Write { index, frame, due, seen });
-                return;
-            }
-            // Capture the write number under the slot's `Made` lock so a
-            // deferred removal can never clobber a newer concurrent write.
-            match self.texture_slot_write(index) {
-                Some(0) => {
-                    not_taken(super::queue_site::WRITE);
-                    return;
-                }
-                Some(write) => {
-                    batch.push(self, QueueOp::RemoveIf { index, write });
-                    return;
-                }
-                None => {}
-            }
+        let state = self.bump_slot_state(index, keeps, true);
+        if unchanged_if_queued.is_some() && self.queued(index) == unchanged_if_queued {
+            self.clear_slot_pending(index, state);
+            not_taken(super::queue_site::WRITE);
+            return;
         }
-        let mut textures = self.queue(super::queue_site::WRITE);
-        if keeps {
+        let op = if keeps {
             let due = if lately && !seen {
                 TABLED_WRITES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 frame + TABLED_GRACE
             } else {
                 0
             };
-            textures.written(index, frame, due, seen);
+            Some(QueueOp::Write { index, state, frame, due, seen })
         } else {
-            textures.remove(index);
+            // Capture the write number under the slot's `Made` lock so a
+            // deferred removal can never clobber a newer concurrent write.
+            match self.texture_slot_write(index) {
+                Some(0) => {
+                    self.clear_slot_pending(index, state);
+                    not_taken(super::queue_site::WRITE);
+                    return;
+                }
+                Some(write) => Some(QueueOp::RemoveIf { index, state, write, frame }),
+                None => None,
+            }
+        };
+        if let Some(op) = op {
+            if let Some(batch) = batch {
+                batch.push(self, op);
+            } else if queue_pending() {
+                self.enqueue_pending(&[op]);
+            } else {
+                let mut textures = self.queue(super::queue_site::WRITE);
+                apply_queue_ops(&[op], &mut textures, &self.slot_state);
+            }
+            return;
+        }
+        let mut textures = self.queue(super::queue_site::WRITE);
+        let atom = self.slot_state.get(index as usize);
+        if atom.is_none_or(|a| a.load(std::sync::atomic::Ordering::Acquire) == state) {
+            let removed = textures.take_out(index);
+            if let Some(a) = atom
+                && let Err(after) = a.compare_exchange(
+                    state,
+                    state & !STATE_PENDING,
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::Acquire,
+                )
+                && removed
+                && after & STATE_KEEPS != 0
+            {
+                textures.written(index, frame, 0, false);
+            }
         }
     }
 
@@ -4009,6 +4283,11 @@ impl HostHeap {
                 batch.flush(self);
             }
             STALE[0].fetch_add(stale.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            for &(slot, _) in &stale {
+                if self.slot_state_keeps(slot) {
+                    self.bump_slot_state(slot, false, false);
+                }
+            }
             // Only the ones the queue may hold.
             let queued: Vec<u32> = stale.iter().map(|&(slot, _)| slot).filter(|&slot| self.queued(slot) != Some(false)).collect();
             if queued.is_empty() {
@@ -4093,6 +4372,9 @@ impl HostHeap {
                         if let Some(kept) = self.kept.get(slot)
                             && let Some(resource) = kept.lock().unwrap_or_else(|e| e.into_inner()).take()
                         {
+                            if let Some(hint) = self.kept_raw.get(slot) {
+                                hint.store(0, std::sync::atomic::Ordering::Release);
+                            }
                             retired.push(resource);
                         }
                     });
@@ -4248,6 +4530,10 @@ impl HostHeap {
             if slot.as_ref().map(Interface::as_raw) == resource.as_ref().map(Interface::as_raw) {
                 return;
             }
+            let raw = resource.as_ref().map_or(0, |r| Interface::as_raw(r) as usize);
+            if let Some(hint) = self.kept_raw.get(index as usize) {
+                hint.store(raw, std::sync::atomic::Ordering::Release);
+            }
             std::mem::replace(&mut *slot, resource)
         };
         // A running submission may still read the old resource through
@@ -4258,18 +4544,27 @@ impl HostHeap {
     }
 
     /// As [`HostHeap::keep`], borrowing `resource` so a slot that already
-    /// holds the same COM object returns without cloning (`AddRef`/`Release`).
+    /// holds the same COM object returns without taking the slot lock or
+    /// cloning (`AddRef`/`Release`).
     fn keep_ref(&self, index: u32, resource: Option<&ID3D12Resource>) {
+        use windows::core::Interface;
+        let raw = resource.map_or(0, |r| Interface::as_raw(r) as usize);
+        let Some(hint) = self.kept_raw.get(index as usize) else {
+            return;
+        };
+        if hint.load(std::sync::atomic::Ordering::Acquire) == raw {
+            return;
+        }
         let Some(slot) = self.kept.get(index as usize) else {
             return;
         };
         let old = {
-            use windows::core::Interface;
             let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
             // The same again: nothing to clone or retire.
             if slot.as_ref().map(Interface::as_raw) == resource.map(Interface::as_raw) {
                 return;
             }
+            hint.store(raw, std::sync::atomic::Ordering::Release);
             std::mem::replace(&mut *slot, resource.cloned())
         };
         // A running submission may still read the old resource through
@@ -7946,17 +8241,16 @@ mod tests {
 
         let mut batch = QueueBatch::default();
         for op in [
-            QueueOp::RemoveIf { index: 2, write: w2_old },
-            QueueOp::RemoveIf { index: 3, write: w3_cur },
-            QueueOp::Write { index: 4, frame: 12, due: 0, seen: true },
-            QueueOp::Write { index: 6, frame: 12, due: 15, seen: false },
+            QueueOp::RemoveIf { index: 2, state: 0, write: w2_old, frame: 12 },
+            QueueOp::RemoveIf { index: 3, state: 0, write: w3_cur, frame: 12 },
+            QueueOp::Write { index: 4, state: 1, frame: 12, due: 0, seen: true },
+            QueueOp::Write { index: 6, state: 1, frame: 12, due: 15, seen: false },
         ] {
-            batch.seen_bits |= 1u64 << (op.index() & 63);
-            batch.ops.push(op);
+            batch.push_raw(op);
         }
         assert!(batch.has_slot(2) && batch.has_slot(6) && !batch.has_slot(7));
-        batch.apply(&mut q);
-        assert!(batch.ops.is_empty() && batch.seen_bits == 0);
+        batch.apply(&mut q, &[]);
+        assert!(batch.len == 0 && batch.seen_bits == 0);
 
         // Slot 2 survived because `w2_old != w2_new`; slot 3 was removed;
         // slot 4 kept its original write (`seen = true`); slot 6 was inserted.
@@ -8004,6 +8298,120 @@ mod tests {
         assert_eq!(a.texture_news().0, b.texture_news().0);
         for slot in 0..80u32 {
             assert_eq!(a.texture_slot_write(slot), b.texture_slot_write(slot));
+        }
+    }
+
+    #[test]
+    fn queue_batch_concurrent_published_writes_and_removes_stay_consistent() {
+        use std::sync::{Arc, atomic::Ordering::SeqCst};
+
+        let Some(heap) = HostHeap::new(false, 64).map(Arc::new) else {
+            return; // no host GPU
+        };
+        std::thread::scope(|s| {
+            for tid in 0..8u32 {
+                let heap = heap.clone();
+                s.spawn(move || {
+                    let mut batch = QueueBatch::default();
+                    let mut x = 0x9e37_79b9u32.wrapping_mul(tid + 1);
+                    for iter in 0..2000u32 {
+                        x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+                        let slot = (x >> 16) % 32;
+                        let texture = (x & 1) != 0;
+                        let seen = (x & 2) != 0;
+                        let use_batch = (tid & 1) == 0 || (x & 4) != 0;
+                        let frame = 100 + u64::from(iter / 250);
+                        {
+                            let _held = heap.made.lock(slot);
+                            heap.queue_texture_inner(
+                                slot,
+                                texture,
+                                seen,
+                                frame,
+                                use_batch.then_some(&mut batch),
+                            );
+                        }
+                        if iter % 17 == 0 {
+                            batch.flush(&heap);
+                        }
+                    }
+                    batch.flush(&heap);
+                });
+            }
+        });
+        // Pre-drain check: `effective_queued` must match `slot_state` intent immediately.
+        for slot in 0..32u32 {
+            let want_queued = (heap.slot_state[slot as usize].load(SeqCst) & STATE_KEEPS) != 0;
+            assert_eq!(heap.texture_slot_queued(slot), want_queued, "slot {slot} pre-drain effective_queued mismatch");
+        }
+        let textures = heap.queue(super::super::queue_site::OTHER);
+        for slot in 0..32u32 {
+            let s = heap.slot_state[slot as usize].load(SeqCst);
+            let want_queued = (s & STATE_KEEPS) != 0;
+            assert_eq!(s & STATE_PENDING, 0, "slot {slot} STATE_PENDING leaked after drain");
+            let in_queue = textures.entry(slot).is_some();
+            let marked = heap.marks.get(slot).unwrap_or(0) != 0;
+            assert_eq!(in_queue, want_queued, "slot {slot} queue presence mismatch");
+            assert_eq!(marked, want_queued, "slot {slot} mark presence mismatch");
+        }
+    }
+
+    #[test]
+    fn pending_inbox_linearizes_effective_queued_tabled_news_and_stale() {
+        let Some(heap) = HostHeap::new(false, 64) else {
+            return; // no host GPU
+        };
+        let news0 = heap.texture_news().0;
+        // 1. Undrained Write: `effective_queued` sees it immediately, `texture_news` drains accurately.
+        {
+            let _held = heap.made.lock(3);
+            heap.queue_texture_inner(3, true, false, 10, None);
+        }
+        assert!(heap.texture_slot_queued(3), "undrained Write must be visible via texture_slot_queued");
+        assert!(heap.texture_news().0 > news0, "texture_news must observe undrained Write");
+        assert!(heap.texture_slot_queued(3), "drained Write must stay visible");
+
+        // 2. Undrained Write followed by `tabled_in_as` cancels without entering queue on drain.
+        {
+            let _held = heap.made.lock(4);
+            heap.queue_texture_inner(4, true, false, 11, None);
+        }
+        assert!(heap.texture_slot_queued(4));
+        heap.tabled_in_as(4, true, 11, true);
+        assert!(!heap.texture_slot_queued(4), "tabled_in_as must cancel undrained Write");
+        {
+            let q = heap.queue(super::super::queue_site::OTHER);
+            assert!(q.entry(4).is_none(), "cancelled Write must not appear after drain");
+        }
+
+        // 3. Undrained Write followed by immediate Remove (when `marks[5] == 0`) must not leak into queue.
+        {
+            let _held = heap.made.lock(5);
+            heap.queue_texture_inner(5, true, false, 12, None);
+            heap.queue_texture_inner(5, false, false, 12, None);
+        }
+        assert!(!heap.texture_slot_queued(5));
+        {
+            let q = heap.queue(super::super::queue_site::OTHER);
+            assert!(q.entry(5).is_none(), "superseded Write before drain must not enter queue");
+        }
+
+        // 4. Drained Write -> undrained newer Write -> Remove (`marks[6] == w0`) must remove both.
+        {
+            let _held = heap.made.lock(6);
+            heap.queue_texture_inner(6, true, false, 13, None);
+        }
+        let _ = heap.queue(super::super::queue_site::OTHER);
+        assert!(heap.texture_slot_queued(6));
+        {
+            let _held = heap.made.lock(6);
+            heap.queue_texture_inner(6, true, false, 14, None);
+            heap.queue_texture_inner(6, false, false, 14, None);
+        }
+        assert!(!heap.texture_slot_queued(6));
+        {
+            let q = heap.queue(super::super::queue_site::OTHER);
+            assert!(q.entry(6).is_none(), "Remove after drained+undrained Writes must leave slot absent");
         }
     }
 
@@ -8189,8 +8597,8 @@ mod tests {
     #[test]
     fn dynamic_slots_for_portable_and_uncapped_hosts() {
         let nvidia_null = PORTABLE_VIEWS - 1;
-        assert_eq!(dynamic_slots_for(1_000_000, nvidia_null, None), (DYNAMIC, false));
-        assert_eq!(dynamic_slots_for(1_048_576, nvidia_null, None), (DYNAMIC, false));
+        assert_eq!(dynamic_slots_for(1_000_000, nvidia_null, None), (PORTABLE_DYNAMIC_DEFAULT, false));
+        assert_eq!(dynamic_slots_for(1_048_576, nvidia_null, None), (PORTABLE_DYNAMIC_DEFAULT, false));
         assert_eq!(dynamic_slots_for(1_000_000, nvidia_null, Some(393_216)), (393_216, false));
         assert_eq!(dynamic_slots_for(1_000_000, nvidia_null, Some(524_288)), (524_288, false));
         assert_eq!(
@@ -8219,8 +8627,8 @@ mod tests {
         };
         // SAFETY: live heap query.
         assert_eq!(unsafe { default_heap.heap.GetDesc().NumDescriptors }, PORTABLE_VIEWS);
-        assert_eq!(default_heap.dynamic, DYNAMIC);
-        assert_eq!(default_heap.count, nvidia_null - DYNAMIC);
+        assert_eq!(default_heap.dynamic, PORTABLE_DYNAMIC_DEFAULT);
+        assert_eq!(default_heap.count, nvidia_null - PORTABLE_DYNAMIC_DEFAULT);
 
         let raised = HostHeap::new_with(false, 1_000_000, Some(nvidia_null), Some(393_216))
             .expect("PORTABLE_VIEWS heap with 393,216 dynamic slots");

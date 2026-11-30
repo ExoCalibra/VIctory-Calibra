@@ -151,9 +151,9 @@ impl Heap {
         self.host
             .get_or_init(|| {
                 let step = u64::from(increment(self.desc.kind)?);
-                let mut h = host::HostHeap::new(self.samplers(), self.desc.count)?;
+                let h = host::HostHeap::new(self.samplers(), self.desc.count)?;
                 {
-                    let mut batch = host::QueueFlusher::new_unpublished(&mut h);
+                    let mut batch = host::QueueFlusher::new(&h);
                     for i in pending.drain(..) {
                         batch.mirror(i, self.start + u64::from(i) * step, false);
                     }
@@ -191,12 +191,8 @@ const SHADER_VISIBLE: u32 = 1;
 /// descriptors, and by [`sync_heaps`]), alone only where heaps come and go.
 static SHADER_HEAPS: std::sync::RwLock<Vec<(u64, u64, usize)>> = std::sync::RwLock::new(Vec::new());
 
-/// Makes the host descriptor for what the title wrote at `handle`, if it
-/// is in a shader-visible heap. Keeps `SHADER_HEAPS` locked for the duration
-/// so `Heap::drop` cannot free the heap concurrently.
 #[cfg(windows)]
-fn mirror(handle: u64) {
-    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+fn mirror_in_heaps(heaps: &[(u64, u64, usize)], handle: u64) {
     let Some(&(_, _, at)) = heaps
         .iter()
         .find(|&&(start, end, _)| (start..end).contains(&handle))
@@ -204,25 +200,156 @@ fn mirror(handle: u64) {
         return;
     };
     // SAFETY: registered heaps stay alive until `Heap::drop`, which takes
-    // the `SHADER_HEAPS` lock we hold here.
+    // the `SHADER_HEAPS` lock the caller holds.
     let heap = unsafe { &*(at as *const Heap) };
     let Some(index) = heap.index(handle) else {
         return;
     };
-    if let Some(host) = heap.host.get() {
-        if let Some(host) = host {
-            host.mirror(index, handle, false);
+    let host = match heap.host.get() {
+        Some(host) => host,
+        None => {
+            let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(host) = heap.host.get() else {
+                pending.push(index);
+                return;
+            };
+            host
         }
+    };
+    if let Some(host) = host {
+        host.mirror(index, handle, false);
+    }
+}
+
+/// Makes the host descriptor for what the title wrote at `handle`, if it
+/// is in a shader-visible heap. Keeps `SHADER_HEAPS` locked for the duration
+/// so `Heap::drop` cannot free the heap concurrently.
+#[cfg(windows)]
+fn mirror(handle: u64) {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    mirror_in_heaps(&heaps, handle);
+}
+
+/// Mirrors a sequence of `(dst, count)` ranges of stride `step`, hoisting
+/// `SHADER_HEAPS` lookup and batching [`host::QueueFlusher`] across consecutive
+/// ranges targeting the same shader-visible heap.
+#[cfg(windows)]
+fn mirror_ranges(step: u64, ranges: impl Iterator<Item = (u64, u32)>) {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    if heaps.is_empty() {
         return;
     }
-    let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
-    match heap.host.get() {
-        None => pending.push(index),
-        Some(host) => {
-            drop(pending);
-            if let Some(host) = host {
-                host.mirror(index, handle, false);
+    struct Active<'a> {
+        start: u64,
+        end: u64,
+        heap: &'a Heap,
+        batch: Option<host::QueueFlusher<'a>>,
+    }
+    fn mirror_into<'a>(
+        step: u64,
+        heap: &'a Heap,
+        batch: &mut Option<host::QueueFlusher<'a>>,
+        first: u32,
+        dst: u64,
+        count: u32,
+    ) {
+        if let Some(batch) = batch.as_mut() {
+            for i in 0..count {
+                let index = first + i;
+                if index >= heap.desc.count {
+                    break;
+                }
+                batch.mirror(index, dst + u64::from(i) * step, false);
             }
+            return;
+        }
+        if let Some(host) = heap.host.get() {
+            if let Some(host) = host {
+                let mut b = host::QueueFlusher::new(host);
+                for i in 0..count {
+                    let index = first + i;
+                    if index >= heap.desc.count {
+                        break;
+                    }
+                    b.mirror(index, dst + u64::from(i) * step, false);
+                }
+                *batch = Some(b);
+            }
+            return;
+        }
+        let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
+        match heap.host.get() {
+            None => {
+                let avail = heap.desc.count.saturating_sub(first).min(count);
+                pending.extend(first..first + avail);
+            }
+            Some(host) => {
+                drop(pending);
+                if let Some(host) = host {
+                    let mut b = host::QueueFlusher::new(host);
+                    for i in 0..count {
+                        let index = first + i;
+                        if index >= heap.desc.count {
+                            break;
+                        }
+                        b.mirror(index, dst + u64::from(i) * step, false);
+                    }
+                    *batch = Some(b);
+                }
+            }
+        }
+    }
+    let mut active: Option<Active<'_>> = None;
+    for (dst, count) in ranges {
+        if count == 0 {
+            continue;
+        }
+        let Some(len) = u64::from(count).checked_mul(step) else {
+            continue;
+        };
+        let Some(range_end) = dst.checked_add(len) else {
+            continue;
+        };
+        if let Some(cur) = active.as_mut()
+            && dst >= cur.start
+            && range_end <= cur.end
+            && let Some(first) = cur.heap.index(dst)
+            && dst - cur.start == u64::from(first) * step
+        {
+            mirror_into(step, cur.heap, &mut cur.batch, first, dst, count);
+            continue;
+        }
+        active = None;
+        let mut overlaps = heaps.iter().filter(|&&(start, end, _)| dst < end && start < range_end);
+        let Some(&(start, end, at)) = overlaps.next() else {
+            continue;
+        };
+        if dst < start || range_end > end || overlaps.next().is_some() {
+            for i in 0..u64::from(count) {
+                mirror_in_heaps(&heaps, dst + i * step);
+            }
+            continue;
+        }
+        // SAFETY: registered heaps stay alive until `Heap::drop`, which takes
+        // the `SHADER_HEAPS` lock we hold here.
+        let heap = unsafe { &*(at as *const Heap) };
+        let Some(first) = heap.index(dst) else {
+            continue;
+        };
+        let Some(heap_step) = increment(heap.desc.kind).map(u64::from) else {
+            continue;
+        };
+        if heap_step != step || dst - start != u64::from(first) * step {
+            for i in 0..u64::from(count) {
+                mirror_in_heaps(&heaps, dst + i * step);
+            }
+            continue;
+        }
+        let mut batch = heap.host.get().and_then(|h| h.as_ref()).map(host::QueueFlusher::new);
+        mirror_into(step, heap, &mut batch, first, dst, count);
+        let disjoint = !heaps.iter().any(|&(s, e, a)| a != at && s < end && start < e);
+        if disjoint {
+            active = Some(Active { start, end, heap, batch });
         }
     }
 }
@@ -275,12 +402,13 @@ fn mirror_range(dst: u64, count: u32, step: u64) {
     }
     if let Some(host) = heap.host.get() {
         if let Some(host) = host {
+            let mut batch = host::QueueFlusher::new(host);
             for i in 0..count {
                 let index = first + i;
                 if index >= heap.desc.count {
                     break;
                 }
-                host.mirror(index, dst + u64::from(i) * step, false);
+                batch.mirror(index, dst + u64::from(i) * step, false);
             }
         }
         return;
@@ -294,12 +422,13 @@ fn mirror_range(dst: u64, count: u32, step: u64) {
         Some(host) => {
             drop(pending);
             if let Some(host) = host {
+                let mut batch = host::QueueFlusher::new(host);
                 for i in 0..count {
                     let index = first + i;
                     if index >= heap.desc.count {
                         break;
                     }
-                    host.mirror(index, dst + u64::from(i) * step, false);
+                    batch.mirror(index, dst + u64::from(i) * step, false);
                 }
             }
         }
@@ -548,11 +677,12 @@ pub(crate) fn sync_heaps() {
         let before = host.copied_before(frame);
         let of_tables = std::sync::atomic::AtomicU64::new(0);
         crate::land::each_view(true, before.len().div_ceil(records_a_job), &|n| {
+            let mut batch = host::QueueFlusher::new(host);
             for &index in before.chunks(records_a_job).nth(n).unwrap_or_default() {
                 if host.copied_tabled(index, frame) {
                     of_tables.fetch_add(1, Relaxed);
                 } else {
-                    host.mirror(index, start + u64::from(index) * step, false);
+                    batch.mirror(index, start + u64::from(index) * step, false);
                 }
             }
         });
@@ -701,8 +831,9 @@ pub(crate) fn sync_heaps() {
         spent[1] += since(began);
         let began = std::time::Instant::now();
         crate::land::each_view(true, make.len().div_ceil(records_a_job), &|n| {
+            let mut batch = host::QueueFlusher::new(host);
             for &index in make.chunks(records_a_job).nth(n).unwrap_or_default() {
-                host.mirror(index, start + u64::from(index) * step, false);
+                batch.mirror(index, start + u64::from(index) * step, false);
             }
         });
         spent[2] += since(began);
@@ -2222,9 +2353,12 @@ pub(crate) extern "system" fn copy(
     src_sizes: *const u32,
     kind: u32,
 ) {
-    let Some(step) = increment(kind) else {
+    let Some(step) = increment(kind).map(u64::from) else {
         return;
     };
+    if dst_starts.is_null() || src_starts.is_null() || dst_ranges == 0 || src_ranges == 0 {
+        return;
+    }
     // Snapshot each range as (start, count). A null size array means one
     // descriptor per range.
     let range = |i: usize, starts: *const u64, sizes: *const u32| {
@@ -2236,9 +2370,6 @@ pub(crate) extern "system" fn copy(
             )
         }
     };
-    if dst_starts.is_null() || src_starts.is_null() {
-        return;
-    }
     if src_ranges == 1 && dst_ranges == 1 {
         let (from, left) = range(0, src_starts, src_sizes);
         let (to, room) = range(0, dst_starts, dst_sizes);
@@ -2248,24 +2379,91 @@ pub(crate) extern "system" fn copy(
         }
         return;
     }
+    let copy_bytes = |to: u64, from: u64, bytes: usize| {
+        // SAFETY: both ranges are descriptor slots the title owns.
+        #[cfg(windows)]
+        unsafe {
+            crate::titlewrite::put(to as *mut u8, from as *const u8, bytes)
+        };
+        // SAFETY: as above.
+        #[cfg(not(windows))]
+        unsafe {
+            std::ptr::copy(from as *const u8, to as *mut u8, bytes)
+        };
+    };
+    // Snapshot ranges first in case source/dest range metadata aliases the
+    // copied descriptor slots (see `general_path_snapshots_metadata_before_overwriting_it`).
     let ranges = |n: u32, starts: *const u64, sizes: *const u32| -> Vec<(u64, u32)> {
         (0..n as usize).map(|i| range(i, starts, sizes)).collect()
     };
-
     let src = ranges(src_ranges, src_starts, src_sizes);
-    let mut dst = ranges(dst_ranges, dst_starts, dst_sizes).into_iter();
-    let (mut to, mut room) = dst.next().unwrap_or((0, 0));
-    for (mut from, mut left) in src {
+    let dst = ranges(dst_ranges, dst_starts, dst_sizes);
+    let mut di = 0usize;
+    let (mut to, mut room) = dst[0];
+    di += 1;
+    #[cfg(windows)]
+    let mut copied_total = 0u64;
+    #[cfg(windows)]
+    let mut skipped_any = false;
+    #[cfg(windows)]
+    let mut written_segments: Vec<(u64, u32)> = Vec::new();
+    'outer: for (mut from, mut left) in src {
         while left > 0 {
             while room == 0 {
-                let Some(next) = dst.next() else { return };
-                (to, room) = next;
+                if di >= dst.len() {
+                    break 'outer;
+                }
+                (to, room) = dst[di];
+                di += 1;
             }
             let n = left.min(room);
-            copy_simple(std::ptr::null(), n, to, from, kind);
-            let bytes = u64::from(n) * u64::from(step);
+            let bytes = u64::from(n) * step;
+            if to != 0 && from != 0 {
+                copy_bytes(to, from, bytes as usize);
+                #[cfg(windows)]
+                if skipped_any {
+                    written_segments.push((to, n));
+                } else {
+                    copied_total += u64::from(n);
+                }
+            } else {
+                #[cfg(windows)]
+                if !skipped_any {
+                    skipped_any = true;
+                    let mut rem = copied_total;
+                    for &(d, c) in &dst {
+                        if rem == 0 {
+                            break;
+                        }
+                        let take = rem.min(u64::from(c)) as u32;
+                        if take > 0 && d != 0 {
+                            written_segments.push((d, take));
+                        }
+                        rem -= u64::from(take);
+                    }
+                }
+            }
             (to, from, room, left) = (to + bytes, from + bytes, room - n, left - n);
         }
+    }
+    #[cfg(windows)]
+    if skipped_any {
+        if !written_segments.is_empty() {
+            mirror_ranges(step, written_segments.into_iter());
+        }
+    } else if copied_total > 0 {
+        let mut rem = copied_total;
+        mirror_ranges(
+            step,
+            dst.into_iter().map_while(|(d, c)| {
+                if rem == 0 {
+                    return None;
+                }
+                let take = rem.min(u64::from(c)) as u32;
+                rem -= u64::from(take);
+                Some((d, take))
+            }),
+        );
     }
 }
 
@@ -3020,5 +3218,56 @@ mod audit_regressions {
         let expected = take();
         mirror_range(start, 3, 32);
         assert_eq!(take(), expected);
+        mirror_ranges(32, [(start, 1), (start + 32, 1), (start + 64, 1)].into_iter());
+        assert_eq!(take(), expected);
+    }
+
+    #[test]
+    fn copy_multi_range_preserves_bytes_and_mirrors_single_slot_ranges() {
+        let mut src_buf = [0u8; 32 * 4];
+        for slot in 0..4usize {
+            src_buf[slot * 32..(slot + 1) * 32].fill((slot + 1) as u8);
+        }
+        let mut dst_buf = [0u8; 32 * 5];
+        let dst_base = dst_buf.as_mut_ptr() as u64;
+        let src_base = src_buf.as_ptr() as u64;
+        let heap = Box::new(Heap {
+            object: Object::new(&FUNCTIONS),
+            desc: HeapDesc {
+                kind: 0,
+                count: 5,
+                flags: SHADER_VISIBLE,
+                nodes: 0,
+            },
+            start: dst_base,
+            memory: None,
+            host: Default::default(),
+            pending: Default::default(),
+            written: None,
+        });
+        SHADER_HEAPS.write().unwrap().push((
+            dst_base,
+            dst_base + 5 * 32,
+            &*heap as *const Heap as usize,
+        ));
+        let dst_starts = [dst_base, dst_base + 64, dst_base + 128];
+        let dst_sizes = [1u32, 2, 1];
+        let src_starts = [src_base, src_base + 32, src_base + 64, src_base + 96];
+        copy(
+            std::ptr::null(),
+            dst_starts.len() as u32,
+            dst_starts.as_ptr(),
+            dst_sizes.as_ptr(),
+            src_starts.len() as u32,
+            src_starts.as_ptr(),
+            std::ptr::null(),
+            0,
+        );
+        assert_eq!(&dst_buf[0..32], &[1u8; 32]);
+        assert_eq!(&dst_buf[32..64], &[0u8; 32]);
+        assert_eq!(&dst_buf[64..96], &[2u8; 32]);
+        assert_eq!(&dst_buf[96..128], &[3u8; 32]);
+        assert_eq!(&dst_buf[128..160], &[4u8; 32]);
+        assert_eq!(*heap.pending.lock().unwrap(), vec![0, 2, 3, 4]);
     }
 }

@@ -230,14 +230,27 @@ pub(crate) fn land(back: &Back) {
     let _mapping = crate::watch::title_memory_reading();
     let (at, end) = back.range();
     let size = end - at;
+    let covers_all = !back.layout.thick
+        && back.layout.size as usize == size
+        && back.layout.mips.len() == 1
+        && back.footprints.len() == back.layout.slices as usize
+        && {
+            let m = &back.layout.mips[0];
+            m.tail.is_none()
+                && m.offset == 0
+                && m.width == m.pitch
+                && m.height == m.rows
+                && m.depth == m.depth_pitch
+        };
     let landed = SCRATCH.with(|cell| {
         let mut tiled = cell.borrow_mut();
         if tiled.len() < size {
             tiled.resize(size, 0);
         }
         let buf = &mut tiled[..size];
-        // Keep title bytes the subresources do not cover.
-        if !crate::host::read_into(at as *const u8, buf) {
+        // Keep title bytes the subresources do not cover; skip the read when
+        // the tiled subresources overwrite the full allocation.
+        if !covers_all && !crate::host::read_into(at as *const u8, buf) {
             return false;
         }
         let mut data = std::ptr::null_mut();
