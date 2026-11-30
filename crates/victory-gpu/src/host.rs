@@ -4752,6 +4752,7 @@ fn late_helper() {
         let Some(target) = target else {
             let mut helping = crate::timeline::span("helper: landed lists reset and given back");
             land();
+            bury(FINISHED.load(Ordering::Acquire));
             helping.next("helper: looking at what queues hold");
             crate::queue::release_held(false);
             continue;
@@ -4772,6 +4773,7 @@ fn late_helper() {
             host.settle(&mut submitted, WHY_CARD_DONE);
         }
         land();
+        bury(FINISHED.load(Ordering::Acquire));
         crate::queue::release_held(false);
     }
 }
@@ -5839,7 +5841,8 @@ impl Host {
                     // pass: a wait between each copy and its pass had the
                     // card do them one after the other.
                     let mut sent = Vec::new();
-                    let mut transitioned = Vec::new();
+                    let mut transitioned: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>> =
+                        Default::default();
                     if let Some(own) = &own {
                         // Only the private snapshot is immutable for the entire
                         // asynchronous transfer. Keep shared staging on DIRECT.
@@ -5870,9 +5873,7 @@ impl Host {
                         #[cfg(feature = "diagnostics")]
                         traffic::moved(traffic::UP, shadow.span(), ranges.iter().copied());
                         if own.is_none() && before.is_some() && !ranges.is_empty() {
-                            let raw = shadow.buffer.as_raw();
-                            if !transitioned.contains(&raw) {
-                                transitioned.push(raw);
+                            if transitioned.insert(shadow.buffer.as_raw().addr()) {
                                 sent.push(transition(
                                     &shadow.buffer,
                                     D3D12_RESOURCE_STATE_COPY_DEST,
@@ -5964,19 +5965,31 @@ impl Host {
         // Each byte once, as the copy-back joins the declared ranges. Prepare
         // the merged spans outside `CARD_WORK` so the lock is held only to
         // reserve slots in `differs` and pop a pooled compare list.
-        let mut prepared_ranges: Vec<(Arc<crate::shadow::Shadow>, usize, usize, crate::shadow::CardSpan, bool, bool)> = Vec::new();
+        // PR #2587 fast path: avoid cloning/sorting/allocating `spans` when
+        // `ranges` is already strictly sorted and disjoint (the common case).
+        let mut prepared_ranges: Vec<(Arc<crate::shadow::Shadow>, usize, usize, crate::shadow::CardSpan, bool, bool)> =
+            Vec::with_capacity(declared.len() + looked.len());
+        let mut sorted_scratch: Vec<(usize, usize)> = Vec::new();
+        let mut merged_scratch: Vec<(usize, usize)> = Vec::new();
         for (shadow, ranges) in &declared {
-            let mut sorted = ranges.clone();
-            sorted.sort_unstable();
-            let mut spans: Vec<(usize, usize)> = Vec::new();
-            for (from, to) in sorted {
-                match spans.last_mut() {
-                    Some(last) if from <= last.1 => last.1 = last.1.max(to),
-                    _ => spans.push((from, to)),
-                }
-            }
             let twin = shadow.card_has_before();
-            for (from, to) in spans {
+            let already_norm = ranges.windows(2).all(|w| w[0].1 < w[1].0);
+            let spans: &[(usize, usize)] = if already_norm {
+                ranges.as_slice()
+            } else {
+                sorted_scratch.clear();
+                sorted_scratch.extend_from_slice(ranges);
+                sorted_scratch.sort_unstable();
+                merged_scratch.clear();
+                for &(from, to) in &sorted_scratch {
+                    match merged_scratch.last_mut() {
+                        Some(last) if from <= last.1 => last.1 = last.1.max(to),
+                        _ => merged_scratch.push((from, to)),
+                    }
+                }
+                merged_scratch.as_slice()
+            };
+            for &(from, to) in spans {
                 let Some(span) = shadow.card_span(from, to) else {
                     continue;
                 };
@@ -6608,7 +6621,9 @@ impl Host {
         }
         if last > 0 {
             FINISHED.store(last, Ordering::Release);
-            bury(last);
+            // PR #3482: offload `bury()` D3D12 COM drops to `late_helper` so
+            // they never stall the relay landing thread (which pokes `late_helper`
+            // right below).
         }
         stage.next("landing: the rest");
         self.log_messages();
@@ -7307,7 +7322,11 @@ impl Host {
         // One write-watch asking for everything the submission refreshes
         // (`VICTORY_ASK_ONCE`): per copy, the span of its refreshed ranges.
         if crate::watch::once() {
-            batch.copy_spans(runs);
+            // PR #2656: if `asked_first` already scanned `runs` and no `own` card-steps
+            // list was prepended, reuse `batch.spans` instead of walking every list twice.
+            if asked_first.is_none() || own.is_some() {
+                batch.copy_spans(runs);
+            }
             let Batch { spans, ranges, .. } = &mut batch;
             ranges.clear();
             ranges.extend(spans.iter().filter(|s| s.0.asked_ahead()).map(|s| (s.1, s.2)));
@@ -7325,7 +7344,9 @@ impl Host {
                     if waited_for_flights || settled_for_sweep {
                         ASKED_FIRST[1].fetch_add(1, Ordering::Relaxed);
                         crate::watch::ask_once(&batch.ranges);
-                    } else if crate::watch::ask_more(&batch.ranges) {
+                    } else if (own.is_some() || !crate::watch::ask_once_active())
+                        && crate::watch::ask_more(&batch.ranges)
+                    {
                         ASKED_FIRST[2].fetch_add(1, Ordering::Relaxed);
                     }
                 }
@@ -10185,6 +10206,7 @@ struct Batch {
     front_at: ByCopy<usize>,
     front_spans: Vec<(usize, usize, usize)>,
     front_given: Vec<u32>,
+    ahead_snap: Vec<(usize, usize)>,
     gpu_writes_seen: std::collections::HashSet<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
     declared: Vec<Declared>,
     declared_at: ByCopy<usize>,
@@ -10454,6 +10476,7 @@ impl Batch {
         self.front_at.clear();
         self.front_spans.clear();
         self.front_given.clear();
+        self.ahead_snap.clear();
         self.gpu_writes_seen.clear();
         self.declared.clear();
         self.declared_at.clear();
@@ -10708,14 +10731,15 @@ impl Batch {
         let many = self.front_spans.len() > FEW;
         let (mut all, mut skipped) = (0u64, 0u64);
         let mut work_spans: Vec<(u32, usize, usize)> = Vec::with_capacity(self.front_spans.len());
+        crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
         if !many {
-            let j = crate::watch::read_journal();
+            let ahead_snap = &self.ahead_snap;
             for (key, from, to) in self.front_spans.drain(..) {
                 let Some(&idx) = self.spans_at.get(&key) else { continue };
                 let Some((shadow, _, _)) = self.spans.get(idx) else { continue };
                 all += 1;
                 self.ahead.insert(std::sync::Arc::as_ptr(shadow) as usize, (from, to));
-                if shadow.nothing_new_with(from, to - from, &j) {
+                if shadow.nothing_new_with(ahead_snap, from, to - from) {
                     skipped += 1;
                     continue;
                 }
@@ -10741,13 +10765,22 @@ impl Batch {
                 .map(|&(_, from, to)| (from, to))
                 .collect();
             crate::watch::ask_ahead(&ranges);
+            crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
+        }
+        // PR #4247 (`VICTORY_GUARD_FIRST`): pre-guard touching unguarded view-memory
+        // spans once on the submitting thread so workers hit lock-free published bits
+        // instead of queuing on the global `guards()` mutex.
+        if work_spans.len() > 1 {
+            let mut guard_ranges: Vec<(usize, usize)> = work_spans.iter().map(|&(_, from, to)| (from, to)).collect();
+            crate::watch::guard_first(&mut guard_ranges);
         }
         FLUSHES[3].fetch_add(work_spans.len() as u64, Ordering::Relaxed);
         let due_len = due.len();
         if due_len == 0 && work_spans.len() < 4 {
+            let ahead_snap = &self.ahead_snap;
             for &(idx, from, to) in &work_spans {
                 let shadow = &self.spans[idx as usize].0;
-                if many && shadow.nothing_new(from, to - from) {
+                if many && shadow.nothing_new_with(ahead_snap, from, to - from) {
                     FLUSHES[2].fetch_add(1, Ordering::Relaxed);
                     continue;
                 }
@@ -10758,6 +10791,11 @@ impl Batch {
             // Arc::clone/drop refcount bounces never hit the submitting thread.
             let shared_spans = std::sync::Arc::new(std::mem::take(&mut self.spans));
             let spans_ref = shared_spans.clone();
+            let ahead_arc: std::sync::Arc<[(usize, usize)]> = if many {
+                std::sync::Arc::from(self.ahead_snap.as_slice())
+            } else {
+                std::sync::Arc::from(&[][..])
+            };
             crate::shadow::wide_chunks_from(
                 work_spans.len() + due_len,
                 due_len,
@@ -10774,33 +10812,19 @@ impl Batch {
                         return;
                     }
                     let mut local_skipped = 0u64;
-                    let mut cur = copy_from;
-                    while cur < copy_to {
-                        let sub_end = (cur + 128).min(copy_to);
-                        if many {
-                            let mut indices = [0usize; 128];
-                            let mut count = 0usize;
-                            {
-                                let j = crate::watch::read_journal();
-                                for (offset, &(idx, from, to)) in work_spans[cur..sub_end].iter().enumerate() {
-                                    if spans_ref[idx as usize].0.nothing_new_with(from, to - from, &j) {
-                                        local_skipped += 1;
-                                    } else {
-                                        indices[count] = cur + offset;
-                                        count += 1;
-                                    }
-                                }
-                            }
-                            for &pos in &indices[..count] {
-                                let (idx, from, to) = work_spans[pos];
-                                Self::update(&spans_ref[idx as usize].0, from, to);
-                            }
-                        } else {
-                            for &(idx, from, to) in &work_spans[cur..sub_end] {
-                                Self::update(&spans_ref[idx as usize].0, from, to);
+                    if many {
+                        for &(idx, from, to) in &work_spans[copy_from..copy_to] {
+                            let shadow = &spans_ref[idx as usize].0;
+                            if shadow.nothing_new_with(&ahead_arc, from, to - from) {
+                                local_skipped += 1;
+                            } else {
+                                Self::update(shadow, from, to);
                             }
                         }
-                        cur = sub_end;
+                    } else {
+                        for &(idx, from, to) in &work_spans[copy_from..copy_to] {
+                            Self::update(&spans_ref[idx as usize].0, from, to);
+                        }
                     }
                     if local_skipped > 0 {
                         FLUSHES[2].fetch_add(local_skipped, Ordering::Relaxed);
@@ -10851,9 +10875,15 @@ impl Batch {
         }
         let started = std::time::Instant::now();
         let before = PREPARING[0].load(Ordering::Relaxed);
+        crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
+        if due.len() > 1 {
+            let mut guard_ranges: Vec<(usize, usize)> = due.iter().map(|&(_, from, to)| (from, to)).collect();
+            crate::watch::guard_first(&mut guard_ranges);
+        }
+        let ahead_arc: std::sync::Arc<[(usize, usize)]> = std::sync::Arc::from(self.ahead_snap.as_slice());
         crate::shadow::wide_each(due.len(), move |i| {
             let (shadow, from, to) = &due[i];
-            if !shadow.nothing_new(*from, *to - *from) {
+            if !shadow.nothing_new_with(&ahead_arc, *from, *to - *from) {
                 Self::update(shadow, *from, *to);
             }
         });
@@ -10929,12 +10959,14 @@ impl Batch {
         // once a frame: on the threads, below.)
         const FEW: usize = 256;
         let light = crate::watch::light();
+        if light {
+            crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
+        }
         if light && self.refreshes.len() <= FEW {
             let started = std::time::Instant::now();
             let all = self.refreshes.len();
-            let j = crate::watch::read_journal();
-            self.refreshes.retain(|(shadow, from, to)| !shadow.nothing_new_with(*from, *to - *from, &j));
-            drop(j);
+            let ahead_snap = &self.ahead_snap;
+            self.refreshes.retain(|(shadow, from, to)| !shadow.nothing_new_with(ahead_snap, *from, *to - *from));
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
             FLUSHES[2].fetch_add((all - self.refreshes.len()) as u64, Ordering::Relaxed);
         }
@@ -10950,7 +10982,14 @@ impl Batch {
                 .map(|r| (r.1, r.2))
                 .collect();
             crate::watch::ask_ahead(&ranges);
+            if light {
+                crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
+            }
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        }
+        if light && self.refreshes.len() > 1 {
+            let mut guard_ranges: Vec<(usize, usize)> = self.refreshes.iter().map(|&(_, from, to)| (from, to)).collect();
+            crate::watch::guard_first(&mut guard_ranges);
         }
         if wide_refresh() && self.refreshes.len() >= 4 {
             // Each copy on its own, several at a time: a copy's refresh
@@ -10963,35 +11002,25 @@ impl Batch {
                 let many = self.refreshes.len() > FEW;
                 let shared = std::sync::Arc::new(std::mem::take(&mut self.refreshes));
                 let refs = shared.clone();
+                let ahead_arc: std::sync::Arc<[(usize, usize)]> = if many {
+                    std::sync::Arc::from(self.ahead_snap.as_slice())
+                } else {
+                    std::sync::Arc::from(&[][..])
+                };
                 crate::shadow::wide_chunks_from(refs.len(), 0, crate::shadow::wide_chunk(), move |from_i, to_i| {
                     let mut local_skipped = 0u64;
-                    let mut cur = from_i;
-                    while cur < to_i {
-                        let sub_end = (cur + 128).min(to_i);
-                        if many {
-                            let mut indices = [0usize; 128];
-                            let mut count = 0usize;
-                            {
-                                let j = crate::watch::read_journal();
-                                for (offset, (shadow, from, to)) in refs[cur..sub_end].iter().enumerate() {
-                                    if shadow.nothing_new_with(*from, *to - *from, &j) {
-                                        local_skipped += 1;
-                                    } else {
-                                        indices[count] = cur + offset;
-                                        count += 1;
-                                    }
-                                }
-                            }
-                            for &idx in &indices[..count] {
-                                let (shadow, from, to) = &refs[idx];
-                                Self::update(shadow, *from, *to);
-                            }
-                        } else {
-                            for (shadow, from, to) in &refs[cur..sub_end] {
+                    if many {
+                        for (shadow, from, to) in &refs[from_i..to_i] {
+                            if shadow.nothing_new_with(&ahead_arc, *from, *to - *from) {
+                                local_skipped += 1;
+                            } else {
                                 Self::update(shadow, *from, *to);
                             }
                         }
-                        cur = sub_end;
+                    } else {
+                        for (shadow, from, to) in &refs[from_i..to_i] {
+                            Self::update(shadow, *from, *to);
+                        }
                     }
                     if local_skipped > 0 {
                         FLUSHES[2].fetch_add(local_skipped, Ordering::Relaxed);

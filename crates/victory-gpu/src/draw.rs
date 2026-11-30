@@ -680,6 +680,20 @@ pub(crate) struct State {
         RootSlot,
         std::hash::BuildHasherDefault<crate::host::AddressHash>,
     >,
+    /// Root views bound at a 256-aligned address (`VICTORY_ROOT_SAME`, 2fd6a418):
+    /// `(address, srv) -> (list_epoch, buffer_changes, gpu, len)`.
+    root_views: std::collections::HashMap<
+        (u64, u64),
+        (u64, u64, u64, u64),
+        std::hash::BuildHasherDefault<crate::host::AddressHash>,
+    >,
+    /// Tails of host copies already refreshed by root SRV tables since the last
+    /// epoch (`VICTORY_ROOT_TAILS`, 14a1849d): `shadow_ptr -> (list_epoch, lowest_addr)`.
+    root_tails: std::collections::HashMap<
+        usize,
+        (u64, u64),
+        std::hash::BuildHasherDefault<crate::host::AddressHash>,
+    >,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     /// This recording, for [`crate::descriptor::host::HostHeap::make_listed`]
@@ -718,6 +732,8 @@ impl State {
         self.recording = 0;
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
+        self.root_views.clear();
+        self.root_tails.clear();
         self.tables_gone = true;
     }
 }
@@ -1502,6 +1518,12 @@ impl BoundTargets {
 /// megabyte was never brought up to date - meshes without bodies, exploded
 /// triangles. `VICTORY_ROOT_VIEW_MB` sets a limit again.)
 fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
+    root_view_len(list, address, srv).map(|(gpu, _)| gpu)
+}
+
+/// [`root_view`], with the bytes asked to be brought up to date (`None` for a
+/// constant buffer copied to scratch).
+fn root_view_len(list: &HostList, address: u64, srv: bool) -> Option<(u64, Option<u64>)> {
     static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let limit = *LIMIT.get_or_init(|| {
         std::env::var("VICTORY_ROOT_VIEW_MB")
@@ -1518,12 +1540,12 @@ fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
         shadow.refresh(list, address, len);
         #[cfg(feature = "diagnostics")]
         crate::book::root(gpu, len);
-        return Some(gpu);
+        return Some((gpu, Some(len)));
     }
     if let Some((_, gpu)) = list.place_constant(address as usize, len as usize) {
-        return Some(gpu);
+        return Some((gpu, None));
     }
-    list.fill_scratch(address as *const u8, len)
+    list.fill_scratch(address as *const u8, len).map(|gpu| (gpu, None))
 }
 
 macro_rules! once {
@@ -1757,6 +1779,8 @@ impl State {
         self.fresh_tables.clear();
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
+        self.root_views.clear();
+        self.root_tails.clear();
         self.tables_gone = false;
         self.recording = 0;
         self.rebinds = [0; 2];
@@ -2659,7 +2683,7 @@ impl State {
                         }
                         continue;
                     }
-                    let Some(mut gpu) = root_view(list, address, srv) else {
+                    let Some(mut gpu) = self.root_view(list, address, srv) else {
                         continue;
                     };
                     if biased {
@@ -2883,12 +2907,11 @@ impl State {
             std::ptr::from_ref(heap) as usize,
             address.unwrap_or(0) | u64::from(biased) << 63,
         );
-        let index = if let Some(&(index, ref shadow)) = self.root_srv_slots.get(&key) {
+        let index = if let Some((index, shadow)) = self.root_srv_slots.get(&key).map(|(i, s)| (*i, s.clone())) {
             // As for root descriptors (`root_view`): all that is left of the
-            // buffer is brought up to date. The first 1 MiB only left what lay
-            // past it stale (most mesh vertex streams reach further).
+            // buffer is brought up to date, deduplicated per epoch (`VICTORY_ROOT_TAILS`).
             if let Some((a, s)) = address.zip(shadow.as_ref()) {
-                s.refresh(list, a, s.left(a));
+                self.refresh_tail(list, s, a);
             }
             index
         } else {
@@ -2918,7 +2941,7 @@ impl State {
                         );
                         host.null_raw_at(index);
                     }
-                    s.refresh(list, *a, s.left(*a));
+                    self.refresh_tail(list, s, *a);
                 }
                 None => host.null_raw_at(index),
             }
@@ -2936,6 +2959,52 @@ impl State {
             }
         }
         true
+    }
+
+    /// Cached [`root_view`] per list epoch + buffer generation (`VICTORY_ROOT_SAME`,
+    /// on unless `0`, 2fd6a418): skips redundant `shadow::find` + refresh step
+    /// recording when consecutive draws bind the exact same root SRV/CBV.
+    fn root_view(&mut self, list: &HostList, address: u64, srv: bool) -> Option<u64> {
+        if !crate::toggled!("VICTORY_ROOT_SAME") {
+            return root_view(list, address, srv);
+        }
+        let key = (address, u64::from(srv));
+        let at = (list.epoch(), crate::shadow::changes());
+        if let Some(&(epoch, changes, gpu, _len)) = self.root_views.get(&key)
+            && (epoch, changes) == at
+        {
+            #[cfg(feature = "diagnostics")]
+            crate::book::root(gpu, _len);
+            return Some(gpu);
+        }
+        let (gpu, len) = root_view_len(list, address, srv)?;
+        if let Some(len) = len {
+            self.root_views.insert(key, (at.0, at.1, gpu, len));
+        }
+        Some(gpu)
+    }
+
+    /// Deduplicates root SRV table tail refreshes within a list epoch
+    /// (`VICTORY_ROOT_TAILS`, on unless `0`, 14a1849d): a tail at or above an
+    /// already-refreshed address is already covered, and a lower address only
+    /// refreshes up to the previously covered start.
+    fn refresh_tail(&mut self, list: &HostList, s: &std::sync::Arc<crate::shadow::Shadow>, address: u64) {
+        let left = s.left(address);
+        if !crate::toggled!("VICTORY_ROOT_TAILS") {
+            s.refresh(list, address, left);
+            return;
+        }
+        let epoch = list.epoch();
+        let ptr = std::sync::Arc::as_ptr(s) as usize;
+        let low = match self.root_tails.get(&ptr) {
+            Some(&(e, low)) if e == epoch => low,
+            _ => u64::MAX,
+        };
+        let len = left.min(low.saturating_sub(address));
+        if len > 0 {
+            s.refresh(list, address, len);
+            self.root_tails.insert(ptr, (epoch, address));
+        }
     }
 
     /// For a shader that picks buffers from the view heap by an index it

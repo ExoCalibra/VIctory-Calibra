@@ -981,9 +981,9 @@ impl Taken {
 
     /// The submission has run and landed: the list and its buffer are free.
     pub(super) fn landed(self) {
-        // The host copies its steps held go; its commands stay until the
-        // next use resets it.
-        drop(std::mem::take(&mut *self.own.list.deferred()));
+        // PR #3482: clear in-place instead of replacing with an empty Deferred
+        // so step vectors keep their capacity across submissions.
+        self.own.list.deferred().clear();
         POOL.lock().unwrap_or_else(|e| e.into_inner()).push(self.own);
     }
 }
@@ -1180,10 +1180,15 @@ impl Host {
                 }
             }
         }
+        let mut reads = Vec::with_capacity(places.len());
+        let mut writes = Vec::new();
         for level in 0..levels {
-            let mut reads = Vec::new();
-            let mut writes = Vec::new();
-            for op in ops.iter().filter(|op| op.level == level) {
+            reads.clear();
+            writes.clear();
+            for op in ops.iter() {
+                if levels > 1 && op.level != level {
+                    continue;
+                }
                 let len = op.len as u64;
                 let read = (&op.from.0.buffer, op.from.0.offset(op.from.1 as u64), op.at, len);
                 // (Each place once.)
@@ -1203,21 +1208,22 @@ impl Host {
         // SAFETY: a live buffer.
         let gpu = unsafe { own.between.GetGPUVirtualAddress() };
         spent.next("steps on the card: the slots");
-        // (11,000 slots a frame in a street, two descriptors each: on
-        // several threads, a slot always on the same one, in the steps'
-        // order.)
+        // Batch `SHADER_HEAPS` lock + reuse `gpu` base address across all slot
+        // updates per worker (c2ed6561: 8 locks + 1 COM call instead of 3,072).
         let slot_ops = ops.iter().filter(|op| matches!(op.to, To::Slot(..))).count();
         if slot_ops > 0 {
             let parts = if slot_ops < 256 { 1 } else { 8 };
             crate::land::each_under(parts, &|part| {
-                for op in &ops {
-                    if let To::Slot(heap, index) = &op.to
-                        && *index as usize / 4 % parts == part
-                    {
-                        // (A heap that is gone: nothing can read the slot.)
-                        crate::descriptor::constant_slot(*heap, *index, &own.between, gpu + op.at, op.len as u32);
-                    }
-                }
+                crate::descriptor::constant_slots_batch(
+                    &own.between,
+                    gpu,
+                    ops.iter().filter_map(|op| match &op.to {
+                        To::Slot(heap, index) if *index as usize / 4 % parts == part => {
+                            Some((*heap, *index, gpu + op.at, op.len as u32))
+                        }
+                        _ => None,
+                    }),
+                );
             });
         }
         for s in &shown {
@@ -1231,14 +1237,20 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         noted(&ops);
         spent.end();
-        Ok(Some(Taken {
-            own,
-            steps: chosen
+        let mut step_set = std::collections::HashSet::with_capacity_and_hasher(
+            chosen.len() + served.len(),
+            Default::default(),
+        );
+        step_set.extend(
+            chosen
                 .iter()
                 .map(|&(i, _)| steps[i])
                 .chain(served.iter().map(|&(i, _)| steps[i]))
-                .map(|(li, si)| (std::ptr::from_ref::<HostList>(runs[li]) as usize, si))
-                .collect(),
+                .map(|(li, si)| (std::ptr::from_ref::<HostList>(runs[li]) as usize, si)),
+        );
+        Ok(Some(Taken {
+            own,
+            steps: step_set,
             copied,
         }))
     }

@@ -59,6 +59,8 @@ impl Journal {
     /// (a bit each). The asking that found it written before (0: none).
     fn note(&mut self, page: usize, parts: u16, now: u64) -> u64 {
         self.last_note = self.last_note.max(now);
+        WRITTEN_EPOCHS.set(page, now);
+        LAST_NOTE.fetch_max(now, std::sync::atomic::Ordering::Release);
         let before = self.written.insert(page, now).unwrap_or(0);
         if parts == WHOLE || !parts_on() {
             self.parts.remove(&page);
@@ -252,6 +254,258 @@ struct Journal {
     kept: bool,
 }
 
+/// Snapshot of the current `ahead` page ranges into a reusable buffer so
+/// batched lock-free [`nothing_new_with`] checks avoid locking [`JOURNAL`] or allocating.
+pub(crate) fn ahead_snapshot_into(out: &mut Vec<(usize, usize)>) {
+    out.clear();
+    out.extend_from_slice(&journal().ahead);
+}
+
+/// 3-level lock-free page-write epoch table mirroring [`Journal::written`] for 128 TiB of 64 KiB pages.
+/// Level 0: 32,768 × 4 GiB; Level 1: 64 × 64 MiB; Level 2: 1,024 × 64 KiB.
+struct PageEpochs([std::sync::atomic::AtomicPtr<EpochMid>; PageEpochs::L0_LEN]);
+
+type EpochLeaf = [std::sync::atomic::AtomicU64; PageEpochs::L2_LEN];
+type EpochMid = [std::sync::atomic::AtomicPtr<EpochLeaf>; PageEpochs::L1_LEN];
+
+impl PageEpochs {
+    const L0_LEN: usize = 1 << 15;
+    const L1_LEN: usize = 1 << 6;
+    const L2_LEN: usize = 1 << 10;
+    const L1_SHIFT: usize = 10;
+    const L0_SHIFT: usize = 16;
+    const MAX_PAGES: usize = Self::L0_LEN * Self::L1_LEN * Self::L2_LEN;
+
+    const fn new() -> Self {
+        Self([const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; Self::L0_LEN])
+    }
+
+    fn set(&self, page: usize, now: u64) {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire, Release};
+        let l0 = page >> Self::L0_SHIFT;
+        let Some(slot0) = self.0.get(l0) else {
+            return;
+        };
+        let mut mid_ptr = slot0.load(Acquire);
+        if mid_ptr.is_null() {
+            let fresh = Box::into_raw(Box::new([const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; Self::L1_LEN]));
+            match slot0.compare_exchange(std::ptr::null_mut(), fresh, AcqRel, Acquire) {
+                Ok(_) => mid_ptr = fresh,
+                Err(existing) => {
+                    // SAFETY: allocated just above, lost race and not shared.
+                    drop(unsafe { Box::from_raw(fresh) });
+                    mid_ptr = existing;
+                }
+            }
+        }
+        // SAFETY: `mid_ptr` is non-null and permanently allocated.
+        let mid = unsafe { &*mid_ptr };
+        let l1 = (page >> Self::L1_SHIFT) & (Self::L1_LEN - 1);
+        let slot1 = &mid[l1];
+        let mut leaf_ptr = slot1.load(Acquire);
+        if leaf_ptr.is_null() {
+            let fresh = Box::into_raw(Box::new([const { std::sync::atomic::AtomicU64::new(0) }; Self::L2_LEN]));
+            match slot1.compare_exchange(std::ptr::null_mut(), fresh, AcqRel, Acquire) {
+                Ok(_) => leaf_ptr = fresh,
+                Err(existing) => {
+                    // SAFETY: allocated just above, lost race and not shared.
+                    drop(unsafe { Box::from_raw(fresh) });
+                    leaf_ptr = existing;
+                }
+            }
+        }
+        // SAFETY: `leaf_ptr` is non-null and permanently allocated.
+        // Exclusive `JOURNAL` write lock serializes writers; plain Release store avoids x86 CAS loop.
+        let leaf = unsafe { &*leaf_ptr };
+        leaf[page & (Self::L2_LEN - 1)].store(now, Release);
+    }
+
+    fn all_within(&self, first: usize, last: usize, taken: &[std::sync::atomic::AtomicU64], ranged: u64) -> bool {
+        use std::sync::atomic::Ordering::Acquire;
+        if last > Self::MAX_PAGES {
+            return false;
+        }
+        // Ultra-common fast path (~95% of buffers): single 64 KiB page.
+        if last == first + 1 {
+            let t = taken[0].load(Acquire).max(ranged);
+            if t == 0 {
+                return false;
+            }
+            if LAST_NOTE.load(Acquire) <= t {
+                return true;
+            }
+            let l0 = first >> Self::L0_SHIFT;
+            let mid_ptr = self.0[l0].load(Acquire);
+            if mid_ptr.is_null() {
+                return true;
+            }
+            // SAFETY: non-null and permanently allocated.
+            let mid = unsafe { &*mid_ptr };
+            let leaf_ptr = mid[(first >> Self::L1_SHIFT) & (Self::L1_LEN - 1)].load(Acquire);
+            if leaf_ptr.is_null() {
+                return true;
+            }
+            // SAFETY: non-null and permanently allocated.
+            let leaf = unsafe { &*leaf_ptr };
+            let w = leaf[first & (Self::L2_LEN - 1)].load(Acquire);
+            return w <= t;
+        }
+        if ranged == 0 && taken.iter().any(|at| at.load(Acquire) == 0) {
+            return false;
+        }
+        let last_note = LAST_NOTE.load(Acquire);
+        if ranged >= last_note && last_note > 0 {
+            return true;
+        }
+        let mut page = first;
+        while page < last {
+            let l0 = page >> Self::L0_SHIFT;
+            let mid_ptr = self.0[l0].load(Acquire);
+            if mid_ptr.is_null() {
+                page = ((l0 + 1) << Self::L0_SHIFT).min(last);
+                continue;
+            }
+            // SAFETY: non-null and permanently allocated.
+            let mid = unsafe { &*mid_ptr };
+            let l0_end = ((l0 + 1) << Self::L0_SHIFT).min(last);
+            while page < l0_end {
+                let l1 = (page >> Self::L1_SHIFT) & (Self::L1_LEN - 1);
+                let l1_end = (((page >> Self::L1_SHIFT) + 1) << Self::L1_SHIFT).min(l0_end);
+                let leaf_ptr = mid[l1].load(Acquire);
+                if leaf_ptr.is_null() {
+                    page = l1_end;
+                    continue;
+                }
+                // SAFETY: non-null and permanently allocated.
+                let leaf = unsafe { &*leaf_ptr };
+                while page < l1_end {
+                    let w = leaf[page & (Self::L2_LEN - 1)].load(Acquire);
+                    if w != 0 {
+                        let t = taken[page - first].load(Acquire).max(ranged);
+                        if w > t {
+                            return false;
+                        }
+                    }
+                    page += 1;
+                }
+            }
+        }
+        true
+    }
+
+    fn collect_range(&self, first: usize, last: usize) -> Vec<(usize, u64)> {
+        use std::sync::atomic::Ordering::Acquire;
+        if first >= last || last > Self::MAX_PAGES {
+            return Vec::new();
+        }
+        if last == first + 1 {
+            let l0 = first >> Self::L0_SHIFT;
+            let mid_ptr = self.0[l0].load(Acquire);
+            if mid_ptr.is_null() {
+                return Vec::new();
+            }
+            // SAFETY: non-null and permanently allocated.
+            let mid = unsafe { &*mid_ptr };
+            let leaf_ptr = mid[(first >> Self::L1_SHIFT) & (Self::L1_LEN - 1)].load(Acquire);
+            if leaf_ptr.is_null() {
+                return Vec::new();
+            }
+            // SAFETY: non-null and permanently allocated.
+            let leaf = unsafe { &*leaf_ptr };
+            let w = leaf[first & (Self::L2_LEN - 1)].load(Acquire);
+            return if w != 0 { vec![(first, w)] } else { Vec::new() };
+        }
+        let mut out = Vec::new();
+        let mut page = first;
+        while page < last {
+            let l0 = page >> Self::L0_SHIFT;
+            let mid_ptr = self.0[l0].load(Acquire);
+            if mid_ptr.is_null() {
+                page = ((l0 + 1) << Self::L0_SHIFT).min(last);
+                continue;
+            }
+            // SAFETY: non-null and permanently allocated.
+            let mid = unsafe { &*mid_ptr };
+            let l0_end = ((l0 + 1) << Self::L0_SHIFT).min(last);
+            while page < l0_end {
+                let l1 = (page >> Self::L1_SHIFT) & (Self::L1_LEN - 1);
+                let l1_end = (((page >> Self::L1_SHIFT) + 1) << Self::L1_SHIFT).min(l0_end);
+                let leaf_ptr = mid[l1].load(Acquire);
+                if leaf_ptr.is_null() {
+                    page = l1_end;
+                    continue;
+                }
+                // SAFETY: non-null and permanently allocated.
+                let leaf = unsafe { &*leaf_ptr };
+                while page < l1_end {
+                    let w = leaf[page & (Self::L2_LEN - 1)].load(Acquire);
+                    if w != 0 {
+                        out.push((page, w));
+                    }
+                    page += 1;
+                }
+            }
+        }
+        out
+    }
+
+    fn any_after(&self, first: usize, last: usize, since: u64) -> bool {
+        use std::sync::atomic::Ordering::Acquire;
+        if first >= last || last > Self::MAX_PAGES {
+            return false;
+        }
+        if last == first + 1 {
+            let l0 = first >> Self::L0_SHIFT;
+            let mid_ptr = self.0[l0].load(Acquire);
+            if mid_ptr.is_null() {
+                return false;
+            }
+            // SAFETY: non-null and permanently allocated.
+            let mid = unsafe { &*mid_ptr };
+            let leaf_ptr = mid[(first >> Self::L1_SHIFT) & (Self::L1_LEN - 1)].load(Acquire);
+            if leaf_ptr.is_null() {
+                return false;
+            }
+            // SAFETY: non-null and permanently allocated.
+            let leaf = unsafe { &*leaf_ptr };
+            return leaf[first & (Self::L2_LEN - 1)].load(Acquire) > since;
+        }
+        let mut page = first;
+        while page < last {
+            let l0 = page >> Self::L0_SHIFT;
+            let mid_ptr = self.0[l0].load(Acquire);
+            if mid_ptr.is_null() {
+                page = ((l0 + 1) << Self::L0_SHIFT).min(last);
+                continue;
+            }
+            // SAFETY: non-null and permanently allocated.
+            let mid = unsafe { &*mid_ptr };
+            let l0_end = ((l0 + 1) << Self::L0_SHIFT).min(last);
+            while page < l0_end {
+                let l1 = (page >> Self::L1_SHIFT) & (Self::L1_LEN - 1);
+                let l1_end = (((page >> Self::L1_SHIFT) + 1) << Self::L1_SHIFT).min(l0_end);
+                let leaf_ptr = mid[l1].load(Acquire);
+                if leaf_ptr.is_null() {
+                    page = l1_end;
+                    continue;
+                }
+                // SAFETY: non-null and permanently allocated.
+                let leaf = unsafe { &*leaf_ptr };
+                while page < l1_end {
+                    if leaf[page & (Self::L2_LEN - 1)].load(Acquire) > since {
+                        return true;
+                    }
+                    page += 1;
+                }
+            }
+        }
+        false
+    }
+}
+
+static WRITTEN_EPOCHS: PageEpochs = PageEpochs::new();
+static LAST_NOTE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Read by many threads at once (a submission's refreshes run on several),
 /// written only to note an answer: the kernel is asked, and view memory
 /// guarded, with the range held in [`ASKING`] and not under this lock. Under
@@ -336,28 +590,41 @@ pub(crate) fn lock_waits(frames: f64) -> String {
     )
 }
 
+struct AskingState {
+    held: Vec<(usize, usize)>,
+    waiters: usize,
+}
+
 /// The page ranges some thread is asking about: asking forgets what it
 /// answers, so until the answer is in the journal no other thread may ask
 /// about any of the same pages (it would be told they were not written).
 /// Taken before the journal's lock, never under it.
-static ASKING: (Mutex<Vec<(usize, usize)>>, Condvar) = (Mutex::new(Vec::new()), Condvar::new());
+static ASKING: (Mutex<AskingState>, Condvar) = (
+    Mutex::new(AskingState {
+        held: Vec::new(),
+        waiters: 0,
+    }),
+    Condvar::new(),
+);
 
 /// Pages `[first, last)` held in [`ASKING`] until dropped.
 struct Asking(usize, usize);
 
 impl Asking {
     fn hold(first: usize, last: usize) -> Asking {
-        let mut held = ASKING.0.lock().unwrap_or_else(|e| e.into_inner());
-        if held.iter().any(|&(a, b)| a < last && first < b) {
-            held = waited(0, || {
-                let mut held = held;
-                while held.iter().any(|&(a, b)| a < last && first < b) {
-                    held = ASKING.1.wait(held).unwrap_or_else(|e| e.into_inner());
+        let mut state = ASKING.0.lock().unwrap_or_else(|e| e.into_inner());
+        if state.held.iter().any(|&(a, b)| a < last && first < b) {
+            state.waiters += 1;
+            state = waited(0, || {
+                let mut state = state;
+                while state.held.iter().any(|&(a, b)| a < last && first < b) {
+                    state = ASKING.1.wait(state).unwrap_or_else(|e| e.into_inner());
                 }
-                held
+                state
             });
+            state.waiters -= 1;
         }
-        held.push((first, last));
+        state.held.push((first, last));
         Asking(first, last)
     }
 
@@ -369,12 +636,15 @@ impl Asking {
 
 impl Drop for Asking {
     fn drop(&mut self) {
-        let mut held = ASKING.0.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(i) = held.iter().position(|&r| r == (self.0, self.1)) {
-            held.swap_remove(i);
+        let mut state = ASKING.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = state.held.iter().position(|&r| r == (self.0, self.1)) {
+            state.held.swap_remove(i);
         }
-        drop(held);
-        ASKING.1.notify_all();
+        let wake = state.waiters > 0;
+        drop(state);
+        if wake {
+            ASKING.1.notify_all();
+        }
     }
 }
 
@@ -402,17 +672,19 @@ struct Askings(Vec<(usize, usize)>);
 impl Askings {
     /// `ranges`: page ranges in order, none touching another ([`merged`]).
     fn hold(ranges: Vec<(usize, usize)>) -> Askings {
-        let mut held = ASKING.0.lock().unwrap_or_else(|e| e.into_inner());
-        if held.iter().any(|&(a, b)| overlaps(&ranges, a, b)) {
-            held = waited(0, || {
-                let mut held = held;
-                while held.iter().any(|&(a, b)| overlaps(&ranges, a, b)) {
-                    held = ASKING.1.wait(held).unwrap_or_else(|e| e.into_inner());
+        let mut state = ASKING.0.lock().unwrap_or_else(|e| e.into_inner());
+        if state.held.iter().any(|&(a, b)| overlaps(&ranges, a, b)) {
+            state.waiters += 1;
+            state = waited(0, || {
+                let mut state = state;
+                while state.held.iter().any(|&(a, b)| overlaps(&ranges, a, b)) {
+                    state = ASKING.1.wait(state).unwrap_or_else(|e| e.into_inner());
                 }
-                held
+                state
             });
+            state.waiters -= 1;
         }
-        held.extend_from_slice(&ranges);
+        state.held.extend_from_slice(&ranges);
         Askings(ranges)
     }
 
@@ -425,14 +697,17 @@ impl Askings {
 
 impl Drop for Askings {
     fn drop(&mut self) {
-        let mut held = ASKING.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = ASKING.0.lock().unwrap_or_else(|e| e.into_inner());
         for range in &self.0 {
-            if let Some(i) = held.iter().position(|r| r == range) {
-                held.swap_remove(i);
+            if let Some(i) = state.held.iter().position(|r| r == range) {
+                state.held.swap_remove(i);
             }
         }
-        drop(held);
-        ASKING.1.notify_all();
+        let wake = state.waiters > 0;
+        drop(state);
+        if wake {
+            ASKING.1.notify_all();
+        }
     }
 }
 
@@ -683,15 +958,6 @@ fn join_page_ranges(ranges: &mut Vec<(usize, usize)>) {
 fn covered_by(ahead: &[(usize, usize)], first: usize, last: usize) -> bool {
     let idx = ahead.partition_point(|&(a, _)| a <= first);
     idx > 0 && last <= ahead[idx - 1].1
-}
-
-#[inline]
-fn written_in(written: &BTreeMap<usize, u64>, first: usize, last: usize) -> Vec<(usize, u64)> {
-    if last == first + 1 {
-        written.get(&first).map(|&w| vec![(first, w)]).unwrap_or_default()
-    } else {
-        written.range(first..last).map(|(&p, &w)| (p, w)).collect()
-    }
 }
 
 fn ask_leftover(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, written: &mut Vec<(usize, u16)>) {
@@ -1150,6 +1416,33 @@ fn ask_rest(ranges: &[(usize, usize)]) {
     j.ahead = ahead;
 }
 
+/// `VICTORY_GUARD_FIRST` (on unless `0`, PR #4247): before a flush's updates are
+/// spread over worker threads, view memory spans that only guarding can answer are
+/// guarded once here on the flushing thread per contiguous run of touching blocks.
+/// Each span's worker `writes` call then hits `published` bits lock-free instead of
+/// queuing on the global `guards()` mutex.
+pub(crate) fn guard_first(ranges: &mut Vec<(usize, usize)>) {
+    if !crate::toggled!("VICTORY_GUARD_FIRST") || !light() || ranges.len() <= 1 {
+        return;
+    }
+    let ahead = journal().ahead.clone();
+    ranges.retain(|&(start, end)| {
+        let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+        start < end
+            && guarded(start, end)
+            && !published(start, end)
+            && !covered_by(&ahead, first, last)
+            && !owned(first, last)
+    });
+    if ranges.is_empty() {
+        return;
+    }
+    let runs = merged(ranges.iter().map(|&(start, end)| (start / BLOCK * BLOCK, end.div_ceil(BLOCK) * BLOCK)).collect());
+    for (start, end) in runs {
+        let _ = writes(start, end, true);
+    }
+}
+
 /// The submission's one asking stands no longer: its refreshes are done,
 /// or title memory was written in a way the journal was not told.
 pub(crate) fn ask_once_end() {
@@ -1263,10 +1556,10 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let j = journal();
     if covered_by(&j.ahead, first, last) {
-        return Some((j.ahead_asked, written_in(&j.written, first, last)));
+        return Some((j.ahead_asked, WRITTEN_EPOCHS.collect_range(first, last)));
     }
     // Its owner tells its writes: an asking of its own, with nothing asked.
-    owned(first, last).then(|| (next_asking(), written_in(&j.written, first, last)))
+    owned(first, last).then(|| (next_asking(), WRITTEN_EPOCHS.collect_range(first, last)))
 }
 
 /// The pages of `[start, end)` (whole pages) as last written, for pages
@@ -1275,7 +1568,7 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
 /// kernel just reported. `None` if the memory is not write-watched (nor,
 /// with `guarded`, view memory, which is then guarded).
 pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Vec<(usize, u64)>)> {
-    writes_with(start, end, guarded, |j, first, last| written_in(&j.written, first, last))
+    writes_with(start, end, guarded, |_j, first, last| WRITTEN_EPOCHS.collect_range(first, last))
 }
 
 /// Asks the same journal as [`writes`] when only the presence of a newer
@@ -1286,11 +1579,7 @@ pub(crate) fn writes_since(start: usize, end: usize, guarded: bool, since: u64) 
         if since >= j.last_note {
             return false;
         }
-        if last == first + 1 {
-            j.written.get(&first).is_some_and(|&w| w > since)
-        } else {
-            j.written.range(first..last).any(|(_, &w)| w > since)
-        }
+        WRITTEN_EPOCHS.any_after(first, last, since)
     })
 }
 
@@ -1383,54 +1672,56 @@ fn writes_with<T>(
     Some(answer)
 }
 
-/// Held across a small slice of [`nothing_new`] checks so worker threads do
-/// not bounce `JOURNAL`'s global `SRWLOCK` cache line twice per buffer copy.
-pub(crate) struct JournalRead(std::sync::RwLockReadGuard<'static, Journal>);
-
-pub(crate) fn read_journal() -> JournalRead {
-    JournalRead(journal())
+/// Lock-free check using a caller-snapshotted `ahead` list and `WRITTEN_EPOCHS`
+/// (zero `JOURNAL` lock acquisitions and zero `BTreeMap` walks).
+pub(crate) fn nothing_new_with(
+    ahead: &[(usize, usize)],
+    start: usize,
+    end: usize,
+    base: usize,
+    copied_at: &[std::sync::atomic::AtomicU64],
+    ranged: u64,
+) -> bool {
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    let known = published(start, end);
+    #[cfg(feature = "diagnostics")]
+    if known {
+        crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
+    }
+    let known = known || owned(first, last);
+    if !known && !covered_by(ahead, first, last) {
+        return false;
+    }
+    let Some(taken) = first.checked_sub(base).and_then(|from| copied_at.get(from..last - base)) else {
+        return false;
+    };
+    WRITTEN_EPOCHS.all_within(first, last, taken, ranged)
 }
 
-impl JournalRead {
-    /// Returns the journal's monotonic stamp if `[start, end)` is covered by
-    /// the active `ask_ahead` / `ask_once` snapshot (`j.ahead`), or `None` if
-    /// uncovered or saturated.
-    #[inline]
-    pub(crate) fn ahead_seq_if_covered(&self, start: usize, end: usize) -> Option<u32> {
-        let j = &*self.0;
-        if j.ahead_seq == 0 || j.ahead_seq == u32::MAX {
-            return None;
-        }
-        let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-        covered_by(&j.ahead, first, last).then_some(j.ahead_seq)
+/// Lock-free single-copy check: skips `JOURNAL` entirely when `published` or
+/// `owned`, otherwise borrows `journal().ahead` without cloning, and checks
+/// `WRITTEN_EPOCHS` in O(1).
+pub(crate) fn nothing_new_single(
+    start: usize,
+    end: usize,
+    base: usize,
+    copied_at: &[std::sync::atomic::AtomicU64],
+    ranged: u64,
+) -> bool {
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    let known = published(start, end);
+    #[cfg(feature = "diagnostics")]
+    if known {
+        crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
     }
-
-    #[inline]
-    pub(crate) fn nothing_new(&self, start: usize, end: usize, base: usize, copied: &[u64], ranged: u64) -> bool {
-        let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-        let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
-            return false;
-        };
-        if ranged == 0 && taken.contains(&0) {
-            return false;
-        }
-        let known = published(start, end);
-        #[cfg(feature = "diagnostics")]
-        if known {
-            crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
-        }
-        let j = &*self.0;
-        if !known && !covered_by(&j.ahead, first, last) {
-            return false;
-        }
-        if last == first + 1 {
-            let since = taken[0].max(ranged);
-            j.last_note <= since || j.written.get(&first).is_none_or(|&write| write <= since)
-        } else {
-            (ranged >= j.last_note && j.last_note > 0)
-                || j.written.range(first..last).all(|(&page, &write)| write <= taken[page - first].max(ranged))
-        }
+    let known = known || owned(first, last);
+    if !known && !covered_by(&journal().ahead, first, last) {
+        return false;
     }
+    let Some(taken) = first.checked_sub(base).and_then(|from| copied_at.get(from..last - base)) else {
+        return false;
+    };
+    WRITTEN_EPOCHS.all_within(first, last, taken, ranged)
 }
 
 /// Whether nothing of `[start, end)` was written that a copy with the notes
@@ -1439,6 +1730,7 @@ impl JournalRead {
 /// taken whole, or 0) does not hold, as [`writes`] would answer with nothing
 /// asked: the submission's asking covers the range, or its blocks are known
 /// by their bits. `false` if something would have to be asked.
+#[cfg(test)]
 pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64], ranged: u64) -> bool {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {

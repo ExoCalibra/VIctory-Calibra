@@ -1141,6 +1141,36 @@ pub(crate) fn constant_slot(
     }
 }
 
+/// Batched [`constant_slot`] (c2ed6561): acquires `SHADER_HEAPS` once per batch,
+/// caches the last resolved `HostHeap`, and reuses the caller-fetched `buffer_gpu`
+/// base address instead of repeating `GetGPUVirtualAddress()` per slot.
+#[cfg(windows)]
+pub(crate) fn constant_slots_batch(
+    buffer: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    buffer_gpu: u64,
+    slots: impl IntoIterator<Item = (usize, u32, u64, u32)>,
+) {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut cached: (usize, Option<&host::HostHeap>) = (0, None);
+    for (heap, index, gpu, size) in slots {
+        let host = if heap == cached.0 && heap != 0 {
+            cached.1
+        } else {
+            let resolved = if heaps.iter().any(|&(_, _, h)| h == heap) {
+                // SAFETY: registered heaps are live while `SHADER_HEAPS` is held.
+                unsafe { &*(heap as *const Heap) }.host.get().and_then(|h| h.as_ref())
+            } else {
+                None
+            };
+            cached = (heap, resolved);
+            resolved
+        };
+        if let Some(host) = host {
+            host.constant_at_with_base(index, buffer, buffer_gpu, gpu, size);
+        }
+    }
+}
+
 /// Hardware ray tracing: points the shader-visible heaps' slots that view the
 /// console structure at `console_va` at the host structure `host_va`, just
 /// built or made again elsewhere ([`host::HostHeap::refresh_tlas`]). (Ported
@@ -1608,14 +1638,74 @@ impl ViewShapes {
     /// The view of placed memory [`placed_words`] named.
     fn placed_of(&self, i: u32, generation: u32) -> Option<View> {
         let payload = payload(i, generation);
-        let address = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
-        let &(unordered, resource, rest) = self.shapes.get((payload >> PLACED_ADDRESS_BITS) as usize)?;
-        let mut desc = [0u32; 16];
-        desc[..10].copy_from_slice(&rest[..10]);
-        (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
-        desc[12..].copy_from_slice(&rest[10..]);
-        Some(View::Placed(unordered, resource, desc))
+        let shape = self.shapes.get((payload >> PLACED_ADDRESS_BITS) as usize)?;
+        Some(placed_from(shape, payload))
     }
+}
+
+/// Per-thread direct-mapped cache slots for placed-view shapes (PR #2804).
+const SHAPE_CACHE_LEN: usize = 1024;
+
+thread_local! {
+    static SHAPES_BY_NUMBER: std::cell::RefCell<Vec<Option<(u32, Shape)>>> = const { std::cell::RefCell::new(Vec::new()) };
+    static NUMBERS_BY_SHAPE: std::cell::RefCell<Vec<Option<(Shape, u32)>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// `VICTORY_SHAPE_CACHE` (on unless `0`, PR #2804): caches append-only placed-view
+/// shapes per thread so 8 `VICTORY_THIN` translators avoid `VIEW_SHAPES` RwLock
+/// contention (~8-11% of thin-thread CPU).
+fn shape_cache() -> bool {
+    crate::toggled!("VICTORY_SHAPE_CACHE")
+}
+
+#[inline]
+fn cached_shape_id(shape: &Shape) -> Option<u32> {
+    use std::hash::BuildHasher;
+    let slot = std::hash::BuildHasherDefault::<FxHasher>::default().hash_one(shape) as usize & (SHAPE_CACHE_LEN - 1);
+    NUMBERS_BY_SHAPE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.is_empty() {
+            cache.resize(SHAPE_CACHE_LEN, None);
+        }
+        if let Some((kept, number)) = &cache[slot]
+            && kept == shape
+        {
+            return Some(*number);
+        }
+        let number = shapes_read().shape_index.get(shape).copied()?;
+        cache[slot] = Some((*shape, number));
+        Some(number)
+    })
+}
+
+#[inline]
+fn cached_shape(number: u32) -> Option<Shape> {
+    let slot = number as usize & (SHAPE_CACHE_LEN - 1);
+    SHAPES_BY_NUMBER.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.is_empty() {
+            cache.resize(SHAPE_CACHE_LEN, None);
+        }
+        if let Some((kept, shape)) = &cache[slot]
+            && *kept == number
+        {
+            return Some(*shape);
+        }
+        let shape = *shapes_read().shapes.get(number as usize)?;
+        cache[slot] = Some((number, shape));
+        Some(shape)
+    })
+}
+
+#[inline]
+fn placed_from(shape: &Shape, payload: u64) -> View {
+    let address = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
+    let &(unordered, resource, rest) = shape;
+    let mut desc = [0u32; 16];
+    desc[..10].copy_from_slice(&rest[..10]);
+    (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+    desc[12..].copy_from_slice(&rest[10..]);
+    View::Placed(unordered, resource, desc)
 }
 
 impl Views {
@@ -1703,7 +1793,11 @@ fn words_for(view: View) -> [u32; 2] {
                 let (shape, address) = shape_of(*unordered, resource, desc);
                 if address >> PLACED_ADDRESS_BITS == 0 {
                     // Nearly every placed view has a shape seen before.
-                    let known = shapes_read().shape_index.get(&shape).copied();
+                    let known = if shape_cache() {
+                        cached_shape_id(&shape)
+                    } else {
+                        shapes_read().shape_index.get(&shape).copied()
+                    };
                     let shape = known.or_else(|| shapes_write().shape(shape));
                     if let Some(shape) = shape {
                         NAMED_WHOLE[1].fetch_add(1, Relaxed);
@@ -2144,6 +2238,11 @@ fn view_at(i: u32, generation: u32) -> Option<View> {
             (*current == generation).then(|| view.clone())
         }
         CONSTANT => Some(constant_of(i, generation)),
+        PLACED if shape_cache() => {
+            let payload = payload(i, generation);
+            let shape = cached_shape((payload >> PLACED_ADDRESS_BITS) as u32)?;
+            Some(placed_from(&shape, payload))
+        }
         PLACED => shapes_read().placed_of(i, generation),
         _ => None,
     }
