@@ -254,11 +254,30 @@ struct Journal {
     kept: bool,
 }
 
-/// Snapshot of the current `ahead` page ranges into a reusable buffer so
-/// batched lock-free [`nothing_new_with`] checks avoid locking [`JOURNAL`] or allocating.
-pub(crate) fn ahead_snapshot_into(out: &mut Vec<(usize, usize)>) {
+/// Monotonic generation bumped under the exclusive `JOURNAL` lock whenever
+/// `Journal::ahead` is modified. Lets callers reuse a cached snapshot across
+/// flushes with a single atomic load and zero locks/copies while `ahead` is
+/// unchanged (e.g. throughout a submission with `KEPT` active).
+static AHEAD_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[inline]
+fn bump_ahead_gen() {
+    AHEAD_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+
+/// Generation-checked snapshot of the current `ahead` page ranges into a
+/// reusable buffer: returns immediately with zero locks and zero copies when
+/// `Journal::ahead` has not changed since `*cached_gen` was recorded.
+pub(crate) fn ahead_snapshot_cached(out: &mut Vec<(usize, usize)>, cached_gen: &mut u64) {
+    let current = AHEAD_GEN.load(std::sync::atomic::Ordering::Acquire);
+    if *cached_gen == current && current != 0 {
+        return;
+    }
+    let j = journal();
+    let after = AHEAD_GEN.load(std::sync::atomic::Ordering::Acquire);
     out.clear();
-    out.extend_from_slice(&journal().ahead);
+    out.extend_from_slice(&j.ahead);
+    *cached_gen = after;
 }
 
 /// 3-level lock-free page-write epoch table mirroring [`Journal::written`] for 128 TiB of 64 KiB pages.
@@ -1042,6 +1061,7 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     if !j.kept {
         j.ahead_asked = now;
         j.ahead = asked;
+        bump_ahead_gen();
     }
 }
 
@@ -1189,6 +1209,7 @@ pub(crate) fn ask_ahead_done() {
     let mut j = journal_mut();
     if !j.kept {
         j.ahead.clear();
+        bump_ahead_gen();
     }
 }
 
@@ -1268,6 +1289,7 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     j.kept = !asked.is_empty();
     KEPT.store(j.kept, std::sync::atomic::Ordering::Release);
     j.ahead = asked;
+    bump_ahead_gen();
 }
 
 /// `VICTORY_ASK_FIRST=1` (off by default; with [`once`]): a submission's one
@@ -1414,6 +1436,7 @@ fn ask_rest(ranges: &[(usize, usize)]) {
     j.kept = !ahead.is_empty();
     KEPT.store(j.kept, std::sync::atomic::Ordering::Release);
     j.ahead = ahead;
+    bump_ahead_gen();
 }
 
 /// `VICTORY_GUARD_FIRST` (on unless `0`, PR #4247): before a flush's updates are
@@ -1457,6 +1480,7 @@ pub(crate) fn ask_once_end() {
         j.kept = false;
         KEPT.store(false, std::sync::atomic::Ordering::Release);
         j.ahead.clear();
+        bump_ahead_gen();
     }
 }
 
@@ -1710,6 +1734,7 @@ pub(crate) fn nothing_new_with(
 /// Lock-free single-copy check: skips `JOURNAL` entirely when `published` or
 /// `owned`, otherwise borrows `journal().ahead` without cloning, and checks
 /// `WRITTEN_EPOCHS` in O(1).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn nothing_new_single(
     start: usize,
     end: usize,
@@ -6884,5 +6909,26 @@ mod blocks_all_tests {
         }
         assert!(Blocks::new().all(5, 5));
         assert!(!Blocks::new().all(5, 6));
+    }
+
+    #[test]
+    fn ahead_snapshot_cached_reuses_until_gen_bumps() {
+        let mut snap = Vec::new();
+        let mut cached = 0u64;
+        super::ahead_snapshot_cached(&mut snap, &mut cached);
+        assert_ne!(cached, 0, "initial cached snapshot must record non-zero generation");
+        let first_gen = cached;
+
+        // Sentinel entry proves a fast-path hit does not clear/re-copy `snap`.
+        snap.push((0xdead_beef, 0xdead_bef0));
+        super::ahead_snapshot_cached(&mut snap, &mut cached);
+        assert_eq!(cached, first_gen);
+        assert_eq!(snap.last().copied(), Some((0xdead_beef, 0xdead_bef0)));
+
+        // Bumping the generation invalidates the cache and refreshes from `JOURNAL`.
+        super::bump_ahead_gen();
+        super::ahead_snapshot_cached(&mut snap, &mut cached);
+        assert!(cached > first_gen);
+        assert_ne!(snap.last().copied(), Some((0xdead_beef, 0xdead_bef0)));
     }
 }

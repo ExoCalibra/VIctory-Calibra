@@ -183,9 +183,8 @@ struct Last {
     asked: u64,
     /// The frame a partly mapped texture was last read in.
     partial: Option<u64>,
-    /// Until this frame a guarded texture is hashed at every check: its
-    /// first checks, and after the hash found a change the guard had not
-    /// seen ([`hot_textures`]). 0: not checked under the guard yet.
+    /// Until this frame a guarded texture is hashed at every check, after
+    /// the hash found a change the guard had not seen ([`hot_textures`]).
     hot_until: u64,
     /// Linear planes the CPU writes ([`Staging::movie_plane`]): the digest of
     /// the memory at the last asking ([`Staging::plane_unchanged`]), the frame
@@ -254,8 +253,8 @@ fn plane_same() -> bool {
 static PLANES: [std::sync::atomic::AtomicU64; 3] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
-/// Frames a guarded texture is hashed at every check from its first check,
-/// and after the hash found a change the guard did not see.
+/// Frames a guarded texture is hashed at every check after the hash found a
+/// change the guard did not see.
 const HOT_FRAMES: u64 = 64;
 
 /// Whether a guarded texture whose memory the hash found changed although
@@ -266,13 +265,42 @@ const HOT_FRAMES: u64 = 64;
 /// to eight frames late and in turns: the boot logo video and the loading
 /// animation flickered between old and new pictures (fx-flicker run 1441:
 /// the presented picture cycled through three, a new one every eight
-/// frames). A texture also starts hot, for the ones written that way from
-/// the start (the six-star screen of the first seconds, which the hash
-/// never caught changing). `VICTORY_TEXTURE_HOT=0`: every eighth frame
-/// only, as before.
+/// frames). A new texture starts cold (PR #4509): with every new texture hot
+/// for its first 64 frames, area-streaming texture passes spiked to 41 ms vs
+/// 4.5 ms cold. `VICTORY_TEXTURE_HOT=0`: every Nth frame only.
 fn hot_textures() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_HOT").is_none_or(|v| v != "0"))
+}
+
+/// Every how many frames a guarded texture nothing wrote is hashed all the
+/// same, for what the guard cannot see (a write to its pages through another
+/// view): `VICTORY_TEXTURE_HASH_EVERY=<n>` (8 unless given; 1 to 1,024; PR #4530).
+/// The textures take turns by their address. A larger number hashes less per
+/// frame and finds such a change later (n frames at most).
+fn hash_every() -> u64 {
+    static EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *EVERY.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_HASH_EVERY")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(8)
+            .clamp(1, 1024)
+    })
+}
+
+/// Where in the turn's frames a texture's turn falls (PR #1712). By its 64 KB
+/// block alone, big textures at aligned addresses share one turn, so most of
+/// the bytes are hashed on one frame and little on the others.
+/// `VICTORY_TEXTURE_TURN_SPREAD=1` mixes the page number instead, so the same
+/// bytes spread uniformly over all frames.
+fn turn_phase(start: usize) -> u64 {
+    static SPREAD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *SPREAD.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_TURN_SPREAD").is_some_and(|v| v == "1")) {
+        (start as u64 >> 12).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 40
+    } else {
+        (start >> 16) as u64
+    }
 }
 
 // SAFETY: the staging mapping is written only at submission, under
@@ -2081,18 +2109,12 @@ impl Staging {
             && *GUARD.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_GUARD").is_none_or(|v| v != "0"))
             && let Some((now, changed)) = waited(1, || crate::watch::writes_since(start, start + size, true, last.asked))
         {
-            const HASH_EVERY: u64 = 8;
             let unwritten = last.asked != 0 && !changed;
             last.asked = now;
             let frame = crate::frame::current();
             let turn = frame
-                .wrapping_add((start >> 16) as u64)
-                .is_multiple_of(HASH_EVERY);
-            // A texture starts hot: one written that way from its first
-            // frames on changes before the hash has ever caught it.
-            if last.hot_until == 0 {
-                last.hot_until = frame + HOT_FRAMES;
-            }
+                .wrapping_add(turn_phase(start))
+                .is_multiple_of(hash_every());
             let hot = hot_textures() && frame < last.hot_until;
             if !exact && unwritten && !turn && !hot {
                 return 0;

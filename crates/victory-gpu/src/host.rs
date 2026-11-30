@@ -10448,6 +10448,8 @@ struct Batch {
     front_spans: Vec<(usize, usize, usize)>,
     front_given: Vec<u32>,
     ahead_snap: Vec<(usize, usize)>,
+    /// Generation of `watch`'s `ahead` list held in `ahead_snap` (0: uninitialized).
+    ahead_gen: u64,
     gpu_writes_seen: std::collections::HashSet<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
     declared: Vec<Declared>,
     declared_at: ByCopy<usize>,
@@ -10751,6 +10753,7 @@ impl Batch {
         self.front_spans.clear();
         self.front_given.clear();
         self.ahead_snap.clear();
+        self.ahead_gen = 0;
         self.gpu_writes_seen.clear();
         self.declared.clear();
         self.declared_at.clear();
@@ -10853,6 +10856,13 @@ impl Batch {
         }
     }
 
+    /// Refreshes `self.ahead_snap` only if `watch`'s `ahead` list has changed
+    /// since the last snapshot (1 atomic load on the common unchanged path).
+    #[inline]
+    fn ensure_ahead_snap(&mut self) {
+        crate::watch::ahead_snapshot_cached(&mut self.ahead_snap, &mut self.ahead_gen);
+    }
+
     /// Before shaders are given a range of `shadow`'s copy: its pending
     /// refresh is done, the others stay pending.
     fn flush_one(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>) {
@@ -10878,7 +10888,15 @@ impl Batch {
             self.index.insert(std::sync::Arc::as_ptr(&moved.0) as usize, at);
         }
         let started = std::time::Instant::now();
-        if !(crate::watch::light() && shadow.nothing_new(from, to - from)) {
+        let skipped = if crate::watch::light() {
+            self.ensure_ahead_snap();
+            shadow.nothing_new_with(&self.ahead_snap, from, to - from)
+        } else {
+            false
+        };
+        if skipped {
+            FLUSHES[2].fetch_add(1, Ordering::Relaxed);
+        } else {
             Self::update(&shadow, from, to);
         }
         let ns = started.elapsed().as_nanos() as u64;
@@ -11005,7 +11023,7 @@ impl Batch {
         let many = self.front_spans.len() > FEW;
         let (mut all, mut skipped) = (0u64, 0u64);
         let mut work_spans: Vec<(u32, usize, usize)> = Vec::with_capacity(self.front_spans.len());
-        crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
+        self.ensure_ahead_snap();
         if !many {
             let ahead_snap = &self.ahead_snap;
             for (key, from, to) in self.front_spans.drain(..) {
@@ -11039,7 +11057,7 @@ impl Batch {
                 .map(|&(_, from, to)| (from, to))
                 .collect();
             crate::watch::ask_ahead(&ranges);
-            crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
+            self.ensure_ahead_snap();
         }
         // PR #4247 (`VICTORY_GUARD_FIRST`): pre-guard touching unguarded view-memory
         // spans once on the submitting thread so workers hit lock-free published bits
@@ -11150,7 +11168,7 @@ impl Batch {
         }
         let started = std::time::Instant::now();
         let before = PREPARING[0].load(Ordering::Relaxed);
-        crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
+        self.ensure_ahead_snap();
         if due.len() > 1 {
             self.guard_ranges.clear();
             self.guard_ranges.extend(due.iter().map(|&(_, from, to)| (from, to)));
@@ -11271,7 +11289,7 @@ impl Batch {
         const FEW: usize = 256;
         let light = crate::watch::light();
         if light {
-            crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
+            self.ensure_ahead_snap();
         }
         if light && self.refreshes.len() <= FEW {
             let started = std::time::Instant::now();
@@ -11294,7 +11312,7 @@ impl Batch {
                 .collect();
             crate::watch::ask_ahead(&ranges);
             if light {
-                crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
+                self.ensure_ahead_snap();
             }
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
