@@ -59,6 +59,8 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_RELAY", "2"),
     ("VICTORY_RELAY_COPY", "1"),
     ("VICTORY_WIDE_BACK", "1"),
+    ("VICTORY_LAND_CAPTURE", "1"),
+    ("VICTORY_LAND_CAPTURE_MB", "128"),
     ("VICTORY_CARD_REHASH_RUNS", "1"),
     ("VICTORY_JOIN_COPIES", "1"),
     ("VICTORY_CARD_STEPS", "2"),
@@ -129,6 +131,8 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_PIPELINE_BOOK", "1"),
     ("VICTORY_PIPELINE_NOW_FIRST", "1"),
     ("VICTORY_PIPELINE_WAIT_ONCE_MS", "50"),
+    ("VICTORY_PIPELINE_COMPUTE_WAIT_MS", "200"),
+    ("VICTORY_PIPELINE_COMPUTE_WAIT_ONCE_MS", "200"),
     // Memory stack (skornuta): texture slots left unused are given back off-thread, old command allocators
     // are taken anew, small buffers share card memory
     ("VICTORY_SLOT_EVICT", "1"),
@@ -144,9 +148,11 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_LAZY_NARROW", "1"),
     ("VICTORY_MAP_ONCE", "1"),
     ("VICTORY_DEFER_LIST_RECYCLE", "1"),
-    ("VICTORY_TEXTURE_SOFT_MB", "4096"),
+    ("VICTORY_TEXTURE_SOFT_MB", "3000"),
     ("VICTORY_TEXTURE_KEEP_FREE_MB", "512"),
     ("VICTORY_SWEEP_PRESSED_MS", "3000"),
+    ("VICTORY_TEXTURE_HASH_EVERY", "64"),
+    ("VICTORY_TEXTURE_TURN_SPREAD", "1"),
 ];
 
 /// Path settings a start keeps from its surroundings; every other

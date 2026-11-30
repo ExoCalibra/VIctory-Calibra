@@ -84,6 +84,7 @@ $settings = @{
     # Submission and copy machinery (wide chunking, coalesced joins, hot helpers, indirect merge & wait-spin)
     VICTORY_THIN = '1'; VICTORY_JOIN_PARTS = '8'; VICTORY_JOIN_LISTS = '96'
     VICTORY_RELAY = '2'; VICTORY_RELAY_COPY = '1'; VICTORY_WIDE_BACK = '1'
+    VICTORY_LAND_CAPTURE = '1'; VICTORY_LAND_CAPTURE_MB = '128'
     VICTORY_CARD_REHASH_RUNS = '1'; VICTORY_JOIN_COPIES = '1'; VICTORY_CARD_STEPS = '2'
     # Driving CPU/submit stack: skip identical tables, quiet/shared waits, UAV barrier folding,
     # lazy compare & narrow card_steps for large heaps, single-lock MAP_ONCE, deferred list recycle
@@ -107,7 +108,8 @@ $settings = @{
     VICTORY_ALIAS_TARGETS = '0'
     VICTORY_TEXTURE_POOL = '1'; VICTORY_RIPE_BLOCKS = '0'; VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_TEXTURE_CATCHUP = '0'
     VICTORY_TEXTURE_STAGE_MS = '12'; VICTORY_LEVELS_ON_DEMAND = '0'; VICTORY_TEXTURE_ROOM_PERCENT = '76'
-    VICTORY_TEXTURE_SOFT_MB = '4096'; VICTORY_TEXTURE_KEEP_FREE_MB = '512'; VICTORY_SWEEP_PRESSED_MS = '3000'
+    VICTORY_TEXTURE_SOFT_MB = '3000'; VICTORY_TEXTURE_KEEP_FREE_MB = '512'; VICTORY_SWEEP_PRESSED_MS = '3000'
+    VICTORY_TEXTURE_HASH_EVERY = '64'; VICTORY_TEXTURE_TURN_SPREAD = '1'
     VICTORY_PRELUDE_UPLOADS = '1'; VICTORY_SHOW_NEW_LATER = '1'; VICTORY_POOL_SMALL = '0'; VICTORY_TABLED_REREAD = '1'
     VICTORY_QUEUE_HOST_TEXTURES = '0'
     # Descriptor heaps' records (8-page batches = -5 ms vs SYNC_FINE=1; 393K dynamic slots stops area-streaming draw drops)
@@ -127,11 +129,13 @@ $settings = @{
     VICTORY_LEAVE_OUT = '02384a60fda6f2d0,731a39171b568298'
     # Pipelines the title makes are written down; waited-on pipelines jump to the front;
     # cap live-gameplay workers to 6 on 8C/16T so thin-list & submit threads are not starved
-    # (12 during offline -Preload), and cap non-screen cold draw waits to 50 ms so new
-    # driving shaders never freeze a frame for half a second.
+    # (12 during offline -Preload), cap non-screen cold draw waits to 50 ms, and bound
+    # non-screen compute waits to 200 ms shared/once so giant cold RT compute shaders compile
+    # on workers instead of freezing frames for 3-8 seconds.
     VICTORY_PIPELINE_BOOK = '1'; VICTORY_PIPELINE_NOW_FIRST = '1'
     VICTORY_PIPELINE_WORKERS = if ($preload) { '12' } else { '6' }
     VICTORY_PIPELINE_WAIT_ONCE_MS = '50'
+    VICTORY_PIPELINE_COMPUTE_WAIT_MS = '200'; VICTORY_PIPELINE_COMPUTE_WAIT_ONCE_MS = '200'
     # Memory stack (skornuta): unused texture slots given back off-thread, old allocators taken anew, small buffers packed
     VICTORY_SLOT_EVICT = '1'; VICTORY_SLOT_EVICT_ASIDE = '1'
     VICTORY_ALLOCATOR_TRIM = '1'
