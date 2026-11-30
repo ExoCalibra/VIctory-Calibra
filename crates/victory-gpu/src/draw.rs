@@ -206,6 +206,31 @@ thread_local! {
     static PASS_BUDGET: std::cell::Cell<Option<(u64, u64, bool)>> = const { std::cell::Cell::new(None) };
 }
 
+/// Whether the reflections' miss program is left out for the rays of `layer`
+/// (its first root constant), `keep` being `VICTORY_RAYMISS_KEEP=1` and
+/// `estimated` the reflection stand-in following the program
+/// (`VICTORY_AMBIENT_SPECULAR`, `crate::ambient::on(Role::Miss)`).
+fn miss_left_out(keep: bool, estimated: bool, layer: u32) -> bool {
+    !keep && !estimated && layer == crate::ambient::MISS_OPAQUE
+}
+
+#[cfg(test)]
+mod miss_tests {
+    use super::miss_left_out;
+    use crate::ambient::{MISS_ALPHA, MISS_OPAQUE};
+
+    #[test]
+    fn only_the_opaque_layers_miss_program_is_left_out_and_not_with_the_estimate() {
+        assert!(miss_left_out(false, false, MISS_OPAQUE));
+        assert!(!miss_left_out(false, false, MISS_ALPHA));
+        assert!(!miss_left_out(false, false, MISS_ALPHA + 1));
+        assert!(!miss_left_out(false, false, u32::MAX));
+        assert!(!miss_left_out(true, false, MISS_OPAQUE));
+        // The reflection stand-in follows the program: the opaque layer's runs too.
+        assert!(!miss_left_out(false, true, MISS_OPAQUE));
+    }
+}
+
 /// Whether [`State::bring_bake_sources`] synchronously uploads the exact
 /// textures referenced by a decoration bake draw (`VICTORY_BAKE_SOURCES=0`: off).
 fn bake_sources_on() -> bool {
@@ -776,6 +801,13 @@ fn sample_mask_on() -> bool {
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) fn dropped_now() -> u64 {
     crate::counts::total(crate::counts::DROPPED)
+}
+
+/// Of the draws dropped so far, those not left out on purpose: what the
+/// explainer calls draws whose shaders cannot be converted yet (#3842).
+pub(crate) fn missing_now() -> u64 {
+    crate::counts::total(crate::counts::DROPPED)
+        .saturating_sub(crate::counts::total(crate::counts::DROPPED_LEFT_OUT))
 }
 
 /// Draws, mesh dispatches and dispatches recorded but not run on the host
@@ -4382,21 +4414,21 @@ impl State {
             .unwrap_or(u32::MAX)
     }
 
-    /// Whether this dispatch of `p` is the reflections' miss program for opaque or transparent
-    /// surfaces, which is left out (`VICTORY_RAYMISS_KEEP=1`: run, as before). Without the
-    /// ray-tracing structures nearly every ray the screen-space march does not resolve reaches it,
-    /// and it gives each the sky's light: on floors seen at a grazing angle, a white grain the
-    /// title's denoiser cannot smooth (play session 2026-11-27, the house's parquet). Left out,
-    /// those rays keep what the screen-space passes found. Water's are kept: without them its
-    /// reflections hold earlier frames' bytes.
+    /// Whether this dispatch of `p` is the reflections' miss program for opaque surfaces, left
+    /// out when no reflection stand-in follows it (`VICTORY_RAYMISS_KEEP=1`: run, as before).
+    /// See [`miss_left_out`] for the other layers and the stand-in (#3580).
     fn sky_miss_left_out(&self, p: &HostPipeline) -> bool {
         static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        !*KEEP.get_or_init(|| crate::switch::on("VICTORY_RAYMISS_KEEP"))
-            // With the structure builder running the rays that reach it really
-            // found nothing, and the sky's light is what they should take.
-            && !crate::pipeline::builder_runs()
-            && p.stages.first().and_then(|s| s.shader.ambient) == Some(crate::ambient::Role::Miss)
-            && matches!(self.miss_layer(p), crate::ambient::MISS_OPAQUE | crate::ambient::MISS_ALPHA)
+        let role = crate::ambient::Role::Miss;
+        // With the structure builder running the rays that reach it really
+        // found nothing, and the sky's light is what they should take.
+        !crate::pipeline::builder_runs()
+            && p.stages.first().and_then(|s| s.shader.ambient) == Some(role)
+            && miss_left_out(
+                *KEEP.get_or_init(|| crate::switch::on("VICTORY_RAYMISS_KEEP")),
+                crate::ambient::on(role),
+                self.miss_layer(p),
+            )
     }
 
     /// In place of a left-out dispatch of the reflections' miss program: its
@@ -5901,7 +5933,7 @@ impl State {
             return false;
         };
         if kind == DISPATCH && self.sky_miss_left_out(p) {
-            once!("reflections' miss program left out for opaque and transparent surfaces (VICTORY_RAYMISS_KEEP=1 runs it)");
+            once!("reflections' miss program left out for opaque surfaces (no reflection stand-in; VICTORY_RAYMISS_KEEP=1 or VICTORY_AMBIENT_SPECULAR runs it)");
             self.zero_miss_output(list, p);
             return false;
         }

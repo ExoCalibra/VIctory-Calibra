@@ -166,7 +166,10 @@ impl Counters {
             get(&COPY_BACK[0]),
             get(&COPY_BACK[1]),
             get(&crate::shadow::CARD_STATS[0]),
-            crate::draw::dropped_now(),
+            // Not the draws left out on purpose: the F4 explainer would call
+            // the ray-tracing builder's, off by default, shaders that cannot be
+            // converted yet (#3842).
+            crate::draw::missing_now(),
             recording,
             crate::draw::drawn(),
         ])
