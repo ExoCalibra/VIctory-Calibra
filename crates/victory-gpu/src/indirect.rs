@@ -988,11 +988,13 @@ void main() {
                 }
                 warp.list.SetComputeRootSignature(&compare.root);
                 warp.list.SetPipelineState(&compare.pso);
-                let constants = [0u32, 0, size as u32, PIECES, 0, mode];
-                warp.list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+                let constants = [0u32, 0, size as u32, PIECES, 0, mode, 0, 0, 0];
+                warp.list.SetComputeRoot32BitConstants(0, 9, constants.as_ptr().cast(), 0);
                 warp.list.SetComputeRootShaderResourceView(1, now_gpu);
                 warp.list.SetComputeRootUnorderedAccessView(2, hashes_gpu);
                 warp.list.SetComputeRootUnorderedAccessView(3, differs_gpu);
+                warp.list.SetComputeRootUnorderedAccessView(4, differs_gpu);
+                warp.list.SetComputeRootUnorderedAccessView(5, differs_gpu);
                 warp.list.Dispatch(PIECES, 1, 1);
             }
             warp.submit_and_wait();
@@ -1033,6 +1035,100 @@ void main() {
         assert_eq!(run(&mut warp, 2), [0, 0, 0]);
     }
 
+    #[test]
+    fn warp_card_compare_captures_what_differs_into_the_plans_slots() {
+        let Some(gpu) = WarpHarness::new() else { return };
+        check_card_capture(gpu);
+    }
+
+    #[test]
+    #[ignore = "requires a hardware D3D12 adapter"]
+    fn hardware_card_compare_captures_what_differs_into_the_plans_slots() {
+        let gpu = WarpHarness::on(false).expect("a hardware D3D12 adapter");
+        check_card_capture(gpu);
+    }
+
+    fn check_card_capture(mut warp: WarpHarness) {
+        let compare = compile_cs(&warp.device, crate::host::CARD_COMPARE).expect("the card compare must compile");
+        const PIECE: usize = 64 << 10;
+        const PIECES: u32 = 4;
+        const SLOT: usize = 65600;
+        let size = PIECE * PIECES as usize;
+        let (_now, now_ptr, now_gpu) = warp.shared_buffer(size as u64);
+        let (_hashes, _, hashes_gpu) = warp.shared_buffer(16 * u64::from(PIECES));
+        let (_differs, _, differs_gpu) = warp.shared_buffer(64);
+        // Slots beside the four results, then a counter at byte 64.
+        let (_slots, slots_ptr, slots_gpu) = warp.shared_buffer(128);
+        let (_capture, capture_ptr, capture_gpu) = warp.shared_buffer((SLOT * 4) as u64);
+        let content: Vec<u8> = (0..size).map(|i| (i * 31 + i / 251) as u8).collect();
+        // SAFETY: the mapping holds `size` bytes.
+        unsafe { std::ptr::copy_nonoverlapping(content.as_ptr(), now_ptr, size) };
+        let run = |warp: &mut WarpHarness, mode: u32, base: u32, limit: u32| -> [u32; 4] {
+            // SAFETY: our open list, live buffers, the compare's own root
+            // signature; the mappings hold what is read and written.
+            unsafe {
+                for piece in 0..PIECES as usize {
+                    slots_ptr.cast::<u32>().add(piece).write_volatile(7);
+                }
+                slots_ptr.cast::<u32>().add(16).write_volatile(0);
+                warp.list.SetComputeRootSignature(&compare.root);
+                warp.list.SetPipelineState(&compare.pso);
+                let constants = [0u32, 0, size as u32, PIECES, 0, mode, 64, base, limit];
+                warp.list.SetComputeRoot32BitConstants(0, 9, constants.as_ptr().cast(), 0);
+                warp.list.SetComputeRootShaderResourceView(1, now_gpu);
+                warp.list.SetComputeRootUnorderedAccessView(2, hashes_gpu);
+                warp.list.SetComputeRootUnorderedAccessView(3, differs_gpu);
+                warp.list.SetComputeRootUnorderedAccessView(4, slots_gpu);
+                warp.list.SetComputeRootUnorderedAccessView(5, capture_gpu);
+                warp.list.Dispatch(PIECES, 1, 1);
+            }
+            warp.submit_and_wait();
+            // SAFETY: as above.
+            [0, 1, 2, 3].map(|piece| unsafe { slots_ptr.cast::<u32>().add(piece).read_volatile() })
+        };
+        // SAFETY (each): inside the mapping.
+        let set = |at: usize, value: u8| unsafe { now_ptr.add(at).write_volatile(value) };
+        let captured = |slot: u32| -> Vec<u8> {
+            // SAFETY: inside the capture's mapping, which the card has written.
+            unsafe { std::slice::from_raw_parts(capture_ptr.add((slot as usize - 1) * SLOT).cast_const(), PIECE).to_vec() }
+        };
+        // The hashes first (0), then nothing differs: no slot taken.
+        run(&mut warp, 0, 0, 0);
+        assert_eq!(run(&mut warp, 6, 0, 4), [0, 0, 0, 0]);
+        // Pieces 1 and 3 changed: each in a slot of its own, with its bytes
+        // as they are now.
+        set(PIECE + 77, content[PIECE + 77] ^ 0x11);
+        set(3 * PIECE + 5000, content[3 * PIECE + 5000] ^ 0x22);
+        let found = run(&mut warp, 6, 0, 4);
+        assert_eq!((found[0], found[2]), (0, 0));
+        let mut taken = [found[1], found[3]];
+        taken.sort_unstable();
+        assert_eq!(taken, [1, 2], "two slots, from the plan's first");
+        for piece in [1usize, 3] {
+            // SAFETY: inside the mapping.
+            let now = unsafe { std::slice::from_raw_parts(now_ptr.add(piece * PIECE).cast_const(), PIECE) };
+            assert!(captured(found[piece]) == now, "piece {piece} captured as it is");
+        }
+        // SAFETY: the counter, inside the mapping.
+        assert_eq!(unsafe { slots_ptr.cast::<u32>().add(16).read_volatile() }, 2);
+        // The hashes are the new ones (2): nothing differs again.
+        assert_eq!(run(&mut warp, 6, 0, 4), [0, 0, 0, 0]);
+        // Three pieces changed and one slot, from slot 2 on: one of them gets
+        // slot 3 (2 plus one), the others none (fetched).
+        for piece in [0usize, 1, 2] {
+            set(piece * PIECE + 9, content[piece * PIECE + 9] ^ 0x33);
+        }
+        let found = run(&mut warp, 6, 2, 1);
+        assert_eq!(found[3], 0);
+        let mut slots: Vec<u32> = found[..3].to_vec();
+        slots.sort_unstable();
+        assert_eq!(slots, [0, 0, 3]);
+        let piece = found.iter().position(|&s| s == 3).unwrap();
+        // SAFETY: inside the mapping.
+        let now = unsafe { std::slice::from_raw_parts(now_ptr.add(piece * PIECE).cast_const(), PIECE) };
+        assert!(captured(3) == now);
+    }
+
     /// What the passes over copies in the card's memory cost on the card
     /// (ignored: a measurement): rounds of a few passes of some pieces and a
     /// wait, as a frame has them. `VICTORY_BENCH_CS=<file>` times another
@@ -1061,11 +1157,13 @@ void main() {
                     gpu.list.SetComputeRootShaderResourceView(1, now.GetGPUVirtualAddress());
                     gpu.list.SetComputeRootUnorderedAccessView(2, hashes.GetGPUVirtualAddress());
                     gpu.list.SetComputeRootUnorderedAccessView(3, differs.GetGPUVirtualAddress());
+                    gpu.list.SetComputeRootUnorderedAccessView(4, differs.GetGPUVirtualAddress());
+                    gpu.list.SetComputeRootUnorderedAccessView(5, differs.GetGPUVirtualAddress());
                     for _ in 0..rounds {
                         for pass in 0..passes {
                             let first = if pieces * passes < 4096 { pass * pieces } else { 0 };
-                            let constants = [first, 0u32, 256 << 20, pieces, 0, 1];
-                            gpu.list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+                            let constants = [first, 0u32, 256 << 20, pieces, 0, 1, 0, 0, 0];
+                            gpu.list.SetComputeRoot32BitConstants(0, 9, constants.as_ptr().cast(), 0);
                             gpu.list.Dispatch(if walked_alone { pieces.div_ceil(64) } else { pieces }, 1, 1);
                         }
                         gpu.list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {

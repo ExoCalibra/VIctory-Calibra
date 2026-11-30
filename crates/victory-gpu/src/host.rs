@@ -3148,6 +3148,14 @@ struct CardShared {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
     differs: (ID3D12Resource, usize, u64),
+    /// Beside `differs`, the slot of [`CardShared::capture`] each piece went
+    /// to ([`land_capture`]), and past them the plans' counters: PC memory,
+    /// mapped.
+    slots: (ID3D12Resource, usize, u64),
+    /// With [`land_capture`]: the pieces the compare found differing, as it
+    /// found them (PC memory, mapped). Which slots plans hold is
+    /// [`CardWork::ring`].
+    capture: Option<(ID3D12Resource, usize, u64)>,
 }
 
 // SAFETY: D3D12 objects (free-threaded) and persistent readback mapping,
@@ -3230,6 +3238,122 @@ struct CardWork {
     taken: u32,
     /// Plans made and not done with (`Host::card_done`).
     out: u32,
+    /// With [`land_capture`]: which slots of [`CardShared::capture`] plans
+    /// hold.
+    ring: CaptureRing,
+    /// The next of the plans' counters.
+    counter: u32,
+}
+
+/// Whether the compare of a flight's ranges also captures the pieces it
+/// finds differing, in the same submission (`VICTORY_LAND_CAPTURE=1`; off
+/// by default), so that the relay merges them without a fetch.
+fn land_capture() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LAND_CAPTURE").is_some_and(|v| v == "1") && relay())
+}
+
+fn land_capture_bytes() -> u64 {
+    static MB: OnceLock<u64> = OnceLock::new();
+    *MB.get_or_init(|| {
+        std::env::var("VICTORY_LAND_CAPTURE_MB")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(128)
+            .clamp(4, 2048)
+    }) << 20
+}
+
+impl CardShared {
+    /// The compare's slots and capture (parameters 4 and 5), for a list
+    /// with its root signature set: bound for every pass, read only by
+    /// those told to capture.
+    ///
+    /// # Safety
+    /// An open list with the compare's root signature.
+    unsafe fn bind_capture(&self, list: &ID3D12GraphicsCommandList) {
+        // SAFETY: the caller's; live buffers of ours.
+        unsafe {
+            let slots = self.slots.0.GetGPUVirtualAddress();
+            list.SetComputeRootUnorderedAccessView(4, slots);
+            list.SetComputeRootUnorderedAccessView(
+                5,
+                self.capture.as_ref().map_or(slots, |c| c.0.GetGPUVirtualAddress()),
+            );
+        }
+    }
+}
+
+/// Since the last frame-rate line ([`land_capture`]): pieces merged from
+/// the capture and their bytes; pieces found differing that a plan with
+/// slots fetched instead (its slots ran out, or the range was not compared).
+static CAPTURE_STATS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// The bytes of a slot of the capture: as `SLOT` in [`CARD_COMPARE`].
+const CAPTURE_SLOT: u64 = 65600;
+
+/// The plans' counters past the results in [`CardShared::slots`]: one each,
+/// taken in turn (far more than plans are ever out at once).
+const CAPTURE_COUNTERS: u32 = 4096;
+
+/// A plan's slots of the capture: its counter (bytes into the slots
+/// buffer), its first slot, how many.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Capture {
+    counter: u32,
+    base: u32,
+    limit: u32,
+}
+
+impl Capture {
+    fn constants(self) -> [u32; 3] {
+        [self.counter, self.base, self.limit]
+    }
+}
+
+/// Which slots of the capture the plans out hold: runs, in the order the
+/// plans were made, which is the order they are done with.
+#[derive(Default)]
+struct CaptureRing {
+    held: std::collections::VecDeque<(u32, u32)>,
+    /// Where the next run starts.
+    head: u32,
+}
+
+impl CaptureRing {
+    /// Up to `want` slots of `slots` in all, in one run.
+    fn take(&mut self, want: u32, slots: u32) -> Option<(u32, u32)> {
+        if want == 0 {
+            return None;
+        }
+        let Some(&(tail, _)) = self.held.front() else {
+            self.head = 0;
+            let n = want.min(slots);
+            self.held.push_back((0, n));
+            self.head = n;
+            return (n > 0).then_some((0, n));
+        };
+        let (at, room) = if self.head > tail {
+            let end = slots - self.head;
+            if end >= want || end >= tail { (self.head, end) } else { (0, tail) }
+        } else {
+            (self.head, tail - self.head)
+        };
+        let n = want.min(room);
+        if n == 0 {
+            return None;
+        }
+        self.held.push_back((at, n));
+        self.head = at + n;
+        Some((at, n))
+    }
+
+    /// The oldest run is let go (its plan is done with).
+    fn give_back(&mut self, run: (u32, u32)) {
+        if let Some(i) = self.held.iter().position(|&r| r == run) {
+            self.held.remove(i);
+        }
+    }
 }
 
 // SAFETY: D3D12 objects (free-threaded) and persistent mappings, guarded by
@@ -3251,21 +3375,34 @@ static CARD_WORK: Mutex<Option<CardWork>> = Mutex::new(None);
 /// 82 on the card (capture replay1, 405 of them), most of it waiting for
 /// those steps.
 pub(crate) const CARD_COMPARE: &str = r#"
-#define RS "RootConstants(num32BitConstants=6, b0), SRV(t0), UAV(u0), UAV(u1)"
+#define RS "RootConstants(num32BitConstants=9, b0), SRV(t0), UAV(u0), UAV(u1), UAV(u2), UAV(u3)"
+// The bytes of a slot of `capture`: a piece as hashed, 64 KiB widened to 16 bytes at both ends.
+#define SLOT 65600u
 cbuffer Span : register(b0) {
     uint first;    // the first piece
     uint skew;     // where the copy starts in its piece 0
     uint size;     // the copy's buffer, in bytes (a multiple of 64 KiB)
     uint pieces;
     uint out_at;   // the first piece's dword in `differs`, in bytes
-    uint compare;  // 0: the hashes are stored; else compared with those stored (2: and then stored)
+    uint compare;  // 0: the hashes are stored; else compared with those stored (2: and then stored;
+                   // 4: and a piece found differing is captured)
+    // With 4: the plan's counter in `slots` (bytes), its first slot of `capture`, and how many it has.
+    uint cap_counter;
+    uint cap_base;
+    uint cap_limit;
 };
 ByteAddressBuffer now : register(t0);
 // 16 bytes per piece of the copy: the hash of its bytes when they were
 // last sent up (or hashed whole, the first time).
 RWByteAddressBuffer hashes : register(u0);
 RWByteAddressBuffer differs : register(u1);
+// With 4: beside each piece's dword of `differs`, the slot of `capture` it went to, plus one (0: none);
+// past the results, the plans' counters.
+RWByteAddressBuffer slots : register(u2);
+// With 4: the pieces found differing, a slot each, from where the compare hashes them.
+RWByteAddressBuffer capture : register(u3);
 groupshared uint4 parts[64];
+groupshared uint taken;
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
@@ -3312,22 +3449,46 @@ void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
     }
     parts[thread] = h;
     GroupMemoryBarrierWithGroupSync();
-    if (thread != 0u) return;
-    h = parts[0];
-    [loop]
-    for (uint i = 1u; i < 64u; ++i) {
-        h = (h ^ parts[i]) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
-        h = h.yzwx ^ (h >> 15);
+    if (thread == 0u) {
+        h = parts[0];
+        [loop]
+        for (uint i = 1u; i < 64u; ++i) {
+            h = (h ^ parts[i]) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+            h = h.yzwx ^ (h >> 15);
+        }
+        uint slot = 0u;
+        if (compare != 0u) {
+            // The flag, and above it 31 bits of the hash (`torn`).
+            uint folded = h.x ^ (h.y * 3u) ^ (h.z * 5u) ^ (h.w * 7u);
+            bool differ = any(h != hashes.Load4(piece * 16u));
+            differs.Store(out_at + id.x * 4u, (folded << 1u) | (differ ? 1u : 0u));
+            // With the copy-back on its own thread: the next compare of the
+            // piece finds what is written from here on.
+            if ((compare & 2u) != 0u) hashes.Store4(piece * 16u, h);
+            // Captured: a slot of the plan's, while it has one.
+            if ((compare & 4u) != 0u) {
+                if (differ) {
+                    uint n;
+                    slots.InterlockedAdd(cap_counter, 1u, n);
+                    if (n < cap_limit) slot = cap_base + n + 1u;
+                }
+                slots.Store(out_at + id.x * 4u, slot);
+            }
+        } else {
+            hashes.Store4(piece * 16u, h);
+        }
+        taken = slot;
     }
-    if (compare != 0u) {
-        // The flag, and above it 31 bits of the hash (`torn`).
-        uint folded = h.x ^ (h.y * 3u) ^ (h.z * 5u) ^ (h.w * 7u);
-        differs.Store(out_at + id.x * 4u, (folded << 1u) | (any(h != hashes.Load4(piece * 16u)) ? 1u : 0u));
-        // With the copy-back on its own thread: the next compare of the
-        // piece finds what is written from here on.
-        if (compare == 2u) hashes.Store4(piece * 16u, h);
-    } else {
-        hashes.Store4(piece * 16u, h);
+    // (The same for the whole group: a constant.)
+    if ((compare & 4u) == 0u) return;
+    GroupMemoryBarrierWithGroupSync();
+    uint slot = taken;
+    if (slot == 0u) return;
+    // The piece's bytes as hashed, each thread every 64th 16 bytes.
+    uint to = (slot - 1u) * SLOT;
+    [loop]
+    for (uint a = lo + thread * 16u; a < hi; a += 1024u) {
+        capture.Store4(to + (a - lo), now.Load4(a));
     }
 }
 "#;
@@ -3340,20 +3501,30 @@ pub(crate) fn piece_hash(bytes: &[u8]) -> u32 {
 
 /// One pass of [`CARD_COMPARE`] over a span's pieces, into `differs` from
 /// dword `at` on (`mode` as the shader's `compare`): a group per piece, in
-/// parts a dispatch can hold.
+/// parts a dispatch can hold. `capture`: with mode 4, the plan's counter
+/// (bytes into the slots buffer), first slot and number of slots
+/// ([`Capture`]); zeros otherwise.
 ///
 /// # Safety
 /// The list is open with the compare's root signature, pipeline and buffers
 /// set, and the pieces lie in the buffer.
-unsafe fn card_pass(list: &ID3D12GraphicsCommandList, span: &crate::shadow::CardSpan, size: u32, at: u32, mode: u32) {
+unsafe fn card_pass(
+    list: &ID3D12GraphicsCommandList,
+    span: &crate::shadow::CardSpan,
+    size: u32,
+    at: u32,
+    mode: u32,
+    capture: [u32; 3],
+) {
     const MOST: u32 = D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
     let mut done = 0;
     while done < span.pieces {
         let n = (span.pieces - done).min(MOST);
-        let constants = [span.first + done, span.skew, size, n, (at + done) * 4, mode];
+        let [counter, base, limit] = capture;
+        let constants = [span.first + done, span.skew, size, n, (at + done) * 4, mode, counter, base, limit];
         // SAFETY: the caller's.
         unsafe {
-            list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+            list.SetComputeRoot32BitConstants(0, 9, constants.as_ptr().cast(), 0);
             list.Dispatch(n, 1, 1);
         }
         done += n;
@@ -3484,6 +3655,9 @@ struct CardPlan {
     sends: Option<send::Memory>,
     /// Held through completion of the DIRECT commands consuming the copy.
     upload_slot: Option<upq::Slot>,
+    /// With [`land_capture`]: its slots of the capture, and the run of the
+    /// ring they are (given back by `Host::card_done`).
+    capture: Option<(Capture, (u32, u32))>,
 }
 
 /// One piece of submission-time work, in recorded order.
@@ -3964,6 +4138,48 @@ mod relay_tests {
         // After the first three landed, the rest when its turn comes.
         assert_eq!(landable(&line[3..], 5), 0);
         assert_eq!(landable(&line[3..], 6), 2);
+    }
+
+    #[test]
+    fn capture_slots_are_never_taken_twice() {
+        let mut ring = super::CaptureRing::default();
+        assert_eq!(ring.take(0, 10), None);
+        assert_eq!(ring.take(4, 10), Some((0, 4)));
+        assert_eq!(ring.take(4, 10), Some((4, 4)));
+        assert_eq!(ring.take(4, 10), Some((8, 2)));
+        assert_eq!(ring.take(1, 10), None);
+        ring.give_back((0, 4));
+        assert_eq!(ring.take(5, 10), Some((0, 4)));
+        assert_eq!(ring.take(1, 10), None);
+        ring.give_back((4, 4));
+        ring.give_back((8, 2));
+        assert_eq!(ring.take(3, 10), Some((4, 3)));
+        ring.give_back((0, 4));
+        assert_eq!(ring.take(3, 10), Some((7, 3)));
+        assert_eq!(ring.take(9, 10), Some((0, 4)));
+        ring.give_back((4, 3));
+        ring.give_back((7, 3));
+        ring.give_back((0, 4));
+        assert_eq!(ring.take(20, 10), Some((0, 10)));
+        let mut ring = super::CaptureRing::default();
+        let mut held: std::collections::VecDeque<(u32, u32)> = Default::default();
+        let mut seed = 0x2545_f491_u32;
+        for _ in 0..10_000 {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            if seed % 3 == 0 && !held.is_empty() {
+                ring.give_back(held.pop_front().unwrap());
+                continue;
+            }
+            if let Some((at, n)) = ring.take(1 + seed % 40, 100) {
+                assert!(at + n <= 100);
+                for &(a, m) in &held {
+                    assert!(at + n <= a || a + m <= at, "{at}+{n} over {a}+{m}");
+                }
+                held.push_back((at, n));
+            }
+        }
     }
 
     /// A piece flagged under one range of a plan is fetched under every
@@ -5270,6 +5486,16 @@ fn late_line(frames: f64) {
         if idle > 0 {
             tracing::info!("waits for landings given up with nothing left to land: {idle} since the start");
         }
+        if land_capture() {
+            let c: Vec<f64> = CAPTURE_STATS.iter().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+            tracing::info!(
+                "pieces captured by the compares per frame (VICTORY_LAND_CAPTURE=1): {:.1} merged without a fetch, {:.1} MB; \
+                 {:.1} found differing by a plan with slots and fetched all the same",
+                c[0],
+                c[1] / 1e6,
+                c[2],
+            );
+        }
         if send::own() {
             let t: Vec<f64> = send::STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
             tracing::info!(
@@ -5889,6 +6115,25 @@ impl Host {
         const RESULTS: u64 = 1 << 20;
         let (differs, data) = self.shared_buffer(RESULTS).ok_or_else(windows::core::Error::empty)?;
         name(&differs, || "card compare results".into());
+        let slots_bytes = RESULTS + u64::from(CAPTURE_COUNTERS) * 4;
+        let (slots, slots_data) = self.shared_buffer(slots_bytes).ok_or_else(windows::core::Error::empty)?;
+        name(&slots, || "card compare capture slots".into());
+        let capture = land_capture()
+            .then(|| {
+                let bytes = land_capture_bytes() / CAPTURE_SLOT * CAPTURE_SLOT;
+                let made = self.shared_buffer(bytes);
+                if made.is_none() {
+                    tracing::warn!(
+                        bytes,
+                        "no memory for the compare's capture (VICTORY_LAND_CAPTURE): pieces are fetched as before"
+                    );
+                }
+                made.map(|(buffer, data)| {
+                    name(&buffer, || "card compare capture".into());
+                    (buffer, data as usize, bytes)
+                })
+            })
+            .flatten();
         // SAFETY: the blob's own bytes; the root signature is inside the
         // shader.
         unsafe {
@@ -5909,6 +6154,8 @@ impl Host {
                     root,
                     pso,
                     differs: (differs, data as usize, RESULTS),
+                    slots: (slots, slots_data as usize, slots_bytes),
+                    capture,
                 },
                 CardWork {
                     sync: vec![list()?],
@@ -5918,6 +6165,8 @@ impl Host {
                     fetched_large_at: 0,
                     taken: 0,
                     out: 0,
+                    ring: CaptureRing::default(),
+                    counter: 0,
                 },
             ))
         }
@@ -6058,6 +6307,7 @@ impl Host {
                     list.SetComputeRootSignature(&shared.root);
                     list.SetPipelineState(&shared.pso);
                     list.SetComputeRootUnorderedAccessView(3, shared.differs.0.GetGPUVirtualAddress());
+                    shared.bind_capture(list);
                     for (shadow, ranges) in &dirty {
                         let (Some(before_gpu), size) = (shadow.card_before_gpu(), shadow.card_hash_size()) else {
                             continue;
@@ -6114,7 +6364,7 @@ impl Host {
                         CARD_PASSES[0].fetch_add(runs.len() as u64, Ordering::Relaxed);
                         CARD_PASSES[1].fetch_add(runs.iter().map(|r| u64::from(r.pieces)).sum::<u64>(), Ordering::Relaxed);
                         for run in runs {
-                            card_pass(list, &run, size as u32, 0, 0);
+                            card_pass(list, &run, size as u32, 0, 0, [0; 3]);
                         }
                     }
                     list.Close()?;
@@ -6137,6 +6387,7 @@ impl Host {
             looks,
             sends: own.map(send::Own::memory),
             upload_slot,
+            capture: None,
         };
         // Each byte once, as the copy-back joins the declared ranges. Prepare
         // the merged spans outside `CARD_WORK` so the lock is held only to
@@ -6245,6 +6496,22 @@ impl Host {
                 }
             }
             work.taken = at;
+            // Slots for what the flown ranges' compares find differing
+            // ([`land_capture`]); the counters are numbered with the plans out.
+            if flown && any_compared && let Some((_, _, bytes)) = &shared.capture {
+                let want: u32 = plan.ranges.iter().filter(|r| r.compared && !r.picked).map(|r| r.span.pieces).sum();
+                let slots = (*bytes / CAPTURE_SLOT) as u32;
+                if work.out < CAPTURE_COUNTERS
+                    && let Some(run) = work.ring.take(want.min(slots / 8), slots)
+                {
+                    let counter = ((shared.differs.2 / 4) as u32 + work.counter) * 4;
+                    work.counter = (work.counter + 1) % CAPTURE_COUNTERS;
+                    // SAFETY: inside the slots buffer's mapping; the plan that
+                    // had this counter last is done with (fewer are ever out).
+                    unsafe { (shared.slots.1 as *mut u32).add(counter as usize / 4).write_volatile(0) };
+                    plan.capture = Some((Capture { counter, base: run.0, limit: run.1 }, run));
+                }
+            }
             work.out += 1;
             any_compared.then(|| work.check.pop())
         };
@@ -6261,7 +6528,7 @@ impl Host {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
                     // What the submission's shaders wrote to the compared copies,
-                    // plus the compare's hash and result buffers, first.
+                    // plus the compare's hash, result, and capture buffers, first.
                     let mut uav_targets: Vec<&ID3D12Resource> = Vec::new();
                     for r in &plan.ranges {
                         if !r.compared || r.span.pieces == 0 {
@@ -6275,12 +6542,20 @@ impl Host {
                     }
                     if !uav_targets.is_empty() {
                         uav_targets.push(&shared.differs.0);
+                        uav_targets.push(&shared.slots.0);
+                        if plan.capture.is_some()
+                            && let Some((cap_buf, _, _)) = &shared.capture
+                        {
+                            uav_targets.push(cap_buf);
+                        }
                         let uav = scoped_uav_barriers(uav_targets);
                         list.ResourceBarrier(&uav);
                     }
                     list.SetComputeRootSignature(&shared.root);
                     list.SetPipelineState(&shared.pso);
                     list.SetComputeRootUnorderedAccessView(3, shared.differs.0.GetGPUVirtualAddress());
+                    shared.bind_capture(list);
+                    let capture = plan.capture.map(|(c, _)| c);
                     let mut last_bound = (0u64, 0u64);
                     for r in plan.ranges.iter().filter(|r| r.compared) {
                         let (Some(before_gpu), size) = (r.shadow.card_before_gpu(), r.shadow.card_hash_size()) else {
@@ -6296,8 +6571,14 @@ impl Host {
                         // changed there is the next declared range's to land.)
                         // (`lazy`'s keep what they find: a piece left out
                         // keeps its old hashes, one compared takes new ones.)
-                        let mode = if r.lazy || flown && !r.picked { 2 } else { 1 };
-                        card_pass(list, &r.span, size as u32, r.at, mode);
+                        // A flown range's pieces found differing are also
+                        // captured into the plan's slots (4), while it has any.
+                        let (mode, cap) = match (flown && !r.picked, capture) {
+                            (true, Some(c)) => (6, c.constants()),
+                            (true, None) => (2, [0; 3]),
+                            (false, _) => (if r.lazy { 2 } else { 1 }, [0; 3]),
+                        };
+                        card_pass(list, &r.span, size as u32, r.at, mode, cap);
                         CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
                     }
                     list.Close()?;
@@ -6347,6 +6628,10 @@ impl Host {
         };
         for (check, list) in plan.lists {
             if check { work.check.push(list) } else { work.sync.push(list) }
+        }
+        // Its captured pieces are merged (or it never ran).
+        if let Some((_, run)) = plan.capture {
+            work.ring.give_back(run);
         }
         work.out = work.out.saturating_sub(1);
         // With the relay other plans may be on the card, their results
@@ -6449,11 +6734,81 @@ impl Host {
     /// nothing is sent back up. `plans` come with the value signalled behind
     /// their flight. `meanwhile` is called while the fetch is on its way, if
     /// there is one.
+    /// [`land_capture`], in [`Host::relay_card_back`]: pieces the compares
+    /// captured (offsets in the copy, where their bytes are, the send their
+    /// flight ran behind) go into title memory as fetched pieces do, each as
+    /// of its own flight's send (`Shadow::card_merge_relay`).
+    fn land_captured(&self, taken: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize, usize, u64)>) {
+        use crate::land;
+        let merging = std::time::Instant::now();
+        let _merging = crate::timeline::span("landing: merging captured pieces");
+        let bytes: u64 = taken.iter().map(|t| (t.2 - t.1) as u64).sum();
+        CAPTURE_STATS[0].fetch_add(taken.len() as u64, Ordering::Relaxed);
+        CAPTURE_STATS[1].fetch_add(bytes, Ordering::Relaxed);
+        let mut written = 0;
+        if land::on() {
+            // In the order they are landed, each byte of a copy once.
+            let keys: Vec<land::Piece> =
+                taken.iter().map(|(s, lo, hi, _, _)| (s.id(), s.span().0 as usize + lo, hi - lo)).collect();
+            let taken: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize, usize, u64)> = land::ordered(&keys)
+                .into_iter()
+                .map(|(i, title, len)| {
+                    let (shadow, lo, _, at, after) = &taken[i];
+                    let from = title - shadow.span().0 as usize;
+                    (shadow.clone(), from, from + len, at + (from - lo), *after)
+                })
+                .collect();
+            let cut: Vec<(usize, usize, usize)> = taken
+                .iter()
+                .map(|(s, lo, hi, _, _)| (s.id() as usize, s.span().0 as usize + lo, hi - lo))
+                .collect();
+            let jobs = land::jobs(&cut);
+            let put = std::sync::atomic::AtomicU64::new(0);
+            let job_notes: Vec<Mutex<land::Notes>> = (0..jobs.len()).map(|_| Default::default()).collect();
+            land::each(jobs.len(), &|j| {
+                let working = std::time::Instant::now();
+                let mut notes = land::Notes::default();
+                for run in taken[jobs[j].clone()].chunk_by(|a, b| std::sync::Arc::ptr_eq(&a.0, &b.0) && a.4 == b.4) {
+                    let addressed: Vec<(usize, usize, usize)> = run.iter().map(|(_, lo, hi, at, _)| (*lo, *hi, *at)).collect();
+                    // SAFETY: the capture's mapping; the compares that wrote
+                    // these slots have run (their flights are landing), and
+                    // the slots are no other plan's before `card_done`.
+                    let landed = unsafe { run[0].0.land_card(&addressed, run[0].4, &mut notes) };
+                    put.fetch_add(landed, Ordering::Relaxed);
+                }
+                *job_notes[j].lock().unwrap_or_else(|e| e.into_inner()) = notes;
+                land::spent(land::stat::CARD_ALL, working);
+            });
+            let mut all_notes: Vec<land::Notes> =
+                job_notes.into_iter().map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner())).collect();
+            land::Notes::flush_all(&mut all_notes);
+            land::count(land::stat::JOBS, jobs.len() as u64);
+            written = put.into_inner();
+        } else {
+            let mut title = Vec::new();
+            for (shadow, lo, hi, at, after) in &taken {
+                // SAFETY: as above.
+                let gpu = unsafe { std::slice::from_raw_parts(*at as *const u8, hi - lo) };
+                let merged = shadow.card_merge_relay(*lo, gpu, *after, &mut title);
+                shadow.walls_merged(gpu.len(), merged);
+                written += merged as u64;
+            }
+        }
+        land::spent(land::stat::CARD, merging);
+        COPY_BACK[1].fetch_add(written, Ordering::Relaxed);
+    }
+
     fn relay_card_back(&self, plans: &[(&CardPlan, u64)], fetch: &mut Option<RelayFetch>, meanwhile: &mut dyn FnMut()) {
         use crate::land;
         let gathering = std::time::Instant::now();
-        let differs = CARD_SHARED.get().map(|s| (s.differs.1, (s.differs.2 / 4) as usize));
+        let shared = CARD_SHARED.get();
+        let differs = shared.map(|s| (s.differs.1, (s.differs.2 / 4) as usize));
+        let slots = shared.map(|s| s.slots.1);
+        let capture = shared.and_then(|s| s.capture.as_ref().map(|c| (c.1, c.2)));
         let mut pieces: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize, u64)> = Vec::new();
+        // Pieces the compares captured ([`land_capture`]): offsets in the
+        // copy, where their bytes are, and the send they ran behind.
+        let mut taken: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize, usize, u64)> = Vec::new();
         let mut total = 0u64;
         if let (Some(fetch), Some(first)) = (fetch.as_mut(), plans.iter().map(|p| p.1).min()) {
             fetch.had.landing(first);
@@ -6462,6 +6817,42 @@ impl Host {
         // have run, and their dwords are given to no other plan before these
         // are done with (`card_done`).
         let differs = differs.map(|(differs, dwords)| unsafe { std::slice::from_raw_parts(differs as *const u32, dwords) });
+        // SAFETY: as `differs` (the slots lie beside the results, dword for
+        // dword).
+        let slots = slots.zip(differs).map(|(slots, d)| unsafe { std::slice::from_raw_parts(slots as *const u32, d.len()) });
+        // For each piece (copy, number) a plan of these found differing: where
+        // the newest of them captured it, or `None` where it did not, and the
+        // piece is fetched.
+        let mut captured: std::collections::HashMap<(usize, u32), Option<(usize, u64)>> = std::collections::HashMap::new();
+        if let (Some(differs), Some(slots), Some((data, bytes))) = (differs, slots, capture) {
+            let at = |slot: u32| {
+                let at = u64::from(slot.checked_sub(1)?) * CAPTURE_SLOT;
+                (at + CAPTURE_SLOT <= bytes).then(|| data + at as usize)
+            };
+            for &(plan, _) in plans {
+                let mut this: std::collections::HashMap<(usize, u32), Option<(usize, u64)>> = std::collections::HashMap::new();
+                for r in plan.ranges.iter().filter(|r| !r.picked) {
+                    for p in 0..r.span.pieces {
+                        let i = (r.at + p) as usize;
+                        if r.compared && !differs.get(i).is_none_or(|&d| torn::flagged(d)) {
+                            continue;
+                        }
+                        let slot = if r.compared && plan.capture.is_some() { slots.get(i).copied().unwrap_or(0) } else { 0 };
+                        let found = at(slot).map(|a| (a, plan.sent_as));
+                        let key = (std::sync::Arc::as_ptr(&r.shadow) as usize, r.span.first + p);
+                        // (A piece in two passes of a plan is captured by the
+                        // first; the second finds it hashed already.)
+                        if !matches!(this.get(&key), Some(Some(_))) {
+                            this.insert(key, found);
+                        }
+                        if plan.capture.is_some() && r.compared && found.is_none() {
+                            CAPTURE_STATS[2].fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+                captured.extend(this);
+            }
+        }
         if let Some(differs) = differs {
             // Pieces caught while a later flight was at them (`torn`).
             let suspects = fetch.as_ref().map(|f| &f.suspects);
@@ -6512,8 +6903,16 @@ impl Host {
                             let seen_key = (copy, lo, hi);
                             let pos = seen.partition_point(|&s| s < seen_key);
                             seen.insert(pos, seen_key);
-                            pieces.push((r.shadow.clone(), lo, hi, total));
-                            total += (hi - lo) as u64;
+                            let (from, to) = r.shadow.card_hashed(piece);
+                            match captured.get(&(copy, piece)) {
+                                Some(&Some((bytes, after))) if from <= lo && hi <= to => {
+                                    taken.push((r.shadow.clone(), lo, hi, bytes + (lo - from), after));
+                                }
+                                _ => {
+                                    pieces.push((r.shadow.clone(), lo, hi, total));
+                                    total += (hi - lo) as u64;
+                                }
+                            }
                         }
                     }
                     crate::shadow::CARD_STATS[2].fetch_add(u64::from(r.span.pieces), Ordering::Relaxed);
@@ -6537,6 +6936,11 @@ impl Host {
                 .collect();
         }
         land::spent(land::stat::GATHER, gathering);
+        // Captured pieces go in first, with no fetch; what is fetched below is
+        // what the card holds now, as new as any of them or newer.
+        if !taken.is_empty() {
+            self.land_captured(taken);
+        }
         if fetch.is_none() {
             *fetch = self.make_relay_fetch();
         }
@@ -6554,6 +6958,10 @@ impl Host {
         // The sends these flights ran behind, all a fetch on the copy queue
         // is known to have run behind.
         let behind = plans.iter().map(|p| p.0.sent_as).max().unwrap_or(0);
+        // With captures a later flight's pieces are merged as of its own
+        // send (its `sent_as`), which may be older than a fetch's: notes
+        // of sends after these flights' stay for those merges.
+        let noted = |after: u64| if land_capture() { after.min(behind) } else { after };
         if let Some(f) = fetch.as_mut() {
             // The preceding fetch and its CPU readers finished on this same
             // relay thread before this call; none refers to the old mapping now.
@@ -6566,7 +6974,7 @@ impl Host {
                 true => behind,
                 false => *QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()),
             };
-            crate::shadow::relay_fetched(after);
+            crate::shadow::relay_fetched(noted(after));
             return;
         }
         let Some(f) = fetch.as_mut() else {
@@ -6585,7 +6993,7 @@ impl Host {
                 true => behind,
                 false => *QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()),
             };
-            crate::shadow::relay_fetched(after);
+            crate::shadow::relay_fetched(noted(after));
             return;
         };
         f.sent += 1;
@@ -6742,7 +7150,7 @@ impl Host {
             );
         }
         // Sends up to `after` are of no use to any later merge.
-        crate::shadow::relay_fetched(after);
+        crate::shadow::relay_fetched(noted(after));
     }
 
     /// [`relay`], on the thread that lands flights: `items` are the first

@@ -164,12 +164,15 @@ void main(uint3 tid : SV_DispatchThreadID) {
     let seed = host.new_list().unwrap();
     // SAFETY: open list, live PSO/root signature/buffers.
     unsafe {
+        let differs_gpu = differs_buf.GetGPUVirtualAddress();
         seed.list.SetComputeRootSignature(&cmp_root);
         seed.list.SetPipelineState(&cmp_pso);
         seed.list.SetComputeRootShaderResourceView(1, shadow_buf.GetGPUVirtualAddress());
         seed.list.SetComputeRootUnorderedAccessView(2, before_buf.GetGPUVirtualAddress());
-        seed.list.SetComputeRootUnorderedAccessView(3, differs_buf.GetGPUVirtualAddress());
-        card_pass(&seed.list, &span, 128 * 1024, 0, 0);
+        seed.list.SetComputeRootUnorderedAccessView(3, differs_gpu);
+        seed.list.SetComputeRootUnorderedAccessView(4, differs_gpu);
+        seed.list.SetComputeRootUnorderedAccessView(5, differs_gpu);
+        card_pass(&seed.list, &span, 128 * 1024, 0, 0, [0; 3]);
     }
     seed.close();
 
@@ -190,12 +193,15 @@ void main(uint3 tid : SV_DispatchThreadID) {
     unsafe {
         let uav = scoped_uav_barriers([&shadow_buf, &before_buf, &differs_buf]);
         check.list.ResourceBarrier(&uav);
+        let differs_gpu = differs_buf.GetGPUVirtualAddress();
         check.list.SetComputeRootSignature(&cmp_root);
         check.list.SetPipelineState(&cmp_pso);
         check.list.SetComputeRootShaderResourceView(1, shadow_buf.GetGPUVirtualAddress());
         check.list.SetComputeRootUnorderedAccessView(2, before_buf.GetGPUVirtualAddress());
-        check.list.SetComputeRootUnorderedAccessView(3, differs_buf.GetGPUVirtualAddress());
-        card_pass(&check.list, &span, 128 * 1024, 0, 1);
+        check.list.SetComputeRootUnorderedAccessView(3, differs_gpu);
+        check.list.SetComputeRootUnorderedAccessView(4, differs_gpu);
+        check.list.SetComputeRootUnorderedAccessView(5, differs_gpu);
+        card_pass(&check.list, &span, 128 * 1024, 0, 1, [0; 3]);
     }
     check.close();
 
