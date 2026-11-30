@@ -79,7 +79,42 @@ unsafe impl Sync for Host {}
 /// releases reach the host at once, from its own threads, while the host
 /// runs a submission: freeing there is a GPU page fault on the freed
 /// texture (a device hang).
-static RETIRED: Mutex<std::collections::VecDeque<(u64, Retired)>> = Mutex::new(std::collections::VecDeque::new());
+const RETIRED_SHARDS: usize = 16;
+static RETIRED: [Mutex<std::collections::VecDeque<(u64, Retired)>>; RETIRED_SHARDS] =
+    [const { Mutex::new(std::collections::VecDeque::new()) }; RETIRED_SHARDS];
+
+fn retired_shard() -> &'static Mutex<std::collections::VecDeque<(u64, Retired)>> {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    thread_local! {
+        static INDEX: usize = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) & (RETIRED_SHARDS - 1);
+    }
+    &RETIRED[INDEX.with(|&i| i)]
+}
+
+/// Retirements a thread keeps before taking its shard's lock: hundreds of
+/// thousands of descriptor slots are retired a second (`make_listed`'s
+/// `keep`), and going to the queue for each was 15% of list translation CPU
+/// time (PR #3565). [`bury`] drops what waited long after the last submission
+/// that may use it, so these reach it a little later than they could, and
+/// never earlier.
+const RETIRE_BATCH: usize = 256;
+
+thread_local! {
+    static TO_RETIRE: std::cell::RefCell<Vec<(u64, Retired)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Moves this thread's retirements into its shard, e.g. where its work of a
+/// list ends: one lock per [`RETIRE_BATCH`], not one per object.
+pub(crate) fn flush_retired() {
+    let _ = TO_RETIRE.try_with(|batch| {
+        let mut batch = batch.borrow_mut();
+        if batch.is_empty() {
+            return;
+        }
+        let mut retired = retired_shard().lock().unwrap_or_else(|e| e.into_inner());
+        retired.extend(batch.drain(..));
+    });
+}
 /// Submissions started and finished (waited for).
 static STARTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FINISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -624,7 +659,7 @@ pub(crate) fn retire<T: 'static>(object: T) {
         return;
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-    RETIRED
+    retired_shard()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .push_back((started, Retired::Any(Box::new(object))));
@@ -650,7 +685,16 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
     });
     let Some(object) = object else { return };
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-    RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push_back((started, Retired::Resource(object)));
+    let full = TO_RETIRE
+        .try_with(|batch| {
+            let mut batch = batch.borrow_mut();
+            batch.push((started, Retired::Resource(object)));
+            batch.len() >= RETIRE_BATCH
+        })
+        .unwrap_or(false);
+    if full {
+        flush_retired();
+    }
 }
 
 thread_local! {
@@ -700,7 +744,16 @@ impl Drop for Retiring {
             return;
         }
         RETIREMENTS[1].fetch_add(held.len() as u64, Ordering::Relaxed);
-        RETIRED.lock().unwrap_or_else(|e| e.into_inner()).extend(held);
+        let full = TO_RETIRE
+            .try_with(|batch| {
+                let mut batch = batch.borrow_mut();
+                batch.extend(held);
+                batch.len() >= RETIRE_BATCH
+            })
+            .unwrap_or(false);
+        if full {
+            flush_retired();
+        }
     }
 }
 
@@ -750,19 +803,23 @@ fn bury_pool() -> Option<&'static BuryPool> {
 }
 
 /// Drops what waited for submissions up to `finished` ([`bury_lag`]). The
-/// numbers come in order, but for threads that overtake each other: one of
-/// those is dropped a little later than it could be.
+/// numbers come in order within each thread's shard.
 fn bury(finished: u64) {
     const MAX_PENDING_BATCHES: usize = 64;
+    // This thread's batch first: what it holds may be older than `finished`.
+    flush_retired();
     let finished = finished.saturating_sub(bury_lag());
-    let done: Vec<(u64, Retired)> = {
-        let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut done: Vec<(u64, Retired)> = Vec::new();
+    for shard in &RETIRED {
+        let mut retired = shard.lock().unwrap_or_else(|e| e.into_inner());
         let n = retired.iter().take_while(|(at, _)| *at <= finished).count();
-        if n == 0 {
-            return;
+        if n > 0 {
+            done.extend(retired.drain(..n));
         }
-        retired.drain(..n).collect()
-    };
+    }
+    if done.is_empty() {
+        return;
+    }
     if let Some(pool) = bury_pool() {
         let mut q = pool.queue.lock().unwrap_or_else(|e| e.into_inner());
         if q.len() < MAX_PENDING_BATCHES {
@@ -777,7 +834,7 @@ fn bury(finished: u64) {
 
 #[cfg(test)]
 mod bury_tests {
-    use super::{RETIRED, Retired, bury, bury_lag};
+    use super::{Retired, bury, bury_lag, retired_shard};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -791,7 +848,7 @@ mod bury_tests {
     #[test]
     fn bury_drops_retired_objects_asynchronously() {
         let dropped = Arc::new(AtomicBool::new(false));
-        RETIRED
+        retired_shard()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push_back((0, Retired::Any(Box::new(Flag(dropped.clone())))));

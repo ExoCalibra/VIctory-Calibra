@@ -1981,8 +1981,16 @@ impl<'a> QueueFlusher<'a> {
         QueueFlusher { host, batch: QueueBatch::default() }
     }
 
+    pub(crate) fn same_host(&self, host: &HostHeap) -> bool {
+        std::ptr::eq(self.host, host)
+    }
+
     pub(crate) fn mirror(&mut self, index: u32, handle: u64, for_draw: bool) -> Option<View> {
         self.host.mirror_batched(index, handle, for_draw, &mut self.batch)
+    }
+
+    pub(crate) fn mirror_tabled(&mut self, index: u32, handle: u64) -> Option<(View, bool)> {
+        self.host.mirror_tabled_batched(index, handle, &mut self.batch)
     }
 }
 
@@ -4225,6 +4233,17 @@ impl HostHeap {
         index: u32,
         view: Option<&View>,
         seen: bool,
+        batch: Option<&mut QueueBatch>,
+    ) -> Vec<(u32, u64)> {
+        self.note_buffer_at(index, view, seen, crate::frame::current(), batch)
+    }
+
+    fn note_buffer_at(
+        &self,
+        index: u32,
+        view: Option<&View>,
+        seen: bool,
+        frame: u64,
         mut batch: Option<&mut QueueBatch>,
     ) -> Vec<(u32, u64)> {
         if self.sampler {
@@ -4250,14 +4269,14 @@ impl HostHeap {
             }
             _ => false,
         };
-        self.queue_texture_inner(index, texture, seen, crate::frame::current(), batch.as_deref_mut());
+        self.queue_texture_inner(index, texture, seen, frame, batch.as_deref_mut());
         // The memory a placed texture view describes. Not for a slot
         // tables read (thousands of writes a frame, each read by its
         // draw): no pass looks at it, and the same texture's view in a
         // slot shaders pick by index says what it says.
         let placed_view = match view {
             Some(View::Placed(false, resource, desc))
-                if resource[0] != 1 && !self.tabled_lately(index, crate::frame::current()) =>
+                if resource[0] != 1 && !self.tabled_lately(index, frame) =>
             {
                 // (And the level the view starts at: word 4 of a texture
                 // view's description, after format, dimension, mapping
@@ -4915,7 +4934,7 @@ impl HostHeap {
     /// views are made only for draws (`for_draw`), which also copy their
     /// data: a host copy of a buffer is made on first use.
     pub(crate) fn mirror(&self, index: u32, handle: u64, for_draw: bool) -> Option<View> {
-        self.mirror_inner(index, handle, for_draw, None)
+        self.mirror_inner(index, handle, for_draw, false, None).map(|(v, _)| v)
     }
 
     /// As [`HostHeap::mirror`], buffering [`TextureQueue`] `WRITE` updates into
@@ -4927,7 +4946,33 @@ impl HostHeap {
         for_draw: bool,
         batch: &mut QueueBatch,
     ) -> Option<View> {
-        self.mirror_inner(index, handle, for_draw, Some(batch))
+        self.mirror_inner(index, handle, for_draw, false, Some(batch)).map(|(v, _)| v)
+    }
+
+    /// As [`HostHeap::mirror_batched`] for a draw reading slot `index` through a
+    /// descriptor table: stamps `tabled` before queueing so a newly-mirrored
+    /// texture slot does not enter `TextureQueue` only to be removed lines later.
+    /// Returns `(view, already_tabled)` (PR #2529).
+    pub(crate) fn mirror_tabled_batched(
+        &self,
+        index: u32,
+        handle: u64,
+        batch: &mut QueueBatch,
+    ) -> Option<(View, bool)> {
+        self.mirror_inner(index, handle, true, true, Some(batch))
+    }
+
+    fn stamp_tabled_atomic(&self, index: u32, read: bool, frame: u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let Some(stamp) = self.tabled.get(index as usize) else {
+            return;
+        };
+        let now = (frame as u32).wrapping_add(1) & !TABLED_READ;
+        if read {
+            stamp.store(now | TABLED_READ, Relaxed);
+        } else if stamp.load(Relaxed) & !TABLED_READ != now {
+            stamp.store(now, Relaxed);
+        }
     }
 
     fn mirror_inner(
@@ -4935,8 +4980,9 @@ impl HostHeap {
         index: u32,
         handle: u64,
         for_draw: bool,
+        tabled_read: bool,
         batch: Option<&mut QueueBatch>,
-    ) -> Option<View> {
+    ) -> Option<(View, bool)> {
         if index >= self.count {
             // Diagnostic (NVIDIA heap cap): the highest title slot past the
             // host heap seen so far.
@@ -4964,7 +5010,7 @@ impl HostHeap {
             && self.quick.get(index as usize).is_some_and(|k| k.load(std::sync::atomic::Ordering::Acquire) == key)
             && let Some(view) = view_at(i, generation)
         {
-            return Some(view);
+            return Some((view, false));
         }
         let held = self.made.lock(index);
         let shown = self.made.get(index).unwrap_or(0);
@@ -4984,12 +5030,18 @@ impl HostHeap {
             }
             return None;
         };
+        let mut already_tabled = false;
         if shown != key {
+            let frame = crate::frame::current();
+            if tabled_read {
+                self.stamp_tabled_atomic(index, is_texture_view(&view), frame);
+                already_tabled = true;
+            }
             // Views of other textures in the memory this one describes
             // are stale: their host slots read nothing from here on, and
             // let go of the host copies they held.
             // (When this slot's lock is let go: a lock at a time.)
-            let stale = self.note_buffer_inner(index, Some(&view), for_draw, batch);
+            let stale = self.note_buffer_at(index, Some(&view), for_draw, frame, batch);
             // A view of a texture object that has no host copy yet waits
             // for it, as buffer views wait for a draw: the slot is made
             // when the texture is first used (`super::make_waiting`), or
@@ -5015,7 +5067,7 @@ impl HostHeap {
                     KEPT_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     drop(held);
                     self.unmake_stale(index, stale);
-                    return Some(view);
+                    return Some((view, already_tabled));
                 }
                 // And of another texture that can stand for it
                 // ([`keep_shown`]): black, then grey for a frame or two is
@@ -5026,7 +5078,7 @@ impl HostHeap {
                     if kept {
                         drop(held);
                         self.unmake_stale(index, stale);
-                        return Some(view);
+                        return Some((view, already_tabled));
                     }
                 }
             }
@@ -5046,7 +5098,7 @@ impl HostHeap {
                 if !NEW_PENDING.lock().unwrap_or_else(|e| e.into_inner()).insert(own) {
                     drop(held);
                     self.unmake_stale(index, stale);
-                    return Some(view);
+                    return Some((view, already_tabled));
                 }
                 let old = view_at(shown as u32, (shown >> 32) as u32);
                 let kept = old.is_some_and(|old| kept_meanwhile(&old, &view));
@@ -5066,7 +5118,7 @@ impl HostHeap {
                 NEW_LATER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 drop(held);
                 self.unmake_stale(index, stale);
-                return Some(view);
+                return Some((view, already_tabled));
             }
             #[cfg(feature = "diagnostics")]
             if !self.sampler && is_texture_view(&view) {
@@ -5094,7 +5146,7 @@ impl HostHeap {
             drop(held);
             self.unmake_stale(index, stale);
         }
-        Some(view)
+        Some((view, already_tabled))
     }
 
     /// Notes (or forgets) a slot holding a ray-tracing structure's view, for
@@ -6616,10 +6668,9 @@ impl Copied<'_> {
     }
 }
 
-/// The records (`step` bytes each, the first is slot `first`) that differ
-/// between `last` and `records` (of one length) go into `out` and `last`.
-/// Most of a changed page is as it was: it is looked at sixteen records at a
-/// time.
+/// The complete records that differ between `last` and `records` go into
+/// `out` and `last`, starting at slot `first`. Most of a changed page is
+/// as it was, so equal blocks of sixteen records are skipped (PR #3038).
 fn changed_records(last: &mut [u8], records: &[u8], step: usize, first: u32, out: &mut Vec<u32>) {
     const AT_A_TIME: usize = 16;
     let block = AT_A_TIME * step;
@@ -6627,11 +6678,26 @@ fn changed_records(last: &mut [u8], records: &[u8], step: usize, first: u32, out
         if old == new {
             continue;
         }
-        for (n, (old, new)) in old.chunks_exact_mut(step).zip(new.chunks_exact(step)).enumerate() {
-            if old != new {
-                old.copy_from_slice(new);
-                out.push(first + (b * AT_A_TIME + n) as u32);
-            }
+        let first = first + (b * AT_A_TIME) as u32;
+        // Only views (32 bytes) and samplers (16 bytes) are shader-visible.
+        if step == 32 {
+            update_changed_records::<32>(old, new, first, out);
+        } else {
+            debug_assert_eq!(step, 16);
+            update_changed_records::<16>(old, new, first, out);
+        }
+    }
+}
+
+/// The fixed slot width lets the individual compares and copies work on
+/// arrays, after the block comparison already found a difference.
+fn update_changed_records<const STEP: usize>(old: &mut [u8], new: &[u8], first: u32, out: &mut Vec<u32>) {
+    let (old, _) = old.as_chunks_mut::<STEP>();
+    let (new, _) = new.as_chunks::<STEP>();
+    for (n, (old, new)) in old.iter_mut().zip(new).enumerate() {
+        if old != new {
+            *old = *new;
+            out.push(first + n as u32);
         }
     }
 }
@@ -6665,6 +6731,21 @@ mod changed_records_tests {
             changed_records(&mut last, &now, step, 1000, &mut out);
             assert!(out.is_empty());
         }
+    }
+
+    #[test]
+    fn incomplete_tail_is_left_alone() {
+        let mut last = [0u8; 16 * 17 + 1];
+        let mut records = last;
+        records[16 * 16] = 1;
+        records[16 * 17] = 2;
+        let mut out = vec![7];
+
+        changed_records(&mut last, &records, 16, 8, &mut out);
+
+        assert_eq!(out, [7, 24]);
+        assert_eq!(last[..16 * 17], records[..16 * 17]);
+        assert_eq!(last[16 * 17], 0);
     }
 }
 

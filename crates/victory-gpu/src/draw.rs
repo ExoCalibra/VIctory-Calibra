@@ -204,7 +204,16 @@ thread_local! {
     /// milliseconds and the bytes that run may take, in place of the
     /// pass's own per frame.
     static PASS_BUDGET: std::cell::Cell<Option<(u64, u64, bool)>> = const { std::cell::Cell::new(None) };
+    /// Entries of tables not made afresh that the list of this epoch
+    /// ([`HostList::epoch`]) brought up to date, and whether that read the
+    /// tested depth target ([`table_same`]).
+    static SAME_ENTRIES: std::cell::RefCell<(u64, Vec<(SameEntry, bool)>)> =
+        const { std::cell::RefCell::new((0, Vec::new())) };
 }
+
+/// A table entry as [`SAME_ENTRIES`] knows it: its handle, the heap, read as
+/// what, the record, the depth target the draw only tests.
+type SameEntry = (u64, usize, ResourceType, [u64; 4], usize);
 
 /// Whether the reflections' miss program is left out for the rays of `layer`
 /// (its first root constant), `keep` being `VICTORY_RAYMISS_KEEP=1` and
@@ -569,6 +578,15 @@ fn batches() -> u8 {
     })
 }
 
+/// Whether a full wait (a title barrier on buffers, a pipeline sync or
+/// barrier group, the wait before a clamp or a batch of clamps) is left out
+/// when nothing that writes was recorded in the list since the last one
+/// (`VICTORY_QUIET_WAITS=1`; off by default).
+pub(crate) fn quiet_waits() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_QUIET_WAITS").is_some_and(|v| v == "1"))
+}
+
 /// The records clamped by the pass opened last ([`batches`]).
 struct Batch {
     table: crate::indirect::batch::Table,
@@ -632,6 +650,9 @@ pub(crate) struct State {
     /// The records clamped in a batch, if later executions may still read
     /// them ([`batches`]).
     batch: Option<Batch>,
+    /// Nothing that writes through shaders, copies or clears was recorded
+    /// in this host list since its last full wait ([`quiet_waits`]).
+    quiet: bool,
     /// The user data bound last, of the last stage that has some (for the
     /// report of a removed device, `crate::host::indirects`).
     #[cfg(feature = "diagnostics")]
@@ -1974,8 +1995,8 @@ impl State {
         self.targets_synced = false;
         self.last_depth_state = 0;
         self.targets.clear();
-        let mut views = Vec::with_capacity(handles.len());
-        let mut keys = Vec::with_capacity(handles.len());
+        let mut views = Few::<_, 8>::default();
+        let mut keys = Few::<_, 8>::default();
         for &h in handles {
             let Some(record) = crate::descriptor::rtv_record(h) else {
                 once!(
@@ -2019,16 +2040,18 @@ impl State {
             crate::capture::note_target(record.resource);
             Some((texture, record))
         });
-        let now = (keys, dsv.as_ref().map(|(texture, record)| (texture.as_raw() as usize, record.key())));
+        let depth_key = dsv.as_ref().map(|(texture, record)| (texture.as_raw() as usize, record.key()));
         static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *CACHE.get_or_init(|| std::env::var("VICTORY_BIND_CACHE").map_or(true, |v| v != "0"))
-            && self.host_targets.as_ref().is_some_and(|bound| bound.keys == now)
+            && self.host_targets.as_ref().is_some_and(|bound| {
+                bound.keys.0.as_slice() == &*keys && bound.keys.1 == depth_key
+            })
         {
             return;
         }
         let bound = BoundTargets {
-            keys: now,
-            colour: views.into_iter().map(|(texture, desc)| (texture.cloned(), desc)).collect(),
+            keys: (keys.to_vec(), depth_key),
+            colour: views.iter().map(|&(texture, ref desc)| (texture.cloned(), *desc)).collect(),
             depth: dsv.map(|(texture, record)| (texture.clone(), record.depth_desc())),
         };
         bound.restore(list, host);
@@ -5329,7 +5352,13 @@ impl State {
         }
     }
 
-    fn table_entry(&self, list: &HostList, u: &UsedResource, compute: bool) {
+    fn table_entry(
+        &self,
+        list: &HostList,
+        u: &UsedResource,
+        compute: bool,
+        flusher: &mut Option<crate::descriptor::host::QueueFlusher<'static>>,
+    ) {
         let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
             return;
         };
@@ -5340,14 +5369,67 @@ impl State {
         let (Some(host), Some(index)) = (heap.host(), heap.index(handle)) else {
             return;
         };
-        if let Some(view) = host.mirror(index, handle, true) {
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::TableEntries, 1);
+        // The same entry brought up to date in this list for the same
+        // reader, with nothing changed in the list since: done already (426f5764).
+        let key: Option<SameEntry> = (table_same() && u.kind != ResourceType::Uav).then(|| {
+            // SAFETY: a descriptor slot in title memory.
+            let record = unsafe { (handle as *const [u64; 4]).read_unaligned() };
+            (handle, std::ptr::from_ref(heap) as usize, u.kind, record, TESTED_DEPTH.get().0)
+        });
+        if let Some(key) = &key {
+            let epoch = list.epoch();
+            let known = SAME_ENTRIES.with_borrow_mut(|(at, seen)| {
+                if *at != epoch {
+                    *at = epoch;
+                    seen.clear();
+                }
+                seen.iter().find(|(k, _)| k == key).map(|&(_, depth)| depth)
+            });
+            if let Some(depth) = known {
+                if depth {
+                    TESTED_DEPTH.set((key.4, true));
+                }
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::TableEntriesSame, 1);
+                return;
+            }
+        }
+        let depth_before = TESTED_DEPTH.get();
+        if key.is_some() {
+            TESTED_DEPTH.set((depth_before.0, false));
+        }
+        if !flusher.as_ref().is_some_and(|f| f.same_host(host)) {
+            *flusher = Some(crate::descriptor::host::QueueFlusher::new(host));
+        }
+        let batch = flusher.as_mut().expect("flusher initialized");
+        if let Some((view, already_tabled)) = batch.mirror_tabled(index, handle) {
             readable(list, u.kind, &view);
             // Up to date by this draw: not the texture pass's to make.
-            if crate::descriptor::host::is_texture_view(&view) {
-                host.texture_slot_tabled(index, true);
-            } else {
-                host.slot_tabled(index);
+            if !already_tabled {
+                if crate::descriptor::host::is_texture_view(&view) {
+                    host.texture_slot_tabled(index, true);
+                } else {
+                    host.slot_tabled(index);
+                }
             }
+            if let Some(key) = key {
+                let depth = TESTED_DEPTH.get().1;
+                TESTED_DEPTH.set((depth_before.0, depth_before.1 || depth));
+                let epoch = list.epoch();
+                SAME_ENTRIES.with_borrow_mut(|(at, seen)| {
+                    if *at != epoch {
+                        *at = epoch;
+                        seen.clear();
+                    }
+                    if seen.len() < 256 {
+                        seen.push((key, depth));
+                    }
+                });
+            }
+        } else if key.is_some() {
+            TESTED_DEPTH.set(depth_before);
         }
     }
 
@@ -5386,10 +5468,13 @@ impl State {
                 fresh[usize::from(slot / 64)] |= 1u64 << (slot % 64);
             }
         }
-        for &(g, e) in &plan.direct {
-            let group = &plan.groups[g];
-            if !selected_slot(&fresh, group.slot) {
-                self.table_entry(list, &group.entries[e], compute);
+        {
+            let mut flusher: Option<crate::descriptor::host::QueueFlusher<'static>> = None;
+            for &(g, e) in &plan.direct {
+                let group = &plan.groups[g];
+                if !selected_slot(&fresh, group.slot) {
+                    self.table_entry(list, &group.entries[e], compute, &mut flusher);
+                }
             }
         }
         let mut made = Few::default();
@@ -5522,9 +5607,14 @@ impl State {
             // used-resource list names (descriptor arrays).
             for k in 0..n {
                 let index = first + k;
+                // A constant buffer the plan declares is no view the list keeps
+                // (`make_listed` answers none for `View::Constant`): skip both
+                // decodings and go directly to the constants path (PR #3565).
+                let is_cbv = group.entry(k).is_some_and(|u| u.kind == ResourceType::Cbv);
                 // A view this list has made before: its descriptor copied,
                 // and nothing more if nothing changed in the list since.
                 if list_views
+                    && !is_cbv
                     && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
                     && let Some(mut listed) = host.make_listed(recording, words, index)
                 {
@@ -5933,6 +6023,7 @@ impl State {
     /// Shaders that can write buffers were recorded: arguments may be others
     /// from here on.
     fn buffers_written(&mut self) {
+        self.quiet = false;
         match &mut self.batch {
             Some(batch) if batches() == 2 => batch.wrote = true,
             batch => *batch = None,
@@ -5945,10 +6036,50 @@ impl State {
         if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores)) {
             self.batch = None;
         }
+        if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().writes)) {
+            self.quiet = false;
+        }
+    }
+
+    /// A copy, clear or resolve was recorded ([`quiet_waits`]).
+    pub(crate) fn wrote(&mut self) {
+        self.quiet = false;
+    }
+
+    const QUIET_USE: usize = usize::MAX - 0x79;
+
+    /// Whether a full wait recorded now in `list` has anything to wait for,
+    /// or is kept anyway ([`quiet_waits`]).
+    pub(crate) fn wait_needed(&mut self, list: &HostList) -> bool {
+        if list.first_use(Self::QUIET_USE) {
+            self.quiet = false;
+        }
+        let needed = !self.quiet;
+        self.quiet = true;
+        #[cfg(feature = "diagnostics")]
+        if !needed {
+            crate::copystat::add(crate::copystat::C::WaitsQuiet, 1);
+        }
+        needed || !quiet_waits()
+    }
+
+    /// Whether anything that writes was recorded in `list` since our last
+    /// full wait, without counting one (`list::uav_fold`).
+    pub(crate) fn wrote_since_wait(&mut self, list: &HostList) -> bool {
+        if list.first_use(Self::QUIET_USE) {
+            self.quiet = false;
+        }
+        !self.quiet
+    }
+
+    /// A full wait of the title's was kept (`list::uav_fold`).
+    pub(crate) fn waited(&mut self) {
+        self.quiet = true;
     }
 
     /// A buffer was copied to: what was clamped of it ahead is clamped anew.
     pub(crate) fn copied(&mut self) {
+        self.quiet = false;
         self.window = None;
         self.batch = None;
     }
@@ -5994,7 +6125,8 @@ impl State {
         self.batch = None;
         // What is held back runs before the new batch's pass.
         unsettle_indirect(list);
-        let (mut table, scratch) = crate::indirect::open_batch(list, (id, &args.buffer), &argument_copies(args))?;
+        let wait = self.wait_needed(list);
+        let (mut table, scratch) = crate::indirect::open_batch(list, (id, &args.buffer), &argument_copies(args), wait)?;
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
         let at = table.place(id, offset, kind)?;
@@ -6172,13 +6304,15 @@ impl State {
                 let count_arg = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
                 // More than the record asked for: a window clamped ahead,
                 // whose unfilled slots must not spend the list's budget.
+                let wait = self.wait_needed(list);
                 let bounded = if windowed && records > 1 {
-                    crate::indirect::bound_ahead(list, (&args.buffer, offset), (kind, step, records))
+                    crate::indirect::bound_ahead(list, (&args.buffer, offset), (kind, step, records), wait)
                 } else {
-                    crate::indirect::bound(list, (&args.buffer, offset), count_arg, (kind, step, records))
+                    crate::indirect::bound(list, (&args.buffer, offset), count_arg, (kind, step, records), wait)
                 };
                 let Some(bounded) = bounded else {
                     self.window = None;
+                    self.quiet = false;
                     why("not bounded (no clamp, or arguments not 4-byte aligned)");
                     return false;
                 };
@@ -6627,6 +6761,15 @@ impl FreshTable {
 /// through again at every draw).
 fn ready_once() -> bool {
     crate::toggled!("VICTORY_READY_ONCE")
+}
+
+/// Whether an entry of a table not made afresh, read again in a list for the
+/// same reader with nothing changed in the list since, is left as it is
+/// (`VICTORY_TABLE_SAME=1`; off by default: every entry is gone through again
+/// at every draw). Not entries read as unordered access.
+fn table_same() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TABLE_SAME").is_some_and(|v| v == "1"))
 }
 
 /// A hash of records' words: 64 bits, two multiplications a record. (The

@@ -587,18 +587,26 @@ pub(crate) type Parts = Vec<(Vec<ValueWait>, Vec<Detached>, Vec<usize>)>;
 /// last.
 /// shortcut: a list the submission names a second time runs again only if
 /// it has one part and that part is in the entry being filled; otherwise
+#[cfg(windows)]
+type ListMap<V> = std::collections::HashMap<
+    This,
+    V,
+    std::hash::BuildHasherDefault<crate::host::AddressHash>,
+>;
+
 /// the second naming is dropped (logged once).
 #[cfg(windows)]
 pub(crate) fn detach_parts(lists: &[This]) -> Parts {
     let mut parts: Parts = vec![(Vec::new(), Vec::new(), Vec::new())];
     // The lists taken: where its one host list is (entry, place), or none
     // for a list of several parts.
-    let mut seen: Vec<(This, Option<(usize, usize)>)> = Vec::new();
+    let mut seen: ListMap<Option<(usize, usize)>> =
+        ListMap::with_capacity_and_hasher(lists.len(), Default::default());
     for &this in lists {
         if this.is_null() {
             continue;
         }
-        if let Some(&(_, at)) = seen.iter().find(|(t, _)| *t == this) {
+        if let Some(&at) = seen.get(&this) {
             match at {
                 Some((entry, place)) if entry + 1 == parts.len() => parts[entry].2.push(place),
                 _ => {
@@ -662,7 +670,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             taken.push(detached);
             last = Some((entry, place));
         }
-        seen.push((this, if single { last } else { None }));
+        seen.insert(this, if single { last } else { None });
     }
     // (The first entry is empty if the first list begins with a wait.)
     parts.retain(|(_, taken, _)| !taken.is_empty());
@@ -675,12 +683,13 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
 #[cfg(windows)]
 pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
     let mut taken: Vec<(This, Detached)> = Vec::new();
+    let mut at: ListMap<usize> = ListMap::with_capacity_and_hasher(lists.len(), Default::default());
     let mut order = Vec::new();
     for &this in lists {
         if this.is_null() {
             continue;
         }
-        if let Some(i) = taken.iter().position(|(t, _)| *t == this) {
+        if let Some(&i) = at.get(&this) {
             order.push(i);
             continue;
         }
@@ -705,7 +714,9 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
                 std::mem::take(&mut *(*list).state.lock().unwrap_or_else(|e| e.into_inner()));
             (host, uploads, state)
         };
-        order.push(taken.len());
+        let place = taken.len();
+        at.insert(this, place);
+        order.push(place);
         taken.push((
             this,
             Detached {
@@ -987,6 +998,122 @@ const UAV_BARRIER: Barrier = Barrier {
 };
 
 /// Returns the console's barrier "actions" (none).
+/// Whether a full wait recorded now in the title list `this` has anything
+/// to wait for (`crate::draw::State::wait_needed`).
+#[cfg(windows)]
+fn wait_needed(this: This) -> bool {
+    let mut needed = true;
+    with_state(this, |list, state| needed = state.wait_needed(list));
+    needed
+}
+
+/// `VICTORY_WAIT_SHARE=1`: a full wait of the title is left out when the
+/// call recorded before it on the same host list was a full wait too, with
+/// only bindings since (`thin::binds_only`).
+fn wait_share() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_WAIT_SHARE").as_deref() == Ok("1"))
+}
+
+thread_local! {
+    /// While a written-down list is made ([`thin`]) with `wait_share`: the
+    /// host list whose last recorded call was a full wait, 0 if the last
+    /// was other work. `None` otherwise.
+    static QUIET: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether a full wait on `list` can be left out (`wait_share`). If not,
+/// the one about to be recorded is noted.
+#[cfg(windows)]
+fn wait_shared(list: &crate::host::HostList) -> bool {
+    use windows::core::Interface;
+    let at = list.list.as_raw() as usize;
+    match QUIET.get() {
+        Some(q) if q == at => {
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::WaitsLeftOut, 1);
+            true
+        }
+        Some(_) => {
+            QUIET.set(Some(at));
+            false
+        }
+        None => false,
+    }
+}
+
+/// `VICTORY_UAV_FOLD=1`: the unordered access barriers of one title call
+/// fold into one on every resource when it has one (or names a buffer),
+/// and none is kept when nothing that writes was recorded in the list
+/// since our last full wait.
+pub(crate) fn uav_fold() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_UAV_FOLD").as_deref() == Ok("1"))
+}
+
+/// Leaves out the unordered access barriers of `host` that `wrote` and `all`
+/// make needless, keeping the rest in order at the front.
+fn fold_uavs(host: &mut [Barrier], wrote: bool, all: bool) -> (usize, bool) {
+    let all = wrote && (all || host.iter().any(|b| b.kind == 2 && b.first.is_null()));
+    let mut n = 0;
+    for i in 0..host.len() {
+        if host[i].kind == 2 && (all || !wrote) {
+            continue;
+        }
+        host[n] = host[i];
+        n += 1;
+    }
+    (n, all)
+}
+
+#[cfg(feature = "diagnostics")]
+fn uav_census(host: &[Barrier], buffers: bool, wrote: bool) {
+    use crate::copystat::{C, add};
+    let globals = host.iter().filter(|b| b.kind == 2 && b.first.is_null()).count() as u64;
+    let named = host.iter().filter(|b| b.kind == 2 && !b.first.is_null()).count() as u64;
+    add(C::UavGlobals, globals);
+    add(C::UavOnResources, named);
+    let waits = globals + named + u64::from(buffers);
+    if !wrote {
+        add(C::UavQuiet, waits);
+    } else if globals > 0 || buffers {
+        add(C::UavFolded, waits - 1);
+    }
+}
+
+/// How many of a call's host barriers stay, and whether a wait for every
+/// resource goes after them: for buffers as before, or as [`uav_fold`] says.
+#[cfg(windows)]
+fn uav_waits(this: This, list: &crate::host::HostList, host: &mut [Barrier], on_buffers: bool) -> (usize, bool) {
+    let named = on_buffers || host.iter().any(|b| b.kind == 2);
+    let mut wrote = true;
+    if named && (uav_fold() || cfg!(feature = "diagnostics")) {
+        with_state(this, |list, state| wrote = state.wrote_since_wait(list));
+    }
+    #[cfg(feature = "diagnostics")]
+    if named {
+        uav_census(host, on_buffers, wrote);
+    }
+    if !uav_fold() {
+        let all = on_buffers && wait_needed(this) && (!host.is_empty() || !wait_shared(list));
+        #[cfg(feature = "diagnostics")]
+        if all {
+            crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
+        }
+        return (host.len(), all);
+    }
+    let (n, all) = fold_uavs(host, wrote, on_buffers);
+    let all = all && (n > 0 || !wait_shared(list));
+    if all {
+        with_state(this, |_, state| state.waited());
+        #[cfg(feature = "diagnostics")]
+        if on_buffers {
+            crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
+        }
+    }
+    (n, all)
+}
+
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     #[cfg(windows)]
     if let Some(list) = host_list(this)
@@ -999,7 +1126,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
         // Buffers have host copies, not resources the barrier can name:
         // a barrier on one waits for every shader write before it.
-        let needs_uav = barriers.iter().any(|b| {
+        let on_buffers = barriers.iter().any(|b| {
             b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
         });
         let submit = |slice: &[Barrier]| {
@@ -1028,11 +1155,19 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                     n += 1;
                 }
             }
-            if needs_uav {
+            // SAFETY: `stack[..n]` are initialized.
+            let (kept, all) = {
+                let mut_slice = unsafe { std::slice::from_raw_parts_mut(stack.as_mut_ptr().cast::<Barrier>(), n) };
+                uav_waits(this, list, mut_slice, on_buffers)
+            };
+            for item in &mut stack[kept..n] {
+                // SAFETY: initialized above and dropped out by `fold_uavs`.
+                unsafe { item.assume_init_drop() };
+            }
+            n = kept;
+            if all {
                 stack[n].write(UAV_BARRIER);
                 n += 1;
-                #[cfg(feature = "diagnostics")]
-                crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
             }
             // SAFETY: `stack[..n]` are all initialized.
             let slice = unsafe { std::slice::from_raw_parts(stack.as_ptr().cast::<Barrier>(), n) };
@@ -1046,10 +1181,10 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                 .iter()
                 .filter_map(|b| host_barrier(list, b))
                 .collect();
-            if needs_uav {
+            let (kept, all) = uav_waits(this, list, &mut host, on_buffers);
+            host.truncate(kept);
+            if all {
                 host.push(UAV_BARRIER);
-                #[cfg(feature = "diagnostics")]
-                crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
             }
             submit(&host);
         }
@@ -1147,6 +1282,8 @@ pub(crate) static SELF_COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic:
 
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
     #[cfg(windows)]
+    with_state(this, |_, state| state.wrote());
+    #[cfg(windows)]
     {
         let Some(list) = host_list(this) else {
             return;
@@ -1235,6 +1372,8 @@ extern "system" fn copy_texture_region(
     src: *const CopyLocation,
     source_box: *const [u32; 6],
 ) {
+    #[cfg(windows)]
+    with_state(this, |_, state| state.wrote());
     #[cfg(windows)]
     {
         use windows::Win32::Graphics::Direct3D12::{D3D12_BOX, D3D12_TEXTURE_COPY_LOCATION};
@@ -1919,6 +2058,8 @@ extern "system" fn resolve(
     format: u32,
 ) {
     #[cfg(windows)]
+    with_state(this, |_, state| state.wrote());
+    #[cfg(windows)]
     if let Some(list) = host_list(this)
         && let (Some(to), Some(from)) = (
             crate::resource::host_resource(dst),
@@ -1995,6 +2136,8 @@ extern "system" fn clear_rtv(
     rects: *const Rect,
 ) {
     #[cfg(windows)]
+    with_state(this, |_, state| state.wrote());
+    #[cfg(windows)]
     {
         let (Some(list), Some(record)) = (host_list(this), crate::descriptor::rtv_record(handle))
         else {
@@ -2044,6 +2187,8 @@ extern "system" fn clear_dsv(
     count: u32,
     rects: *const Rect,
 ) {
+    #[cfg(windows)]
+    with_state(this, |_, state| state.wrote());
     #[cfg(windows)]
     {
         use windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS;
@@ -2369,6 +2514,8 @@ extern "system" fn resolve_queries(
     buffer: This,
     offset: u64,
 ) {
+    #[cfg(windows)]
+    with_state(this, |_, state| state.wrote());
     const OCCLUSION: u32 = 0;
     const BINARY: u32 = 1;
     const TIMESTAMP: u32 = 2;
@@ -2450,10 +2597,12 @@ extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size
                 }
                 crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
             }
-            // SAFETY: the same layout; no resource named.
-            let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
-            // SAFETY: an open list.
-            unsafe { list.list.ResourceBarrier(&[barrier]) };
+            if wait_needed(this) && !wait_shared(list) {
+                // SAFETY: the same layout; no resource named.
+                let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
+                // SAFETY: an open list.
+                unsafe { list.list.ResourceBarrier(&[barrier]) };
+            }
         }
     }
     let _ = (this, flags, control, address, size);
@@ -3220,10 +3369,12 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
         if !group_waits(writes) {
             return;
         }
-        // SAFETY: the same layout; no resource named.
-        let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
-        // SAFETY: an open list.
-        unsafe { list.list.ResourceBarrier(&[barrier]) };
+        if wait_needed(this) && !wait_shared(list) {
+            // SAFETY: the same layout; no resource named.
+            let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
+            // SAFETY: an open list.
+            unsafe { list.list.ResourceBarrier(&[barrier]) };
+        }
     }
     #[cfg(not(windows))]
     let _ = (this, count, groups);
@@ -3482,6 +3633,27 @@ mod tests {
         assert_eq!(writes(3, &global([[1, 2], [4, 8]])), GroupWrites::Ended);
         // SAFETY: nothing is read.
         assert_eq!(unsafe { group_writes(std::ptr::null(), 2) }, GroupWrites::Ended);
+    }
+
+    #[test]
+    fn uav_barriers_fold() {
+        let on = |r: usize| Barrier { first: r as This, ..UAV_BARRIER };
+        let moved = |r: usize| Barrier { kind: 0, first: r as This, ..UAV_BARRIER };
+        let kinds = |host: &[Barrier]| host.iter().map(|b| (b.kind, b.first as usize)).collect::<Vec<_>>();
+
+        let mut host = [moved(1), on(2), UAV_BARRIER, moved(3), UAV_BARRIER];
+        let (n, all) = fold_uavs(&mut host, true, false);
+        assert_eq!((kinds(&host[..n]), all), (vec![(0, 1), (0, 3)], true));
+
+        let mut host = [on(2), moved(1), on(4)];
+        let (n, all) = fold_uavs(&mut host, true, false);
+        assert_eq!((kinds(&host[..n]), all), (vec![(2, 2), (0, 1), (2, 4)], false));
+        let (n, all) = fold_uavs(&mut host, true, true);
+        assert_eq!((kinds(&host[..n]), all), (vec![(0, 1)], true));
+
+        let mut host = [on(2), UAV_BARRIER, moved(1)];
+        let (n, all) = fold_uavs(&mut host, false, true);
+        assert_eq!((kinds(&host[..n]), all), (vec![(0, 1)], false));
     }
 
     #[test]

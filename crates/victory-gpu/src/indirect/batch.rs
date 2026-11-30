@@ -269,6 +269,7 @@ pub(super) fn record(
     (budget_buf, budget_gpu): (&ID3D12Resource, u64),
     (source_bufs, sources): (&[&ID3D12Resource], [u64; SOURCES]),
     jobs: u64,
+    wait: bool,
 ) {
     #[cfg(feature = "diagnostics")]
     let waits = crate::copystat::barrier_test() & 2 == 0;
@@ -279,7 +280,7 @@ pub(super) fn record(
     uavs[..n].copy_from_slice(&source_bufs[..n]);
     uavs[n] = budget_buf;
     let (first, first_len) =
-        pre_clamp_barriers::<{ SOURCES + 2 }>(&uavs[..=n], dst, before, waits);
+        pre_clamp_barriers::<{ SOURCES + 2 }>(&uavs[..=n], dst, before, waits && wait);
     let after = transition(
         dst,
         D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
