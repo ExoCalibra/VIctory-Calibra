@@ -504,6 +504,7 @@ fn frame_watchdog_left(frame: u64) -> Duration {
     left
 }
 
+#[cfg(test)]
 fn claim_unqueued(p: &Pending) -> bool {
     let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     if p.queue_state.load(Ordering::Relaxed) == NOT_QUEUED {
@@ -545,24 +546,21 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if p.made.get().is_none() {
         let frame = crate::frame::current();
         p.asked_frame.store(frame, Ordering::Relaxed);
-        if p.graphics.is_none() && compute_waits() && compute_room(frame) {
-            // Made here, or waited for while a worker makes it, within both the
-            // frame's compute wait ([`compute_room`]) and the watchdog cap.
-            let left = frame_watchdog_left(frame);
-            let began = Instant::now();
-            if left.is_zero() {
-                start(p, REQUESTED);
-            } else if claim_unqueued(p) {
-                p.make();
-            } else {
-                start(p, REQUESTED);
-                if p.making_now.load(Ordering::Acquire) {
-                    wait_until_made_or(p, left.min(compute_waits_most()));
-                } else {
-                    p.make();
-                }
+        if p.graphics.is_none() && !p.screen && compute_waits() {
+            // Queue compute pipelines onto the worker pool instead of compiling
+            // inline on title/THIN recording threads: cold DXR/material compute
+            // shaders can take 3–6 s each in the driver compiler, which cannot
+            // time out inline and stacked across parallel THIN threads into
+            // 5–8 s frame freezes. Bounded shared wait lets fast compute passes
+            // finish on frame 1 while multi-second compiles run on workers.
+            let will_wait = !compute_waits_most().is_zero()
+                && wait_once_left(compute_wait_once(), p.waited_ms.load(Ordering::Relaxed))
+                    .is_none_or(|left| !left.is_zero())
+                && compute_room(frame);
+            start(p, if will_wait { WAITED } else { REQUESTED });
+            if will_wait {
+                wait_compute(p, frame);
             }
-            compute_spent(frame, began.elapsed());
         } else {
             // PR #4255: promote pipelines that a live frame is actively about to
             // wait on ahead of background `REQUESTED`/`EARLY` builds.
@@ -619,11 +617,100 @@ fn compute_waits_most() -> Duration {
     })
 }
 
-/// The frame [`compute_spent`] counts for, and what its dispatches waited
-/// for their compute pipelines so far.
-static COMPUTE_SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
+/// `VICTORY_PIPELINE_COMPUTE_WAIT_ONCE_MS=<ms>`: caps cumulative wait time per
+/// non-screen compute pipeline across the run so multi-second cold RT/material
+/// compute shaders stall at most once while background workers finish compiling
+/// them. Off when unset or 0.
+fn compute_wait_once() -> Option<Duration> {
+    static ONCE: OnceLock<Option<Duration>> = OnceLock::new();
+    *ONCE.get_or_init(|| {
+        wait_once_from(std::env::var("VICTORY_PIPELINE_COMPUTE_WAIT_ONCE_MS").ok().as_deref())
+    })
+}
+
+struct ComputeBudget {
+    frame: u64,
+    reserved: Duration,
+    actual: Duration,
+    logged: bool,
+}
+
+impl ComputeBudget {
+    const fn new() -> Self {
+        Self {
+            frame: u64::MAX,
+            reserved: Duration::ZERO,
+            actual: Duration::ZERO,
+            logged: false,
+        }
+    }
+
+    fn advance(&mut self, frame: u64) -> bool {
+        if self.frame == u64::MAX || frame > self.frame {
+            self.frame = frame;
+            self.reserved = Duration::ZERO;
+            self.actual = Duration::ZERO;
+            self.logged = false;
+        }
+        self.frame == frame
+    }
+
+    fn has_room(&mut self, frame: u64, budget: Duration) -> bool {
+        self.advance(frame) && self.reserved < budget
+    }
+
+    fn reserve(
+        &mut self,
+        frame: u64,
+        budget: Duration,
+        cap_left: Duration,
+        once_left: Option<Duration>,
+        shared: bool,
+    ) -> Duration {
+        if !self.advance(frame) {
+            return Duration::ZERO;
+        }
+        let left = budget
+            .saturating_sub(self.reserved)
+            .min(cap_left)
+            .min(once_left.unwrap_or(Duration::MAX));
+        if shared {
+            self.reserved += left;
+        }
+        left
+    }
+
+    fn finish(
+        &mut self,
+        frame: u64,
+        budget: Duration,
+        left: Duration,
+        waited: Duration,
+        shared: bool,
+    ) -> Option<u64> {
+        if self.frame != frame {
+            return None;
+        }
+        if shared {
+            self.reserved = self.reserved.saturating_sub(left - waited);
+        } else {
+            self.reserved += waited;
+        }
+        self.actual += waited;
+        if !self.logged && self.actual >= budget {
+            self.logged = true;
+            return Some(self.actual.as_millis() as u64);
+        }
+        None
+    }
+}
+
+/// The frame [`wait_compute`] counts for, and what its dispatches have reserved
+/// and waited for their compute pipelines so far.
+static COMPUTE_SPENT: Mutex<ComputeBudget> = Mutex::new(ComputeBudget::new());
 
 /// A delayed request or completion must leave a newer frame's budget intact.
+#[cfg(test)]
 fn compute_time_for_frame(spent: &mut (u64, Duration), frame: u64) -> Option<&mut Duration> {
     if spent.0 == u64::MAX || frame > spent.0 {
         *spent = (frame, Duration::ZERO);
@@ -632,27 +719,85 @@ fn compute_time_for_frame(spent: &mut (u64, Duration), frame: u64) -> Option<&mu
 }
 
 /// Whether a dispatch of `frame` may still wait for its compute pipeline
-/// until it is made: after completed waits reach [`compute_waits_most`]
-/// (`VICTORY_PIPELINE_COMPUTE_WAIT_MS`, 3000), later dispatches use the ordinary
-/// budget. An inline call can still run over the remaining time. On a first
-/// run, with nothing in the pipeline library,
-/// one frame of the prologue met dozens of compute programs and made them
-/// one after the other for over 30 s; the title's own watchdog ends the game
-/// when its frames stop that long (the access violation at
-/// `+0x23cf683`, #1031, #1428).
+/// within [`compute_waits_most`] (`VICTORY_PIPELINE_COMPUTE_WAIT_MS`, 3000).
 fn compute_room(frame: u64) -> bool {
+    let budget = compute_waits_most();
+    if budget.is_zero() {
+        return false;
+    }
     let mut spent = COMPUTE_SPENT.lock().unwrap_or_else(|e| e.into_inner());
-    compute_time_for_frame(&mut spent, frame).is_some_and(|time| *time < compute_waits_most())
+    spent.has_room(frame, budget)
 }
 
-/// `took` was waited by a dispatch of `frame` for its compute pipeline.
-fn compute_spent(frame: u64, took: Duration) {
-    let mut spent = COMPUTE_SPENT.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(time) = compute_time_for_frame(&mut spent, frame) else { return };
-    *time += took;
-    if *time >= compute_waits_most() && *time - took < compute_waits_most() {
-        tracing::info!(frame, waited_ms = time.as_millis() as u64, "compute pipelines: this frame waited its most for them; the rest are made by the workers");
+static COMPUTE_WAITED_OUT: AtomicU64 = AtomicU64::new(0);
+
+/// Waits for a non-screen compute pipeline on workers within both the shared
+/// per-frame compute budget (`VICTORY_PIPELINE_COMPUTE_WAIT_MS`), optional
+/// per-pipeline cumulative cap (`VICTORY_PIPELINE_COMPUTE_WAIT_ONCE_MS`), and
+/// frame watchdog cap (`VICTORY_FRAME_PIPELINE_CAP_MS`).
+fn wait_compute(p: &Pending, frame: u64) {
+    if p.made.get().is_some() {
+        return;
     }
+    let budget = compute_waits_most();
+    if budget.is_zero() {
+        return;
+    }
+    let once = compute_wait_once();
+    let once_left = wait_once_left(once, p.waited_ms.load(Ordering::Relaxed));
+    if once_left.is_some_and(|left| left.is_zero()) {
+        return;
+    }
+    let cap_left = frame_watchdog_left(frame);
+    if cap_left.is_zero() {
+        return;
+    }
+    let shared = shared_budget();
+    let left = {
+        let mut spent = COMPUTE_SPENT.lock().unwrap_or_else(|e| e.into_inner());
+        spent.reserve(frame, budget, cap_left, once_left, shared)
+    };
+    if left.is_zero() {
+        return;
+    }
+    let started = Instant::now();
+    wait_until_made_or(p, left);
+    let waited = started.elapsed().min(left);
+    if let Some(cap) = once {
+        let add_ms = if p.made.get().is_none() && waited >= left {
+            left.as_millis() as u64
+        } else {
+            waited.as_millis() as u64
+        };
+        let before = p.waited_ms.fetch_add(add_ms, Ordering::Relaxed);
+        if Duration::from_millis(before) < cap
+            && Duration::from_millis(before).saturating_add(Duration::from_millis(add_ms)) >= cap
+        {
+            let n = COMPUTE_WAITED_OUT.fetch_add(1, Ordering::Relaxed) + 1;
+            if n.is_power_of_two() {
+                tracing::info!(
+                    n,
+                    "compute pipelines whose once-wait is spent: they finish on workers without stalling more frames (VICTORY_PIPELINE_COMPUTE_WAIT_ONCE_MS)"
+                );
+            }
+        }
+    }
+    let logged_ms = {
+        let mut spent = COMPUTE_SPENT.lock().unwrap_or_else(|e| e.into_inner());
+        spent.finish(frame, budget, left, waited, shared)
+    };
+    if let Some(waited_ms) = logged_ms {
+        tracing::info!(
+            frame,
+            waited_ms,
+            "compute pipelines: this frame waited its most for them; the rest are made by the workers"
+        );
+    }
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::add(
+        crate::copystat::C::PipelineWaitUs,
+        started.elapsed().as_micros() as u64,
+    );
 }
 
 fn compute_waits() -> bool {
@@ -1320,13 +1465,10 @@ mod tests {
 
         assert!(!super::super::library::wanted_early(&p.key));
         let r = ready(&p);
-        if compute_waits() {
-            // A compute pipeline is made on the asking thread (#243,
-            // `VICTORY_PIPELINE_COMPUTE_WAIT`, on by default): nothing waits
-            // for the next launch.
-            assert!(p.made.get().is_some());
-            return;
-        }
+        // Compute pipelines are now queued onto workers and waited for within
+        // the bounded compute budget instead of built inline on recording
+        // threads, so an unfinished worker build returns `None` and is still
+        // recorded for early prewarm on the next launch.
         assert!(r.is_none());
         assert!(p.made.get().is_none());
         assert!(super::super::library::wanted_early(&p.key));
@@ -1632,5 +1774,38 @@ mod tests {
         assert!(Arc::ptr_eq(&q.pop(false, 4).unwrap(), &req));
         assert!(Arc::ptr_eq(&q.pop(false, 4).unwrap(), &early));
         assert!(q.pop(false, 4).is_none());
+    }
+
+    #[test]
+    fn compute_budget_shares_and_refunds_without_inline_stacking() {
+        let mut b = ComputeBudget::new();
+        let cap = Duration::from_millis(200);
+        let watchdog = Duration::from_secs(8);
+
+        // First thread reserves the full shared budget for frame 10; a concurrent
+        // second thread on frame 10 cannot stack another 200 ms wait.
+        assert!(b.has_room(10, cap));
+        let first = b.reserve(10, cap, watchdog, Some(cap), true);
+        assert_eq!(first, Duration::from_millis(200));
+        assert!(!b.has_room(10, cap));
+        assert_eq!(b.reserve(10, cap, watchdog, Some(cap), true), Duration::ZERO);
+
+        // First thread wakes up after 12 ms (fast cached load) and refunds 188 ms.
+        assert_eq!(b.finish(10, cap, first, Duration::from_millis(12), true), None);
+        assert!(b.has_room(10, cap));
+        let second = b.reserve(10, cap, watchdog, Some(Duration::from_millis(200)), true);
+        assert_eq!(second, Duration::from_millis(188));
+
+        // Second thread times out after 188 ms: hits 200 ms budget and logs once.
+        assert_eq!(b.finish(10, cap, second, Duration::from_millis(188), true), Some(200));
+        assert!(!b.has_room(10, cap));
+
+        // Older frames never reset a newer frame's budget; advancing resets cleanly.
+        assert_eq!(b.reserve(9, cap, watchdog, None, true), Duration::ZERO);
+        assert!(b.has_room(11, cap));
+        assert_eq!(
+            b.reserve(11, cap, watchdog, Some(Duration::from_millis(50)), true),
+            Duration::from_millis(50)
+        );
     }
 }
