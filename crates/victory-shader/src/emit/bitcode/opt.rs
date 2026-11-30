@@ -1803,6 +1803,22 @@ impl Module {
         // The values every path to the block being walked has computed
         // (those of the blocks above it in the tree, and its own so far).
         let mut known: HashMap<Key, V> = HashMap::default();
+        // `dx.op.legacyF16ToF32` unpacks a 16-bit half from a packed `i32`.
+        // Keep its GVN reuse block-local rather than stretching unpacked `f32`
+        // values across control-flow blocks: NVIDIA's D3D12 DXIL compiler
+        // rejects large compute shaders (40 of 80 `CS_InterpolateStrands`
+        // variants) with `E_OUTOFMEMORY` (`0x8007000E`) when shift-mask
+        // folding exposes cross-block `legacyF16ToF32` GVN reuse.
+        let local_only_call: Vec<bool> = self
+            .funcs
+            .iter()
+            .map(|f| {
+                f.name
+                    .strip_prefix("dx.op.")
+                    .is_some_and(|n| n.split('.').next() == Some("legacyF16ToF32"))
+            })
+            .collect();
+        let mut local_calls: HashMap<Key, V> = HashMap::default();
         // Per-block resource memory reads (`dx.op.*` with `Effect::Reads`).
         let mut read_mem: HashMap<Key, V> = HashMap::default();
         // Per-block wave/quad lane ops (`Effect::Lanes`).
@@ -1857,6 +1873,7 @@ impl Module {
                 Some(false) => no,
                 None => v,
             };
+            local_calls.clear();
             read_mem.clear();
             read_lanes.clear();
             shared_const.clear();
@@ -1940,13 +1957,25 @@ impl Module {
                     && class == Effect::Pure
                     && let Some(key) = self.key(i)
                 {
-                    if let Some(&first) = known.get(&key) {
+                    let block_local = matches!(
+                        self.insts[i as usize].op,
+                        Op::Call(f, _) if local_only_call[f as usize]
+                    );
+                    if block_local {
+                        if let Some(&first) = local_calls.get(&key) {
+                            repl[i as usize] = Some(first);
+                            changed = true;
+                            continue;
+                        }
+                        local_calls.insert(key, V::Inst(i));
+                    } else if let Some(&first) = known.get(&key) {
                         repl[i as usize] = Some(first);
                         changed = true;
                         continue;
+                    } else {
+                        known.insert(key.clone(), V::Inst(i));
+                        added.push(key);
                     }
-                    known.insert(key.clone(), V::Inst(i));
-                    added.push(key);
                 }
                 match &self.insts[i as usize].op {
                     Op::Load(_) if class == Effect::Pure => {
@@ -7140,5 +7169,70 @@ mod tests {
             .any(|&i| matches!(s.m.insts[i as usize].op, Op::FDivArcp(..)));
         assert!(!in_entry, "LICM must not hoist FDivArcp into loop preheader");
         assert!(in_div, "FDivArcp must stay in its guarded loop block");
+    }
+
+    #[test]
+    fn legacy_f16_to_f32_reuses_within_block_only() {
+        use super::super::super::shader::Shader;
+        let mut s = Shader::new(false);
+        let entry = s.entry;
+        let child = s.m.new_block();
+        let exit = s.m.new_block();
+
+        let k0 = s.m.i32(0);
+        let k4 = s.m.i32(4);
+        let k16 = s.m.i32(16);
+        let k65535 = s.m.i32(65535);
+        let f0 = s.m.f32(0);
+        let iu = s.m.undef(s.t.i32);
+        let m1 = s.m.i8(1);
+        let srv = s.heap_handle(entry, k0, false, false, (11, 0));
+        let uav = s.heap_handle(entry, k4, false, false, (11 | 0x1000, 0));
+        let loaded = s.op(entry, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[srv, k0, iu, m1, k4]);
+        let raw_f = s.m.extract(entry, loaded, 0);
+        let packed = s.m.cast(entry, Cast::Bitcast, raw_f, s.t.i32);
+        let hi = s.m.bin(entry, Bin::LShr, packed, k16);
+        let hi_masked = s.m.bin(entry, Bin::And, hi, k65535);
+        // Two identical `legacyF16ToF32` calls in `entry` (after shift-mask fold):
+        // same-block reuse must still merge them into one.
+        let e1 = s.op(entry, "legacyF16ToF32", Attr::ReadNone, s.t.f32, 131, &[hi_masked]);
+        let e2 = s.op(entry, "legacyF16ToF32", Attr::ReadNone, s.t.f32, 131, &[hi]);
+        let u1 = s.op(entry, "unary.f32", Attr::ReadNone, s.t.f32, 6, &[e1]);
+        let sum_e = s.m.bin(entry, Bin::Add, e1, e2);
+        let sum_e = s.m.bin(entry, Bin::Add, sum_e, u1);
+        let cond = s.m.cmp(entry, pred::NE, packed, k0);
+        s.m.terminate(entry, Term::CondBr(cond, child, exit));
+
+        // Dominated `child` block repeats both `legacyF16ToF32(hi)` and `unary.f32(e1)`:
+        // `legacyF16ToF32` must stay local to `child`, while `unary.f32` reuses `u1`.
+        let c1 = s.op(child, "legacyF16ToF32", Attr::ReadNone, s.t.f32, 131, &[hi]);
+        let c2 = s.op(child, "legacyF16ToF32", Attr::ReadNone, s.t.f32, 131, &[hi]);
+        let u2 = s.op(child, "unary.f32", Attr::ReadNone, s.t.f32, 6, &[e1]);
+        let sum_c = s.m.bin(child, Bin::Add, c1, c2);
+        let sum_c = s.m.bin(child, Bin::Add, sum_c, u2);
+        s.m.terminate(child, Term::Br(exit));
+
+        let out = s.m.phi(exit, s.t.f32);
+        s.m.set_phi(out, vec![(sum_e, entry), (sum_c, child)]);
+        s.op(exit, "rawBufferStore.f32", Attr::NoUnwind, s.t.void, 140, &[uav, k0, iu, out, f0, f0, f0, m1, k4]);
+        s.m.terminate(exit, Term::Ret);
+
+        s.m.optimise(DEAD | FOLD | REUSE | FACTS | LOADS | LICM | BARRIERS);
+
+        let count_op = |bb: usize, prefix: &str| {
+            s.m.blocks[bb]
+                .body
+                .iter()
+                .filter(|&&i| {
+                    matches!(
+                        s.m.insts[i as usize].op,
+                        Op::Call(f, _) if s.m.funcs[f as usize].name.contains(prefix)
+                    )
+                })
+                .count()
+        };
+        assert_eq!(count_op(entry, "legacyF16ToF32"), 1, "same-block legacyF16ToF32 must still deduplicate");
+        assert_eq!(count_op(child, "legacyF16ToF32"), 1, "cross-block legacyF16ToF32 must stay local (deduped within child)");
+        assert_eq!(count_op(child, "unary.f32"), 0, "other pure intrinsics still reuse across blocks");
     }
 }
