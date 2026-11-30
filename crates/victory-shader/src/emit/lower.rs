@@ -25,6 +25,7 @@ use crate::structure::{Atom, Bool, LaneExit, Structured};
 #[path = "intersect.rs"]
 pub(super) mod intersect;
 mod round16;
+mod trips;
 
 type Why = &'static str;
 
@@ -78,6 +79,9 @@ pub(crate) struct Lowered {
     /// IR blocks where a group barrier was emitted in place of a meet.
     #[cfg(test)]
     pub group_sync_blocks: Vec<usize>,
+    /// Each loop's iteration limit, by header in block order.
+    #[cfg(test)]
+    pub loop_caps: Vec<u32>,
 }
 
 pub(crate) struct Parts<'a> {
@@ -466,6 +470,11 @@ struct Lower<'a> {
     /// Loop headers' iteration counters (see [`LOOP_LIMIT`]): the phi by
     /// IR block, and its incoming (value, DXIL block) pairs.
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
+    /// Loop headers whose trip count the program fixes, with that count
+    /// ([`trips::constant_trip`]): above the stage's cap, it is theirs.
+    trips: HashMap<usize, u32>,
+    #[cfg(test)]
+    loop_caps: Vec<u32>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
     /// Mesh loops whose latches jump back unconditionally and stop at the
@@ -2000,6 +2009,9 @@ impl<'a> Lower<'a> {
             mode16: round16::Mode::Default,
             code_table: None,
             counters: HashMap::new(),
+            trips: HashMap::new(),
+            #[cfg(test)]
+            loop_caps: Vec::new(),
             abort: None,
             exit_caps: HashMap::new(),
             half_meet,
@@ -2722,6 +2734,7 @@ impl<'a> Lower<'a> {
                 self.counters.insert(b, (phi, Vec::new()));
             }
         }
+        self.find_trips();
         if self.s.mesh.is_some() {
             self.find_exit_caps(&order);
         }
@@ -2838,6 +2851,8 @@ impl<'a> Lower<'a> {
             half_meets: self.half_meet_count,
             #[cfg(test)]
             group_sync_blocks: self.group_sync_blocks,
+            #[cfg(test)]
+            loop_caps: self.loop_caps,
             dxil: self.s.finish(),
             user_data,
             samplers: self.samplers,

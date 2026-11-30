@@ -193,7 +193,7 @@ impl<'a> Lower<'a> {
         let one = self.s.m.i32(1);
         let next = self.s.m.bin(c, Bin::Add, phi, one);
         self.s.m.tag(next, Tag::Counter);
-        let limit = self.loop_cap();
+        let limit = self.loop_cap(h);
         let limit = self.s.m.i32(limit);
         let t = self.s.m.cmp(c, p, next, limit);
         self.s.m.tag(t, Tag::Counter);
@@ -215,7 +215,7 @@ impl<'a> Lower<'a> {
     fn count_iteration(&mut self, to: usize, p: u8) -> V {
         let c = self.cur;
         let next = self.count_on(to);
-        let limit = self.loop_cap();
+        let limit = self.loop_cap(to);
         let limit = self.s.m.i32(limit);
         let over = self.s.m.cmp(c, p, next, limit);
         self.s.m.tag(over, Tag::Counter);
@@ -238,8 +238,10 @@ impl<'a> Lower<'a> {
         next
     }
 
-    /// This stage's iteration limit.
-    fn loop_cap(&self) -> u32 {
+    /// Loop `h`'s iteration limit: the stage's, or the loop's own trip
+    /// count where the program fixes it ([`Self::trips`]) and no switch
+    /// names a limit.
+    fn loop_cap(&self, h: usize) -> u32 {
         // Per stage unless the switch names one: a loop that never meets its
         // exit (a count read from a buffer the host has not got yet, say)
         // runs to the limit in every lane. A million iterations a pixel
@@ -250,11 +252,15 @@ impl<'a> Lower<'a> {
         // 1,024, 4,096 and 65,536: the opening cutscene then lost the card
         // 14-25 frames in, in a minimap or shadow mesh draw; with every
         // loop cut at 64 it ran 90 frames. Raise them again once shaders
-        // stop reading data that is not there yet.)
+        // stop reading data that is not there yet.) A loop whose count the
+        // program fixes cannot run away on missing data, so it runs that
+        // count (at most `trips::TRIP_CEILING`): PS_IntegrateEnvBRDF's 256
+        // and 512 samples a texel were cut to 128.
+        let own = self.trips.get(&h).copied().unwrap_or(0);
         let limit = match super::super::loop_limit() {
-            LOOP_LIMIT if self.s.pixel => 1 << 7,
-            LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => 1 << 8,
-            LOOP_LIMIT => 1 << 12,
+            LOOP_LIMIT if self.s.pixel => own.max(1 << 7),
+            LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => own.max(1 << 8),
+            LOOP_LIMIT => own.max(1 << 12),
             named => named,
         };
         // A program named with a limit of its own (`VICTORY_SHADER_LOOP_LIMIT_OF`) has it in
@@ -262,6 +268,34 @@ impl<'a> Lower<'a> {
         match super::super::loop_limit() {
             LOOP_LIMIT => translating_loop_limit().unwrap_or(limit),
             _ => limit,
+        }
+    }
+
+    /// Loop headers' constant trip counts ([`Self::trips`]): loops of one
+    /// back edge only.
+    pub(super) fn find_trips(&mut self) {
+        if self.counters.is_empty() {
+            return;
+        }
+        let p = self.x.p;
+        let defs = super::trips::defs(p);
+        let reach = |l: &Self, q: usize| l.block[q].is_some();
+        let mut headers: Vec<usize> = self.counters.keys().copied().collect();
+        headers.sort_unstable();
+        for h in headers {
+            let (back, entries): (Vec<usize>, Vec<usize>) = p.blocks[h]
+                .preds
+                .iter()
+                .copied()
+                .filter(|&q| reach(self, q))
+                .partition(|&q| self.rpo[h] <= self.rpo[q]);
+            if let [latch] = back[..]
+                && let Some(n) = super::trips::constant_trip(p, &defs, h, latch, &entries)
+            {
+                self.trips.insert(h, n);
+            }
+            #[cfg(test)]
+            self.loop_caps.push(self.loop_cap(h));
         }
     }
 

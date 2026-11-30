@@ -1520,3 +1520,28 @@ fn sampled_marks_dedup_across_dominating_blocks() {
     assert_eq!(l.s.m.call_args(atomic).count(), 3);
     SAMPLED_MARKS_HERE.set(None);
 }
+
+/// `s_mov_b32 s2, 0`, then a loop adding 1 to s2 `adds` times an iteration
+/// and leaving once `s_cmpk_eq_i32 s2, bound` (PS_IntegrateEnvBRDF
+/// a467d848ace5810d's shape: four adds, 0x400).
+fn counted_loop(adds: usize, bound: u16) -> Vec<u32> {
+    let mut w = vec![0xBE82_0380]; // s_mov_b32 s2, 0
+    w.extend(std::iter::repeat_n(0x8102_8102, adds)); // s_add_i32 s2, s2, 1
+    w.push(0xB182_0000 | u32::from(bound)); // s_cmpk_eq_i32 s2, bound
+    let back = -(adds as i16 + 2); // s_cbranch_scc0 to the first add
+    w.extend([0xBF84_0000 | u32::from(back as u16), S_ENDPGM]);
+    w
+}
+
+/// A pixel loop whose count the program fixes runs it in full, above the
+/// pixel cap of 128: the 256 and 512 of PS_IntegrateEnvBRDF.
+#[test]
+fn a_loop_of_constant_trip_count_runs_every_iteration() {
+    for (adds, bound, trips) in [(4, 0x400, 256), (2, 0x400, 512), (1, 0x100, 256), (1, 0x40, 128)] {
+        let l = lower_pixel(&counted_loop(adds, bound)).unwrap();
+        assert_eq!(l.loop_caps, [trips], "{adds} adds to {bound:#x}");
+    }
+    assert_eq!(lower_pixel(&counted_loop(1, 10)).unwrap().loop_caps, [128]);
+    assert_eq!(lower_pixel(&counted_loop(1, 0x7FFF)).unwrap().loop_caps, [0x7FFF]);
+    assert_eq!(lower_pixel(&counted_loop(2, 0x401)).unwrap().loop_caps, [128]);
+}
