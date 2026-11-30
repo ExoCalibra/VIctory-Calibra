@@ -110,8 +110,12 @@ $settings = @{
     # Light without the title's ray tracing, plus diffuse probe seam smoothing (#2138) and dead BVH pass skipping
     VICTORY_AMBIENT = '0.8'; VICTORY_AMBIENT_AIR = '1.5'; VICTORY_AMBIENT_SPECULAR = '1'; VICTORY_AMBIENT_PROBE_EDGES = '1'
     VICTORY_RT_SKIP_DEAD = '1'; VICTORY_RT_SKIP_GATHER_COPY = '1'
-    # Pixel programs keep the console's early depth test
+    # Pixel programs keep the console's early depth test; inverted BVH boxes missed,
+    # builder memory coherent only where asked, and BVH rehydration loops capped at 32 rounds
     VICTORY_EARLY_DEPTH = '1'
+    VICTORY_BVH_INVERTED_MISS = '1'
+    VICTORY_BVH_COHERENT_GLC = '1'
+    VICTORY_SHADER_LOOP_LIMIT_OF = 'caa78b8ca62bc3d6:32,28918b7150a7aad5:32'
     # Left out: the face-relocation compute and the heat-haze pass
     VICTORY_LEAVE_OUT = '02384a60fda6f2d0,731a39171b568298'
     # Pipelines the title makes are written down; current-frame requests jump ahead of stale ones;

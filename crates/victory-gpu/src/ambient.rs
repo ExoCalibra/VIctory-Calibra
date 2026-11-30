@@ -285,14 +285,23 @@ void keep(uint3 at : SV_DispatchThreadID) {
     }
     cells[at.y * CX + at.x] = float4(sum / 25.0, 1.0);
 }
+groupshared float3 mean_partial[64];
 [RootSignature(RS)]
-[numthreads(1, 1, 1)]
-void mean() {
+[numthreads(64, 1, 1)]
+void mean(uint tid : SV_GroupIndex) {
     float3 sum = 0;
-    for (uint i = 0; i < CELLS; i++) sum += cells[i].rgb;
-    float4 was = cells[CELLS];
-    float3 now = sum / CELLS;
-    cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, follow) : now, 1.0);
+    for (uint i = tid; i < CELLS; i += 64) sum += cells[i].rgb;
+    mean_partial[tid] = sum;
+    GroupMemoryBarrierWithGroupSync();
+    for (uint s = 32; s > 0; s >>= 1) {
+        if (tid < s) mean_partial[tid] += mean_partial[tid + s];
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (tid == 0) {
+        float4 was = cells[CELLS];
+        float3 now = mean_partial[0] / CELLS;
+        cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, follow) : now, 1.0);
+    }
 }
 #endif
 
@@ -308,8 +317,9 @@ void place(uint3 at : SV_DispatchThreadID) {
 
 #ifdef GATHER
 [RootSignature(RS)]
-[numthreads(8, 2, 1)]
+[numthreads(16, 2, 1)]
 void gather(uint3 at : SV_DispatchThreadID) {
+    if (at.x >= PX || at.y >= PY) return;
     float2 size = float2(width, height);
     float3 p = seen(int2((float2(at.xy) + 0.5) * size / float2(PX, PY)), size);
     float r2 = 0.25 + 0.0025 * p.z * p.z;
@@ -766,6 +776,21 @@ fn uav_barrier(list: &ID3D12GraphicsCommandList) {
     unsafe { list.ResourceBarrier(&[barrier]) };
 }
 
+fn uav_barrier_for(list: &ID3D12GraphicsCommandList, resource: &ID3D12Resource) {
+    let barrier = D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                // SAFETY: borrowed pointer; ManuallyDrop avoids Release, and `list.keep` retains it.
+                pResource: unsafe { std::mem::transmute_copy(resource) },
+            }),
+        },
+    };
+    // SAFETY: an open list and a live UAV resource.
+    unsafe { list.ResourceBarrier(&[barrier]) };
+}
+
 fn parse_neutral(value: &str) -> Option<f32> {
     value.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0).map(|v| v.min(2.0))
 }
@@ -1115,41 +1140,50 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         l.SetComputeRootDescriptorTable(2, views.image);
         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
-        let run = |pso: &ID3D12PipelineState, x, y, z| {
+        let run = |pso: &ID3D12PipelineState, x, y, z, barrier: Option<&ID3D12Resource>| {
             l.SetPipelineState(pso);
             l.Dispatch(x, y, z);
-            uav_barrier(l);
+            match barrier {
+                Some(res) => uav_barrier_for(l, res),
+                None => uav_barrier(l),
+            }
+        };
+        let gather_if_needed = || {
+            let key = (views.depth.ptr, views.depth_size);
+            if !list.ambient_gathered(key) {
+                run(&pass.place, 8, 9, 1, Some(&pass.cells));
+                run(&pass.gather, 10, 45, 1, Some(&pass.points));
+                GATHERED.store(true, Ordering::Relaxed);
+                list.set_ambient_gathered(Some(key));
+            }
         };
         match role {
             Role::Radiance => {
-                run(&pass.keep, 8, 9, 1);
-                run(&pass.mean, 1, 1, 1);
+                run(&pass.keep, 8, 9, 1, Some(&pass.cells));
+                run(&pass.mean, 1, 1, 1, Some(&pass.cells));
                 KEPT.store(true, Ordering::Relaxed);
+                list.set_ambient_gathered(None);
             }
-            Role::Air => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
+            Role::Air => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2), None),
             Role::Resolve => {
                 if constant == 0.0 {
-                    run(&pass.place, 8, 9, 1);
-                    run(&pass.gather, 20, 45, 1);
-                    GATHERED.store(true, Ordering::Relaxed);
+                    gather_if_needed();
                 }
-                run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1, None);
                 if let Some(edges) = &pass.probe_edges
                     && constant == 0.0 && views.size == views.depth_size
                     && crate::asked_for!("VICTORY_AMBIENT_PROBE_EDGES")
                     && !crate::pipeline::builder_runs()
                 {
                     let groups = |size: u32| (size + 8).div_ceil(16);
-                    run(edges, groups(views.size[0]), groups(views.size[1]), 1);
+                    run(edges, groups(views.size[0]), groups(views.size[1]), 1, None);
                 }
             }
             Role::Miss => {
-                // The points afresh, from this frame's depth: the diffuse
-                // stand-in makes them later in the frame.
-                run(&pass.place, 8, 9, 1);
-                run(&pass.gather, 20, 45, 1);
-                GATHERED.store(true, Ordering::Relaxed);
-                run(&pass.reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                // Reuse the gathered points when an earlier dispatch on this list
+                // already ran `place` + `gather` for the same depth and cells.
+                gather_if_needed();
+                run(&pass.reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1, None);
             }
         }
     }
@@ -1824,5 +1858,310 @@ mod tests {
             ran += 1;
         }
         assert!(ran > 0, "no D3D12 device available for ambient chroma test");
+    }
+
+    #[test]
+    fn parallel_mean_and_full_warp_gather_match_cpu_reference() {
+        use crate::host::transition;
+        use crate::indirect::tests::WarpHarness;
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_UINT, DXGI_SAMPLE_DESC,
+        };
+        use windows::core::Interface;
+
+        let mut ran = 0;
+        for (label, software) in [("hardware", false), ("warp", true)] {
+            let Some(mut harness) = WarpHarness::on(software) else {
+                continue;
+            };
+            let pass = make(&harness.device, |bytes| {
+                let extra = if bytes == POINT_BYTES { 256 } else { 0 };
+                Some(harness.default_uav(bytes + extra))
+            })
+            .expect("ambient passes build");
+
+            // SAFETY: plain D3D12 upload/readback buffers and compute dispatches.
+            unsafe {
+                if let Ok(queue) = harness.device.cast::<ID3D12InfoQueue>() {
+                    queue.ClearStoredMessages();
+                }
+                let make_buf = |heap_type, width, state| -> ID3D12Resource {
+                    let mut res: Option<ID3D12Resource> = None;
+                    harness
+                        .device
+                        .CreateCommittedResource(
+                            &D3D12_HEAP_PROPERTIES { Type: heap_type, ..Default::default() },
+                            D3D12_HEAP_FLAG_NONE,
+                            &D3D12_RESOURCE_DESC {
+                                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                                Width: width,
+                                Height: 1,
+                                DepthOrArraySize: 1,
+                                MipLevels: 1,
+                                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                                ..Default::default()
+                            },
+                            state,
+                            None,
+                            &mut res,
+                        )
+                        .unwrap();
+                    res.unwrap()
+                };
+                let make_tex = |w: u64, h: u32, format, flags| -> ID3D12Resource {
+                    let mut res: Option<ID3D12Resource> = None;
+                    harness
+                        .device
+                        .CreateCommittedResource(
+                            &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                            D3D12_HEAP_FLAG_NONE,
+                            &D3D12_RESOURCE_DESC {
+                                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                                Width: w,
+                                Height: h,
+                                DepthOrArraySize: 1,
+                                MipLevels: 1,
+                                Format: format,
+                                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                                Flags: flags,
+                                ..Default::default()
+                            },
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                            None,
+                            &mut res,
+                        )
+                        .unwrap();
+                    res.unwrap()
+                };
+
+                // 64x36 synthetic depth (one texel per cell) and distinct per-cell radiance.
+                let (dw, dh) = (64u32, 36u32);
+                let depth = make_tex(u64::from(dw), dh, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_NONE);
+                let dummy = make_tex(1, 1, DXGI_FORMAT_R32_UINT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+                let up_depth = make_buf(D3D12_HEAP_TYPE_UPLOAD, u64::from(dh) * 256, D3D12_RESOURCE_STATE_GENERIC_READ);
+                let up_cells = make_buf(D3D12_HEAP_TYPE_UPLOAD, CELL_BYTES, D3D12_RESOURCE_STATE_GENERIC_READ);
+                let up_sentinel = make_buf(D3D12_HEAP_TYPE_UPLOAD, 256, D3D12_RESOURCE_STATE_GENERIC_READ);
+                let rb_cells = make_buf(D3D12_HEAP_TYPE_READBACK, CELL_BYTES, D3D12_RESOURCE_STATE_COPY_DEST);
+                let rb_points = make_buf(D3D12_HEAP_TYPE_READBACK, POINT_BYTES + 256, D3D12_RESOURCE_STATE_COPY_DEST);
+
+                let mut depth_vals = vec![0.0f32; (dw * dh) as usize];
+                let mut ptr = std::ptr::null_mut();
+                up_depth.Map(0, None, Some(&mut ptr)).unwrap();
+                for y in 0..dh {
+                    let row = ptr.cast::<u8>().add(y as usize * 256).cast::<f32>();
+                    for x in 0..dw {
+                        let d = 0.005 + 0.04 * ((x as f32 + 1.0) / dw as f32) + 0.02 * (y as f32 / dh as f32);
+                        depth_vals[(y * dw + x) as usize] = d;
+                        *row.add(x as usize) = d;
+                    }
+                }
+                up_depth.Unmap(0, None);
+
+                let mut cell_rgb = vec![[0.0f32; 3]; CELLS as usize];
+                let mut sum_rgb = [0.0f64; 3];
+                up_cells.Map(0, None, Some(&mut ptr)).unwrap();
+                std::ptr::write_bytes(ptr.cast::<u8>(), 0, CELL_BYTES as usize);
+                let cptr = ptr.cast::<f32>();
+                for i in 0..CELLS as usize {
+                    let r = ((i % 64) as f32 + 1.0) / 64.0;
+                    let g = ((i / 64) as f32 + 1.0) / 36.0;
+                    let b = ((i % 17) as f32) / 16.0;
+                    cell_rgb[i] = [r, g, b];
+                    sum_rgb[0] += f64::from(r);
+                    sum_rgb[1] += f64::from(g);
+                    sum_rgb[2] += f64::from(b);
+                    std::ptr::copy_nonoverlapping([r, g, b, 1.0].as_ptr(), cptr.add(i * 4), 4);
+                }
+                up_cells.Unmap(0, None);
+                up_sentinel.Map(0, None, Some(&mut ptr)).unwrap();
+                const SENTINEL: u32 = 0xDEAD_BEEF;
+                for i in 0..64usize {
+                    *ptr.cast::<u32>().add(i) = SENTINEL;
+                }
+                up_sentinel.Unmap(0, None);
+
+                let heap: ID3D12DescriptorHeap = harness
+                    .device
+                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                        NumDescriptors: 2,
+                        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                        ..Default::default()
+                    })
+                    .unwrap();
+                let step = harness
+                    .device
+                    .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+                let cpu0 = heap.GetCPUDescriptorHandleForHeapStart();
+                let cpu1 = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu0.ptr + step };
+                harness.device.CreateShaderResourceView(&depth, None, cpu0);
+                harness.device.CreateUnorderedAccessView(&dummy, None::<&ID3D12Resource>, None, cpu1);
+                let gpu0 = heap.GetGPUDescriptorHandleForHeapStart();
+                let gpu1 = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu0.ptr + step as u64 };
+
+                let src_depth = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&up_depth),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: 0,
+                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                Format: DXGI_FORMAT_R32_FLOAT,
+                                Width: dw,
+                                Height: dh,
+                                Depth: 1,
+                                RowPitch: 256,
+                            },
+                        },
+                    },
+                };
+                let dst_depth = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&depth),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+
+                let mut words = [0u32; 13];
+                words[4] = 0.1f32.to_bits(); // near
+                words[5] = 0.45f32.to_bits(); // tan_y
+                words[6] = dw;
+                words[7] = dh;
+                words[8] = 0.25f32.to_bits(); // follow
+
+                let l = &harness.list;
+                l.CopyTextureRegion(&dst_depth, 0, 0, 0, &src_depth, None);
+                l.CopyBufferRegion(&pass.cells, 0, &up_cells, 0, CELL_BYTES);
+                l.CopyBufferRegion(&pass.points, POINT_BYTES, &up_sentinel, 0, 256);
+                l.ResourceBarrier(&[
+                    transition(&depth, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                    transition(&pass.cells, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                    transition(&pass.points, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                ]);
+                l.SetDescriptorHeaps(&[Some(heap.clone())]);
+                l.SetComputeRootSignature(&pass.root);
+                l.SetComputeRoot32BitConstants(0, 13, words.as_ptr().cast(), 0);
+                l.SetComputeRootDescriptorTable(1, gpu0);
+                l.SetComputeRootDescriptorTable(2, gpu1);
+                l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
+                l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
+
+                // Run parallel `mean`, then `place` + full-warp `gather`
+                // with resource-scoped UAV barriers in between.
+                l.SetPipelineState(&pass.mean);
+                l.Dispatch(1, 1, 1);
+                uav_barrier_for(l, &pass.cells);
+                l.SetPipelineState(&pass.place);
+                l.Dispatch(8, 9, 1);
+                uav_barrier_for(l, &pass.cells);
+                l.SetPipelineState(&pass.gather);
+                l.Dispatch(10, 45, 1);
+                uav_barrier_for(l, &pass.points);
+                // Oversized dispatch (e.g. legacy 20x45 from 8x2 threads) must
+                // early-return past PX/PY without touching the trailing sentinel.
+                l.Dispatch(20, 45, 1);
+                uav_barrier_for(l, &pass.points);
+
+                l.ResourceBarrier(&[
+                    transition(&pass.cells, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                    transition(&pass.points, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                ]);
+                l.CopyBufferRegion(&rb_cells, 0, &pass.cells, 0, CELL_BYTES);
+                l.CopyBufferRegion(&rb_points, 0, &pass.points, 0, POINT_BYTES + 256);
+                harness.submit_and_wait();
+
+                // Verify parallel `mean` matches exact CPU average of all 2304 cells.
+                rb_cells.Map(0, None, Some(&mut ptr)).unwrap();
+                let got_cells = std::slice::from_raw_parts(ptr.cast::<f32>(), (CELL_BYTES / 4) as usize);
+                let mean_base = (CELLS as usize) * 4;
+                for ch in 0..3 {
+                    let want = (sum_rgb[ch] / CELLS as f64) as f32;
+                    let got = got_cells[mean_base + ch];
+                    assert!((got - want).abs() < 1e-4, "{label} mean ch {ch}: got {got}, want {want}");
+                }
+                assert_eq!(got_cells[mean_base + 3], 1.0);
+
+                // Read placed cell coordinates for CPU gather reference.
+                let mut placed = vec![[0.0f32; 4]; CELLS as usize];
+                for i in 0..CELLS as usize {
+                    let off = (CELLS as usize + 1 + i) * 4;
+                    placed[i] = [got_cells[off], got_cells[off + 1], got_cells[off + 2], got_cells[off + 3]];
+                }
+                rb_cells.Unmap(0, None);
+
+                // Verify full-warp `gather` (16x2, Dispatch 10x45) at interior and warp-boundary points.
+                let seen_cpu = |px: i32, py: i32| -> [f32; 3] {
+                    let cx = px.clamp(0, dw as i32 - 1) as usize;
+                    let cy = py.clamp(0, dh as i32 - 1) as usize;
+                    let d = depth_vals[cy * dw as usize + cx];
+                    let z = (0.1f32 / d.max(1e-7)).min(1000.0);
+                    let ndcx = (px as f32 + 0.5) / dw as f32 * 2.0 - 1.0;
+                    let ndcy = (py as f32 + 0.5) / dh as f32 * 2.0 - 1.0;
+                    [ndcx * 0.45 * (dw as f32 / dh as f32) * z, -ndcy * 0.45 * z, z]
+                };
+                rb_points.Map(0, None, Some(&mut ptr)).unwrap();
+                let got_pts = std::slice::from_raw_parts(ptr.cast::<f32>(), (POINT_BYTES / 4) as usize);
+                let tail = std::slice::from_raw_parts(ptr.cast::<u8>().add(POINT_BYTES as usize).cast::<u32>(), 64);
+                assert!(
+                    tail.iter().all(|&w| w == SENTINEL),
+                    "{label}: oversized gather dispatch wrote past POINT_BYTES"
+                );
+                for (gx, gy) in [(0u32, 0u32), (15, 0), (16, 1), (79, 45), (159, 89)] {
+                    let px = ((gx as f32 + 0.5) * dw as f32 / 160.0) as i32;
+                    let py = ((gy as f32 + 0.5) * dh as f32 / 90.0) as i32;
+                    let p = seen_cpu(px, py);
+                    let r2 = 0.25 + 0.0025 * p[2] * p[2];
+                    let mut whole = 0.0f32;
+                    let mut light = [0.0f32; 3];
+                    for i in 0..CELLS as usize {
+                        let c = placed[i];
+                        let dx = c[0] - p[0];
+                        let dy = c[1] - p[1];
+                        let dz = c[2] - p[2];
+                        let dd = dx * dx + dy * dy + dz * dz;
+                        let w = c[3] / (dd + r2);
+                        whole += w;
+                        for ch in 0..3 {
+                            light[ch] += w * cell_rgb[i][ch];
+                        }
+                    }
+                    whole = whole.max(1e-6);
+                    let at0 = ((gy * 160 + gx) * 3) as usize;
+                    for ch in 0..3 {
+                        let want = light[ch] / whole;
+                        let got = got_pts[(at0 + ch) * 4 + 3];
+                        assert!(
+                            (got - want).abs() < 1e-3,
+                            "{label} gather ({gx},{gy}) ch {ch}: got {got}, want {want}"
+                        );
+                    }
+                }
+                rb_points.Unmap(0, None);
+
+                if let Ok(queue) = harness.device.cast::<ID3D12InfoQueue>() {
+                    let mut severities = [
+                        D3D12_MESSAGE_SEVERITY_CORRUPTION,
+                        D3D12_MESSAGE_SEVERITY_ERROR,
+                    ];
+                    let filter = D3D12_INFO_QUEUE_FILTER {
+                        AllowList: D3D12_INFO_QUEUE_FILTER_DESC {
+                            NumSeverities: severities.len() as u32,
+                            pSeverityList: severities.as_mut_ptr(),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    };
+                    queue.PushRetrievalFilter(&filter).unwrap();
+                    assert_eq!(
+                        queue.GetNumStoredMessagesAllowedByRetrievalFilter(),
+                        0,
+                        "{label}: D3D12 debug layer errors"
+                    );
+                    queue.PopRetrievalFilter();
+                }
+            }
+            ran += 1;
+        }
+        assert!(ran > 0, "no D3D12 device available for ambient mean/gather test");
     }
 }

@@ -113,6 +113,15 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_NAN_SCRUB", "1"),
     // Pixel programs keep the console's early depth test
     ("VICTORY_EARLY_DEPTH", "1"),
+    // Ray tests miss inverted boxes, as the console's own software form of the test does: the
+    // title's builder writes them, and walking them cost a quarter of the frame rate with ray tracing
+    ("VICTORY_BVH_INVERTED_MISS", "1"),
+    // The structure builder's memory is coherent only in its programs that ask for it (3 of 52),
+    // and its BVH rehydration programs' loops stop at 32 rounds (lanes past a structure's end went
+    // round up to 255 times): with ray tracing, frames over 100 ms while the world loads 9-10 in
+    // place of 28-47
+    ("VICTORY_BVH_COHERENT_GLC", "1"),
+    ("VICTORY_SHADER_LOOP_LIMIT_OF", "caa78b8ca62bc3d6:32,28918b7150a7aad5:32"),
     // 默认跳过人脸重定位和热浪过程；启用人脸修复的启动器会只保留热浪跳过。
     // Left out: the face-relocation compute and the heat-haze pass
     ("VICTORY_LEAVE_OUT", "02384a60fda6f2d0,731a39171b568298"),

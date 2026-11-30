@@ -868,10 +868,14 @@ enum To {
 /// are copied into `between` (source, offset in it, offset in `between`,
 /// bytes), then `writes` out of it (destination, offset in it, offset in
 /// `between`, bytes). `between` is left readable as constants (and must be
-/// so, unless this is the `first` level), the others in the common state,
+/// so, unless this is the first level), the others in the common state,
 /// as the submission's lists expect them.
+///
+/// Pass `first_uav = Some(extra)` for the first level to emit resource-scoped
+/// UAV barriers covering `reads`, `writes`, and any buffers touched only by
+/// later levels (`extra`). Pass `None` for subsequent levels.
 fn record(
-    first: bool,
+    first_uav: Option<&[&ID3D12Resource]>,
     list: &ID3D12GraphicsCommandList,
     between: &ID3D12Resource,
     reads: &[(&ID3D12Resource, u64, u64, u64)],
@@ -903,17 +907,15 @@ fn record(
     // them. The buffers start in the common state (the list is the first of
     // its call) and are promoted by their first use.
     unsafe {
-        if first {
-            // What earlier lists' shaders wrote, first.
-            list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                    UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                        pResource: std::mem::ManuallyDrop::new(None),
-                    }),
-                },
-            }]);
+        if let Some(extra_uav) = first_uav {
+            // What earlier lists' shaders wrote to the buffers these levels
+            // read or overwrite, first.
+            let uav = crate::host::scoped_uav_barriers(
+                sources.iter().copied().chain(dests.iter().copied()).chain(extra_uav.iter().copied()),
+            );
+            if !uav.is_empty() {
+                list.ResourceBarrier(&uav);
+            }
         } else {
             list.ResourceBarrier(&[transition(between, constants, dest)]);
         }
@@ -1165,6 +1167,19 @@ impl Host {
         // (No level when every taken fill is shown a copy at its place: our
         // list then goes to the card empty.)
         let levels = if ops.is_empty() { 0 } else { ops.iter().map(|op| op.level).max().unwrap_or(0) + 1 };
+        // Collect buffers touched only by later levels so level 0 emits one
+        // deduplicated resource-scoped UAV barrier batch covering all levels.
+        let mut later_uav: Vec<&ID3D12Resource> = Vec::new();
+        if levels > 1 {
+            for op in ops.iter().filter(|op| op.level > 0) {
+                later_uav.push(&op.from.0.buffer);
+                match &op.to {
+                    To::Copy(to, _) => later_uav.push(&to.buffer),
+                    To::Buffer(buffer) => later_uav.push(buffer),
+                    To::Slot(..) => {}
+                }
+            }
+        }
         for level in 0..levels {
             let mut reads = Vec::new();
             let mut writes = Vec::new();
@@ -1181,7 +1196,8 @@ impl Host {
                     To::Slot(..) => {}
                 }
             }
-            record(level == 0, &own.list.list, &own.between, &reads, &writes);
+            let first_uav = (level == 0).then_some(later_uav.as_slice());
+            record(first_uav, &own.list.list, &own.between, &reads, &writes);
         }
         own.list.close();
         // SAFETY: a live buffer.
@@ -1641,14 +1657,14 @@ mod tests {
         let own = host.own_list().unwrap();
         // Within `a` (there and back), from `a` to `b`, and a read alone.
         record(
-            true,
+            Some(&[]),
             &own.list.list,
             &own.between,
             &[(&a, 33, 0, 100), (&a, 2000, 256, 100), (&a, 5001, 512, 7), (&a, 9, 1024, 4)],
             &[(&a, 2000, 0, 100), (&a, 33, 256, 100), (&b, 77, 512, 7)],
         );
         // A level behind it, of what it wrote.
-        record(false, &own.list.list, &own.between, &[(&b, 77, 2048, 7)], &[(&b, 1077, 2048, 7)]);
+        record(None, &own.list.list, &own.between, &[(&b, 77, 2048, 7)], &[(&b, 1077, 2048, 7)]);
         own.list.close();
         // A list behind it that uses the buffers in other ways.
         let next = host.new_list().unwrap();
@@ -1820,5 +1836,105 @@ mod tests {
         let mut behind = None;
         assert_eq!(plan(&does, 2, true, &mut behind), Err(BEHIND_PLACED));
         assert_eq!(behind, Some((0, 1)));
+    }
+
+    #[test]
+    fn scoped_uav_barriers_sync_multilevel_uav_writes_on_gpu() {
+        let Some(host) = host() else {
+            return;
+        };
+        // A compute shader writes two distinct UAV buffers: `src_l0` (read at
+        // level 0) and `src_l1` (read ONLY at level 1). Level 0 passes `src_l1`
+        // via `extra_uav` so its single resource-scoped UAV barrier batch
+        // synchronizes both buffers before any copy runs.
+        const UAV_WRITER: &str = r#"
+#define RS "UAV(u0), UAV(u1)"
+RWByteAddressBuffer a : register(u0);
+RWByteAddressBuffer b : register(u1);
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void main(uint3 tid : SV_DispatchThreadID) {
+    uint acc = tid.x + 1u;
+    [loop]
+    for (uint i = 0u; i < 4000u; ++i) {
+        acc = acc * 1664525u + 1013904223u;
+    }
+    if (tid.x == 0u && (acc | 1u) != 0u) {
+        a.Store4(0, uint4(0x11223344u, 0x55667788u, 0x99aabbccu, 0xddeeff00u));
+        b.Store4(0, uint4(0x01020304u, 0x05060708u, 0x090a0b0cu, 0x0d0e0f10u));
+    }
+}
+"#;
+        let code = compile(UAV_WRITER, windows::core::s!("main"), windows::core::s!("cs_5_1")).unwrap();
+        // SAFETY: valid compiled bytecode with embedded root signature.
+        let (root, pso) = unsafe {
+            let root: ID3D12RootSignature = host.device.CreateRootSignature(0, &code).unwrap();
+            let pso: ID3D12PipelineState = host
+                .device
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                    ..Default::default()
+                })
+                .unwrap();
+            (root, pso)
+        };
+
+        let (src_l0, src_l0_ptr) = host.shared_buffer(4096).unwrap();
+        let (src_l1, src_l1_ptr) = host.shared_buffer(4096).unwrap();
+        let (dst_l0, dst_l0_ptr) = host.shared_buffer(4096).unwrap();
+        let (dst_l1, dst_l1_ptr) = host.shared_buffer(4096).unwrap();
+        // SAFETY: 4096-byte mappings.
+        unsafe {
+            for ptr in [src_l0_ptr, src_l1_ptr, dst_l0_ptr, dst_l1_ptr] {
+                std::ptr::write_bytes(ptr, 0, 4096);
+            }
+        }
+
+        let writer = host.new_list().unwrap();
+        // SAFETY: open list, live root signature, PSO, and UAV buffers.
+        unsafe {
+            writer.list.SetComputeRootSignature(&root);
+            writer.list.SetPipelineState(&pso);
+            writer.list.SetComputeRootUnorderedAccessView(0, src_l0.GetGPUVirtualAddress());
+            writer.list.SetComputeRootUnorderedAccessView(1, src_l1.GetGPUVirtualAddress());
+            writer.list.Dispatch(256, 1, 1);
+        }
+        writer.close();
+
+        let own = host.own_list().unwrap();
+        // Level 0 touches only `src_l0`/`dst_l0`, passing `src_l1`/`dst_l1` as later-level targets.
+        record(
+            Some(&[&src_l1, &dst_l1]),
+            &own.list.list,
+            &own.between,
+            &[(&src_l0, 0, 0, 16)],
+            &[(&dst_l0, 0, 0, 16)],
+        );
+        // Level 1 reads `src_l1` (not in level 0's reads/writes) into `dst_l1`.
+        record(None, &own.list.list, &own.between, &[(&src_l1, 0, 256, 16)], &[(&dst_l1, 0, 256, 16)]);
+        own.list.close();
+
+        // Submit `writer` and `own.list` in back-to-back `ExecuteCommandLists`
+        // without a CPU wait, matching how `card_steps` runs as the first list
+        // of submission N+1 behind submission N's shader UAV writes.
+        // SAFETY: live command lists on `host.queue`.
+        unsafe {
+            let w_cl: ID3D12CommandList = writer.list.cast().unwrap();
+            let o_cl: ID3D12CommandList = own.list.list.cast().unwrap();
+            host.queue.ExecuteCommandLists(&[Some(w_cl)]);
+            host.queue.ExecuteCommandLists(&[Some(o_cl)]);
+        }
+        let drain = host.new_list().unwrap();
+        drain.close();
+        host.execute(&[&drain]);
+        assert_eq!(host.log_messages(), None);
+
+        // SAFETY: GPU execution finished (`host.execute` waited).
+        let got_l0 = unsafe { std::slice::from_raw_parts(dst_l0_ptr.cast::<u32>(), 4) };
+        let got_l1 = unsafe { std::slice::from_raw_parts(dst_l1_ptr.cast::<u32>(), 4) };
+        assert_eq!(got_l0, &[0x1122_3344, 0x5566_7788, 0x99aa_bbcc, 0xddee_ff00]);
+        assert_eq!(got_l1, &[0x0102_0304, 0x0506_0708, 0x090a_0b0c, 0x0d0e_0f10]);
+        POOL.lock().unwrap().push(own);
     }
 }

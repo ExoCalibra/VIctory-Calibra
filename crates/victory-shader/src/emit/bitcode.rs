@@ -5,7 +5,7 @@
 //! it is written: functions, then constants (all at module level), then the
 //! instructions of `main` in block order.
 
-use std::collections::HashMap;
+use crate::structure::FxMap;
 
 pub mod census;
 pub mod opt;
@@ -147,6 +147,11 @@ pub(crate) mod pred {
 #[derive(Debug, Clone)]
 enum Op {
     Bin(Bin, V, V),
+    /// Float division with LLVM `arcp` (`ALLOW_RECIPROCAL`, fast-math bit 4),
+    /// letting the host driver lower `1.0 / x` to its single-instruction
+    /// hardware reciprocal (e.g. `MUFU.RCP` on NVIDIA) matching RDNA2
+    /// `v_rcp_f32`/`v_rcp_f16` (1 ULP).
+    FDivArcp(V, V),
     Cast(Cast, V),
     Cmp(u8, V, V),
     Select(V, V, V),
@@ -213,23 +218,42 @@ enum MdDef {
     Node(Vec<Option<Md>>),
 }
 
+struct SmallI32([Option<V>; 65]);
+
+impl Default for SmallI32 {
+    fn default() -> Self {
+        Self([None; 65])
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Module {
     types: Vec<TypeDef>,
-    type_ids: HashMap<TypeDef, u32>,
+    type_ids: FxMap<TypeDef, u32>,
     consts: Vec<(Ty, Const)>,
-    const_ids: HashMap<(Ty, Const), u32>,
+    const_ids: FxMap<(Ty, Const), u32>,
     globals: Vec<Global>,
     funcs: Vec<Func>,
-    func_ids: HashMap<String, u32>,
+    func_ids: FxMap<String, u32>,
+    /// Fast lookup of `dx.op.<name>` by bare `<name>` without `format!`.
+    dx_op_ids: FxMap<String, V>,
     insts: Vec<Inst>,
     blocks: Vec<Block>,
     mds: Vec<MdDef>,
     named: Vec<(String, Vec<Md>)>,
     /// See [`Tag`]: by instruction.
-    tags: HashMap<u32, Tag>,
+    tags: FxMap<u32, Tag>,
     /// A block that was closed by a meet: later instructions aimed at it belong in the continuation.
-    redirect: HashMap<usize, usize>,
+    redirect: FxMap<usize, usize>,
+    // Cached common scalar types and small constants to bypass hash lookups.
+    ty_void: Option<Ty>,
+    ty_i1: Option<Ty>,
+    ty_i8: Option<Ty>,
+    ty_i32: Option<Ty>,
+    ty_f32: Option<Ty>,
+    ty_f64: Option<Ty>,
+    const_bool: [Option<V>; 2],
+    const_i32: SmallI32,
 }
 
 impl Module {
@@ -280,16 +304,57 @@ impl Module {
     }
 
     pub fn void(&mut self) -> Ty {
-        self.ty(TypeDef::Void)
+        if let Some(t) = self.ty_void {
+            return t;
+        }
+        let t = self.ty(TypeDef::Void);
+        self.ty_void = Some(t);
+        t
     }
     pub fn int(&mut self, bits: u32) -> Ty {
-        self.ty(TypeDef::Int(bits))
+        match bits {
+            1 => {
+                if let Some(t) = self.ty_i1 {
+                    return t;
+                }
+                let t = self.ty(TypeDef::Int(1));
+                self.ty_i1 = Some(t);
+                t
+            }
+            8 => {
+                if let Some(t) = self.ty_i8 {
+                    return t;
+                }
+                let t = self.ty(TypeDef::Int(8));
+                self.ty_i8 = Some(t);
+                t
+            }
+            32 => {
+                if let Some(t) = self.ty_i32 {
+                    return t;
+                }
+                let t = self.ty(TypeDef::Int(32));
+                self.ty_i32 = Some(t);
+                t
+            }
+            _ => self.ty(TypeDef::Int(bits)),
+        }
     }
     pub fn float(&mut self) -> Ty {
-        self.ty(TypeDef::Float)
+        if let Some(t) = self.ty_f32 {
+            return t;
+        }
+        let t = self.ty(TypeDef::Float);
+        self.ty_f32 = Some(t);
+        t
     }
     pub fn double(&mut self) -> Ty {
-        self.ty(TypeDef::Double)
+        if let Some(t) = self.ty_f64 {
+            return t;
+        }
+        let t = self.ty(TypeDef::Double);
+        self.ty_f64 = Some(t);
+        t
     }
     pub fn ptr(&mut self, to: Ty) -> Ty {
         self.ty(TypeDef::Ptr(to, 0))
@@ -325,16 +390,29 @@ impl Module {
         self.constant(ty, Const::Int(v))
     }
     pub fn i32(&mut self, v: u32) -> V {
+        if let Some(slot) = self.const_i32.0.get(v as usize).and_then(|&c| c) {
+            return slot;
+        }
         let t = self.int(32);
-        self.int_const(t, i64::from(v as i32))
+        let c = self.int_const(t, i64::from(v as i32));
+        if (v as usize) < self.const_i32.0.len() {
+            self.const_i32.0[v as usize] = Some(c);
+        }
+        c
     }
     pub fn i8(&mut self, v: u8) -> V {
         let t = self.int(8);
         self.int_const(t, i64::from(v as i8))
     }
     pub fn bool(&mut self, v: bool) -> V {
+        let idx = usize::from(v);
+        if let Some(c) = self.const_bool[idx] {
+            return c;
+        }
         let t = self.int(1);
-        self.int_const(t, -i64::from(v))
+        let c = self.int_const(t, -i64::from(v));
+        self.const_bool[idx] = Some(c);
+        c
     }
     pub fn f32(&mut self, bits: u32) -> V {
         let t = self.float();
@@ -429,6 +507,23 @@ impl Module {
         if let (V::Const(o), V::Const(n)) = (old, new) {
             self.consts[o as usize] = self.consts[n as usize].clone();
         }
+    }
+
+    /// A `dx.op.<name>` declaration, looked up by bare `name` without allocating
+    /// a `String` or parameter `Vec` on cache hit.
+    pub fn dx_op(&mut self, name: &str, ret: Ty, attr: Attr, opcode_ty: Ty, args: &[V]) -> V {
+        if let Some(&f) = self.dx_op_ids.get(name) {
+            return f;
+        }
+        let mut params = Vec::with_capacity(1 + args.len());
+        params.push(opcode_ty);
+        params.extend(args.iter().map(|&a| self.type_of(a)));
+        let fty = self.func_ty(ret, params);
+        self.ptr(fty);
+        let full = format!("dx.op.{name}");
+        let f = self.function(&full, fty, Some(attr), false);
+        self.dx_op_ids.insert(name.into(), f);
+        f
     }
 
     /// A function declaration (or `main` with `body`), found by name.
@@ -533,6 +628,11 @@ impl Module {
     pub fn bin(&mut self, block: usize, op: Bin, a: V, b: V) -> V {
         let ty = self.type_of(a);
         self.push(block, ty, Op::Bin(op, a, b))
+    }
+    /// Float division with LLVM `arcp` (`ALLOW_RECIPROCAL`) fast-math flag.
+    pub fn fdiv_arcp(&mut self, block: usize, a: V, b: V) -> V {
+        let ty = self.type_of(a);
+        self.push(block, ty, Op::FDivArcp(a, b))
     }
     pub fn cast(&mut self, block: usize, op: Cast, v: V, to: Ty) -> V {
         self.push(block, to, Op::Cast(op, v))
@@ -1036,6 +1136,8 @@ impl Module {
                 };
                 match &inst.op {
                     Op::Bin(op, a, b) => w.record(2, &[rel(*a), rel(*b), *op as u64]),
+                    // LLVM 3.7 FastMathMap: bit 4 (0x10) = AllowReciprocal (`arcp`).
+                    Op::FDivArcp(a, b) => w.record(2, &[rel(*a), rel(*b), Bin::SDiv as u64, 1 << 4]),
                     Op::Cast(op, v) => w.record(3, &[rel(*v), u64::from(inst.ty.0), *op as u64]),
                     Op::Cmp(p, a, b) => w.record(28, &[rel(*a), rel(*b), u64::from(*p)]),
                     Op::Select(c, t, f) => w.record(29, &[rel(*t), rel(*f), rel(*c)]),
@@ -1107,7 +1209,11 @@ const TYPE_BLOCK: u64 = 17;
 /// Calls `f` with every value `op` reads, in operand order.
 fn for_each_operand(op: &Op, mut f: impl FnMut(V)) {
     match op {
-        Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::Store(a, b) | Op::AtomicRmw(_, a, b) => {
+        Op::Bin(_, a, b)
+        | Op::FDivArcp(a, b)
+        | Op::Cmp(_, a, b)
+        | Op::Store(a, b)
+        | Op::AtomicRmw(_, a, b) => {
             f(*a);
             f(*b);
         }

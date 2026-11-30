@@ -576,7 +576,8 @@ fn translate(
     // has them (`.cdxil`), to work on a translator gap offline
     let dump = std::env::var_os("VICTORY_FAIL_DUMP");
     let before: Option<BTreeMap<String, usize>> = dump.as_ref().map(|_| t.failed.iter().map(|(k, v)| (k.clone(), v.0)).collect());
-    translate_programs(&container, &bytes, programs, &example, t, checks);
+    // (with the program hash set so `VICTORY_SHADER_LOOP_LIMIT_OF` and per-program exemptions match a run)
+    emit::with_program(&hash, || translate_programs(&container, &bytes, programs, &example, t, checks));
     if let (Some(dir), Some(before)) = (dump, before) {
         for (reason, (n, _)) in &t.failed {
             let was = before.get(reason).copied().unwrap_or(0);
@@ -660,7 +661,18 @@ fn translate_programs(
                 if let (Some(r), Some(i), Some(s)) = (res, raised, structured) {
                     let label = || format!("{} {:?}", example(), p.stage);
                     *counter(t, p.stage, 0) += 1;
-                    match emit::emit(container, &p, &program, &s, &i, &r) {
+                    let mut emitted = emit::emit(container, &p, &program, &s, &i, &r);
+                    // The retry `emit::translate` makes after this refusal, so that the list says
+                    // what a run does (`structure::with_loaded_joins_data`).
+                    if matches!(&emitted, Err(ShaderError::Unsupported { what, .. }) if *what == "a lane mask holding lanes elsewhere read as data")
+                        && let Ok(shader) = structure::with_loaded_joins_data(|| {
+                            structure::structure(&program)
+                                .and_then(|s| emit::emit(container, &p, &program, &s, &i, &r))
+                        })
+                    {
+                        emitted = Ok(shader);
+                    }
+                    match emitted {
                         Ok(shader) => {
                             census_line(&label(), &p, &program, &shader);
                             let line = label();

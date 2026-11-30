@@ -67,11 +67,13 @@ pub struct Bools {
 }
 
 /// The tables below have small integer keys; SipHash dominated run time.
-type Map<K, V> = HashMap<K, V, BuildHasherDefault<Fx>>;
+pub(crate) type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<Fx>>;
+pub(crate) type FxSet<T> = HashSet<T, BuildHasherDefault<Fx>>;
+type Map<K, V> = FxMap<K, V>;
 
 /// FxHash's multiply-rotate step.
 #[derive(Default)]
-struct Fx(u64);
+pub(crate) struct Fx(u64);
 
 impl Hasher for Fx {
     fn finish(&self) -> u64 {
@@ -143,14 +145,16 @@ impl Bools {
     }
 
     fn vars(&self, b: Bool) -> Vec<u32> {
-        let (mut seen, mut vars, mut stack) = (Vec::new(), Vec::new(), vec![b]);
+        let mut seen = FxSet::default();
+        let mut var_set = FxSet::default();
+        let mut vars = Vec::new();
+        let mut stack = vec![b];
         while let Some(b) = stack.pop() {
             let (v, lo, hi) = self.nodes[b.0 as usize];
-            if v == TERMINAL || seen.contains(&b) {
+            if v == TERMINAL || !seen.insert(b) {
                 continue;
             }
-            seen.push(b);
-            if !vars.contains(&v) {
+            if var_set.insert(v) {
                 vars.push(v);
             }
             stack.extend([lo, hi]);
@@ -1051,18 +1055,30 @@ impl<'a> Lanes<'a> {
             .collect();
         let id = lo.map_or(k.1, |_| k.0);
         let mut derived = self.derived_phis.contains(&id);
+        // ([`with_loaded_joins_data`]) A join fed straight from a scalar memory load.
+        let loaded_data = LOADED_JOINS_DATA.get();
+        let mut loaded = false;
         // (edge condition, mask) per forward edge; back edges come later.
         let mut forward = Vec::new();
         for (n, &a) in args.iter().enumerate() {
             let (q, taken) = self.incoming[block][n];
             if self.index[q] < self.index[block] {
                 let (m, d) = self.mask(a);
+                if loaded_data {
+                    loaded |= self.defs.get(&a.0).is_some_and(|&(b, i)| {
+                        let name = p.blocks[b].insts[i].name();
+                        name.starts_with("s_load_") || name.starts_with("s_buffer_load_")
+                    });
+                }
                 derived |= d;
                 let e = self.edge(self.first[q], q, taken);
                 forward.push((e, m));
             } else {
                 self.seen.push(a);
             }
+        }
+        if loaded {
+            derived = false;
         }
         if forward.len() == args.len()
             && let Some(&(_, m)) = forward.first()
@@ -2009,5 +2025,47 @@ mod tests {
                 .any(|&e| matches!(s.bools.support(e)[..], [Atom::Lane(_)])),
             "{edges:?}"
         );
+    }
+}
+
+thread_local! {
+    /// [`with_loaded_joins_data`] is running.
+    static LOADED_JOINS_DATA: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with joins of which one value comes straight from a scalar memory load
+/// (`s_load_*`, `s_buffer_load_*`) taken as data, not as a lane mask. Lane masks come from
+/// compares and EXEC, never from a constant buffer, but the console compiler reuses a register
+/// that held a saved EXEC on one path for a loaded value on another; taken as a mask, the
+/// joined value's numeric uses (a compare against each lane's data) are refused where not every
+/// lane runs. Only the translation's retry after that refusal ([`crate::emit::translate`]) uses
+/// it, so no program that translated before changes (CS_TraceShadowRays_FullAdaptive,
+/// `dbdbf36298727135`: "a lane mask holding lanes elsewhere read as data" at 0xae80).
+///
+/// The switch is put back by a guard, also when `f` panics: a translator panic caught further up (#2917) would
+/// otherwise leave it on for every later program on that thread.
+pub fn with_loaded_joins_data<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            LOADED_JOINS_DATA.set(self.0);
+        }
+    }
+    let _restore = Restore(LOADED_JOINS_DATA.replace(true));
+    f()
+}
+
+#[cfg(test)]
+mod loaded_joins_tests {
+    use super::{LOADED_JOINS_DATA, with_loaded_joins_data};
+
+    #[test]
+    fn the_switch_is_put_back_after_a_panic() {
+        assert!(!LOADED_JOINS_DATA.get());
+        let caught = std::panic::catch_unwind(|| with_loaded_joins_data(|| panic!("a translator panic")));
+        assert!(caught.is_err());
+        assert!(!LOADED_JOINS_DATA.get(), "the switch stayed on after the panic");
+        assert!(with_loaded_joins_data(|| LOADED_JOINS_DATA.get()));
+        assert!(!LOADED_JOINS_DATA.get());
     }
 }

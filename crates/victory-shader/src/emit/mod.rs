@@ -322,6 +322,17 @@ pub(crate) fn bvh_no_hit_for(
     no_hit_env.is_some_and(|v| v == "1") && builder_env.is_none_or(|v| v != "1")
 }
 
+/// Whether the structure builder's views of title memory are globally coherent only in
+/// programs that load or store past their wave's cache (`VICTORY_BVH_COHERENT_GLC=1`; unset,
+/// all of them are, as before). Of the builder's 52 programs 3 do (the refits that read what
+/// other groups wrote); a coherent view is not kept in the card's first-level cache, and the
+/// two rehydration programs took a quarter less with plain views (RTX, a recorded loading
+/// frame, 2026-11-28). Part of the translation: the shader cache keys on it when it is on.
+pub fn builder_coherent_glc() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_COHERENT_GLC").is_some_and(|v| v == "1"))
+}
+
 /// The clean-up passes that run over a translated program before it is
 /// written (`bitcode::opt`): a set of that module's pass bits. Every pass
 /// is exact, so the switch is for telling a translator fault from a
@@ -388,7 +399,7 @@ pub fn rdna_float() -> u32 {
     static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *BITS.get_or_init(|| {
         let value = std::env::var("VICTORY_RDNA_FLOAT").ok();
-        parse_set(value.as_deref(), rdna::ALL, rdna::ALL)
+        parse_set(value.as_deref(), rdna::ALL, rdna::ALL_EXTENDED)
     })
 }
 
@@ -406,7 +417,64 @@ pub mod rdna {
     pub const MED3: u32 = 4;
     /// `v_fract_f32`: the host's Frc as it is.
     pub const FRACT: u32 = 8;
+    /// Opt-in (`VICTORY_RDNA_FLOAT` bit 4 = 16): `v_mul_legacy_f32` lowers to
+    /// a plain `fmul` without the 0*NaN/Inf guard (1 op instead of 6).
+    pub const LEGACY_PLAIN: u32 = 16;
+    /// Opt-in (`VICTORY_RDNA_FLOAT` bit 5 = 32): `v_sin_f32` / `v_cos_f32`
+    /// lower to `Sin/Cos((x - Round_ne(x)) * 2*pi)` without the `-0` and exact
+    /// quarter/half-turn `select` guards (3 ops instead of 9).
+    pub const TRIG_PLAIN: u32 = 32;
     pub const ALL: u32 = 15;
+    pub const ALL_EXTENDED: u32 = ALL | LEGACY_PLAIN | TRIG_PLAIN;
+}
+
+/// Loop limits of single programs (`VICTORY_SHADER_LOOP_LIMIT_OF=<hash>:<limit>,...`, in any
+/// build): the 16 hex digits a run's log names a shader by (the start of the BLAKE3 hash of its
+/// container), and the limit of that program's loops in place of its stage's. For programs whose
+/// loops go round long past what they compute: the title's BVH rehydration programs
+/// (`caa78b8ca62bc3d6`, `28918b7150a7aad5`) go round a node's children as many times as the top
+/// byte of its header says, and the lanes past a structure's last node read that byte from
+/// whatever lies after it, up to 255 times; a real node has at most 4 children, and their other
+/// loops go round at most 24 times. Part of the translation: the shader cache keys the programs
+/// named on it.
+pub fn program_loop_limits() -> &'static [(String, u32)] {
+    static LIMITS: std::sync::OnceLock<Vec<(String, u32)>> = std::sync::OnceLock::new();
+    LIMITS.get_or_init(|| {
+        parse_program_loop_limits(std::env::var("VICTORY_SHADER_LOOP_LIMIT_OF").ok().as_deref())
+    })
+}
+
+/// The loop limit of its own `VICTORY_SHADER_LOOP_LIMIT_OF` names for the program whose container
+/// hash prefix (16 hex digits) is `hash`.
+pub fn program_loop_limit_for_hash(hash: &str) -> Option<u32> {
+    program_loop_limit_for_hash_in(program_loop_limits(), hash)
+}
+
+/// `VICTORY_SHADER_LOOP_LIMIT_OF`'s value: entries that are not a hash of 16 hex digits and a
+/// limit of at least 1 are left out. Pure, for testing.
+fn parse_program_loop_limits(value: Option<&str>) -> Vec<(String, u32)> {
+    value
+        .unwrap_or("")
+        .split(',')
+        .filter_map(|entry| {
+            let (hash, limit) = entry.split_once(':')?;
+            let hash = hash.trim().to_ascii_lowercase();
+            let limit = parse_set(Some(limit), 0, u32::MAX);
+            (hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()) && limit > 0)
+                .then_some((hash, limit))
+        })
+        .collect()
+}
+
+/// The limit `limits` names for `hash` (16 hex digits). Pure, for testing.
+fn program_loop_limit_for_hash_in(limits: &[(String, u32)], hash: &str) -> Option<u32> {
+    if limits.is_empty() || hash.is_empty() {
+        return None;
+    }
+    limits
+        .iter()
+        .find(|(h, _)| h.eq_ignore_ascii_case(hash))
+        .map(|&(_, limit)| limit)
 }
 
 /// A switch's set of bits; `unset` when it is unset or unreadable. Pure, for
@@ -549,6 +617,11 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
         Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
             lower::with_first_half_pairs(|| translate_plain(container))
         }
+        // A value joined from a loaded number and a saved EXEC, read as a number where not every
+        // lane runs: once more with such joins taken as data ([`structure::with_loaded_joins_data`]).
+        Err(ShaderError::Unsupported { what, .. }) if what == lower::MASK_ELSEWHERE => {
+            structure::with_loaded_joins_data(|| translate_plain(container))
+        }
         other => other,
     }
 }
@@ -620,7 +693,7 @@ pub fn emit(
     LOOPS_OFF.with(|off| off.set(false));
     match again {
         Ok(shader) => {
-            if std::env::var_os("VICTORY_WAVE_WHY").is_some() {
+            if wave_why() {
                 eprintln!("WAVE-LOOPS left out: the program translates without them");
             }
             Ok(shader)
@@ -681,6 +754,11 @@ fn with_wide_fallback<T>(f: impl FnOnce() -> T) -> T {
 /// their gather, the shadow and decal classification, the TAA and reflection resolves, the
 /// particles; 2026-11-28). Unlike `VICTORY_WAVE_WIDE=1`, the programs that translate without it
 /// are left as they are (that switch lost the card on two of those).
+fn wave_why() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_WHY").is_some())
+}
+
 fn wide_fallback_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_WIDE_FALLBACK").is_none_or(|v| v != "0"))
@@ -711,7 +789,7 @@ fn emit_strict(
     // on its own)
     let exact_only = matches!(&original, Err(ShaderError::Unsupported { what, .. }) if *what == lower::MASK_ELSEWHERE);
     if stuck && native.stage == HwStage::Cs && native.wave64 && lower::host_max_wave() == 32 {
-        let why = std::env::var_os("VICTORY_WAVE_WHY").is_some();
+        let why = wave_why();
         if why {
             // (the digest names the program in `scene_kernel` below)
             eprintln!("WAVE64-SHADER digest={:02x?}", c.digest);
@@ -972,7 +1050,7 @@ fn emit_strict(
                 && what == lower::LANE_MASK
                 && std::env::var_os("VICTORY_WAVE_WIDE").is_none_or(|v| v != "0") =>
         {
-            let again = widen(c, native, p, std::env::var_os("VICTORY_WAVE_WHY").is_some(), false, false);
+            let again = widen(c, native, p, wave_why(), false, false);
             match again {
                 Ok(_) => again,
                 Err(_) => emit_program(c, native, p, st, io, res),
@@ -1192,7 +1270,7 @@ fn emit_program(
         let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
         emit_program_plain(c, native, p, &st, io, &res)
     });
-    let why = std::env::var_os("VICTORY_WAVE_WHY").is_some();
+    let why = wave_why();
     match again {
         Ok((shader, Some(w))) if w <= *wave && !too_wide(Some(w)) => {
             if why {
@@ -1644,6 +1722,31 @@ mod tests {
         for bad in ["", "0", "-5", "lots", "0x", "4294967296"] {
             assert_eq!(parse_loop_limit(Some(bad)), LOOP_LIMIT, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn programs_named_with_a_loop_limit_are_found_by_hash() {
+        use super::{parse_program_loop_limits, program_loop_limit_for_hash_in};
+        let a = "caa78b8ca62bc3d6".to_owned();
+        let b = "28918b7150a7aad5".to_owned();
+        let limits = parse_program_loop_limits(Some(&format!(" {}:32, {b}:0x20,", a.to_uppercase())));
+        assert_eq!(limits, [(a.clone(), 32), (b.clone(), 32)]);
+        assert_eq!(program_loop_limit_for_hash_in(&limits, &a), Some(32));
+        assert_eq!(program_loop_limit_for_hash_in(&limits, &a.to_uppercase()), Some(32));
+        assert_eq!(program_loop_limit_for_hash_in(&limits, &b), Some(32));
+        assert_eq!(program_loop_limit_for_hash_in(&limits, "0123456789abcdef"), None);
+        assert_eq!(program_loop_limit_for_hash_in(&[], &a), None, "unset, nothing is named");
+        // a hash that is not 16 hex digits, a limit of 0 or none, and no colon are left out
+        for bad in [
+            format!("{}:32", &a[..15]),
+            format!("{a}z:32"),
+            format!("{a}:0"),
+            format!("{a}:"),
+            a.clone(),
+        ] {
+            assert_eq!(parse_program_loop_limits(Some(&bad)), [], "{bad:?}");
+        }
+        assert_eq!(parse_program_loop_limits(None), []);
     }
     use super::container::SigElement;
     use super::shader::Shader;

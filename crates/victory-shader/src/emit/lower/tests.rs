@@ -210,6 +210,26 @@ fn global_loads_into_lds_are_side_effects() {
 }
 
 #[test]
+fn a_load_or_store_past_the_wave_cache_is_found_and_an_atomic_return_is_not() {
+    use super::past_wave_cache;
+    // buffer_load_dword, buffer_store_dword or buffer_atomic_add v17, v20, s[8:11], 0 offen
+    // offset:48, with and without glc (bit 14 of the first word) or dlc (bit 15)
+    let past = |w0: u32| {
+        let code: Vec<u8> = [w0, 0x8002_1114, S_ENDPGM]
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        past_wave_cache(&ir::build(&code, false, 32).expect("ir::build"))
+    };
+    assert!(!past(0xE030_1030), "a plain load");
+    assert!(past(0xE030_5030), "a glc load");
+    assert!(past(0xE030_9030), "a dlc load");
+    assert!(!past(0xE070_1030), "a plain store");
+    assert!(past(0xE070_5030), "a glc store");
+    assert!(!past(0xE0C8_5030), "an atomic's glc asks for the value from before");
+}
+
+#[test]
 fn packed_pixel_inputs_find_their_second_row() {
     use super::super::container::SigElement;
     use super::half_input_partners;
@@ -1381,4 +1401,122 @@ fn scrub_nan_uses_bitwise_iuge_and_clamp_hdr_replaces_nan_with_zero() {
             "clamp_hdr NaN condition mismatch for {label} ({bits:#010x})"
         );
     }
+}
+
+/// A value that is a saved EXEC on one path and a scalar load on the other, joined, cut to a bit field
+/// and read as a number where not every lane runs. That is `CS_TraceShadowRays_FullAdaptive`'s `s35`
+/// (#2993) in a few instructions. Plain, the join is a lane mask and its numeric read is refused; on
+/// the retry ([`crate::structure::with_loaded_joins_data`]) the loaded side makes it data.
+#[test]
+fn a_join_fed_by_a_scalar_load_is_data_on_the_retry() {
+    let body = [
+        0xBF06_8000, // s_cmp_eq_u32 s0, 0
+        0xBF85_0002, // s_cbranch_scc1 load
+        0xBE9B_037E, // s_mov_b32 s27, exec_lo          (a saved EXEC)
+        0xBF82_0003, // s_branch join
+        0xF420_06C4, // load: s_buffer_load_dword s27, s[8:11], 0   (a loaded number)
+        0xFA00_0000,
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x7D84_0081, // join: v_cmp_eq_u32 vcc_lo, 1, v0
+        0xBE86_3C6A, // s_and_saveexec_b32 s6, vcc_lo
+        0xBF88_0003, // s_cbranch_execz end
+        0x871F_FF1B, // s_and_b32 s31, s27, 0x001fffff  (a bit field of the joined value)
+        0x001F_FFFF,
+        0x7E00_021F, // v_mov_b32 v0, s31                (read as a number, not every lane runs)
+        0xBEFE_0306, // end: s_mov_b32 exec_lo, s6
+    ];
+    let plain = lower_valu(&body).map(|_| ());
+    assert!(
+        matches!(&plain, Err(crate::ShaderError::Unsupported { what, .. }) if *what == super::MASK_ELSEWHERE),
+        "control: without the retry this is refused as a mask read elsewhere, got {:?}",
+        plain.err().map(|e| e.to_string())
+    );
+    let retried = crate::structure::with_loaded_joins_data(|| lower_valu(&body).map(|_| ()));
+    assert!(
+        retried.is_ok(),
+        "the retry still refuses: {}",
+        retried.err().map(|e| e.to_string()).unwrap_or_default()
+    );
+}
+
+#[test]
+fn sampled_marks_dedup_across_dominating_blocks() {
+    use super::{Lower, MarkKey, SAMPLED_MARKS_HERE};
+
+    let words = [
+        0xBF06_8000, // s_cmp_eq_u32 s0, 0
+        0xBF84_0002, // s_cbranch_scc0 -> arm B
+        0x7E02_0281, // arm A: v_mov_b32 v1, 1
+        0xBF82_0001, // s_branch -> join
+        0x7E02_0282, // arm B: v_mov_b32 v1, 2
+        0x7E04_0283, // join: v_mov_b32 v2, 3
+        S_ENDPGM,
+    ];
+    let code: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 16,
+        layout: vec![RootParam {
+            root: RootType::Constants,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data: 0,
+            slot: 0,
+        }],
+        used: vec![],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 0,
+            threads: [32, 1, 1],
+        }),
+        code,
+    };
+    let p = ir::build(&native.code, false, 16).unwrap();
+    assert_eq!(p.blocks.len(), 4, "entry, arm A, arm B, join");
+    let st = structure::structure(&p).unwrap();
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+    let io = io::raise(&p, &native).unwrap();
+    let parts = Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: vec![],
+        outputs: vec![],
+        prims: vec![],
+        mesh_stride: 0,
+    };
+    let bad = std::collections::HashMap::new();
+    SAMPLED_MARKS_HERE.set(Some(true));
+    let mut l = Lower::new(&parts, &bad);
+    let atomic = "dx.op.atomicBinOp.i32";
+    let key1 = MarkKey::Loaded((0, 0), 0);
+    let key2 = MarkKey::Loaded((0, 1), 0);
+    let idx = l.s.m.i32(42);
+
+    // Entry (IR block 0) dominates every block: repeated samples in entry and
+    // in the join block (IR block 3) emit a single SLOT_SAMPLED atomic.
+    l.cur_ir = 0;
+    let h1 = l.heap_handle_noted(idx, false, false, (2, 0), false, Some(key1));
+    l.mark_sampled(h1);
+    l.mark_sampled(h1);
+    assert_eq!(l.s.m.call_args(atomic).count(), 1);
+    l.cur_ir = 3;
+    l.mark_sampled(h1);
+    assert_eq!(l.s.m.call_args(atomic).count(), 1);
+
+    // Sibling arms (IR blocks 1 and 2) do not dominate each other, so each arm
+    // marks key2 independently; a guarded mark inside arm 1 also never suppresses arm 2.
+    l.cur_ir = 1;
+    let h2 = l.heap_handle_noted(idx, false, false, (2, 0), false, Some(key2));
+    l.guard_depth = 1;
+    l.mark_sampled(h2);
+    l.guard_depth = 0;
+    assert_eq!(l.s.m.call_args(atomic).count(), 2);
+    l.cur_ir = 2;
+    l.mark_sampled(h2);
+    assert_eq!(l.s.m.call_args(atomic).count(), 3);
+    SAMPLED_MARKS_HERE.set(None);
 }

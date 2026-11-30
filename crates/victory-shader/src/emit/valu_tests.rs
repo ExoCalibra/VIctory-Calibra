@@ -2708,3 +2708,47 @@ fn sdwa_16bit_dst_unused_sext_sign_extends_word0() {
         });
     }
 }
+
+#[test]
+fn rcp_arcp_matches_rdna2_accuracy_and_specials() {
+    // v_rcp_f32 v0, v1 (VOP1 opcode 0x02a).
+    let shader = build_valu_cs(&[vop1(0x02a, 0, vgpr(1))]);
+    let inputs: &[f32] = &[
+        1.0,
+        -1.0,
+        2.0,
+        -0.5,
+        3.0,
+        -7.0,
+        0.123_456_79,
+        1e-20,
+        1e20,
+        0.0,
+        -0.0,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+    ];
+    let cases: Vec<[u32; 4]> = inputs.iter().map(|&x| [x.to_bits(), 0, 0, 0]).collect();
+    run_cases(&shader, &cases, |backend, i, _, got| {
+        let x = inputs[i];
+        let y = f32::from_bits(got);
+        if x.is_nan() {
+            assert!(y.is_nan(), "{backend}: v_rcp_f32(NaN) = {y} ({got:#010x})");
+        } else if x == 0.0 {
+            let want = if x.is_sign_negative() { f32::NEG_INFINITY } else { f32::INFINITY };
+            assert_eq!(got, want.to_bits(), "{backend}: v_rcp_f32({x:?}) = {y:?} ({got:#010x})");
+        } else if x.is_infinite() {
+            let want = if x.is_sign_negative() { -0.0f32 } else { 0.0f32 };
+            assert_eq!(got, want.to_bits(), "{backend}: v_rcp_f32({x:?}) = {y:?} ({got:#010x})");
+        } else {
+            let exact = 1.0f32 / x;
+            let ulp = got.abs_diff(exact.to_bits());
+            assert!(
+                ulp <= 1,
+                "{backend}: v_rcp_f32({x}) = {y} ({got:#010x}), exact {exact} ({:#010x}), ulp={ulp}",
+                exact.to_bits(),
+            );
+        }
+    });
+}

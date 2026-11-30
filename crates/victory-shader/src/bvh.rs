@@ -177,10 +177,27 @@ pub fn triangle_vertices(words: &[u32; 28], k: u32) -> [[f32; 3]; 3] {
     })
 }
 
+/// Whether a box whose minimum is above its maximum on an axis is missed
+/// (`VICTORY_BVH_INVERTED_MISS=1`). The test below is the same for a box and
+/// its mirror, so without it such a box is entered as the box between its
+/// two corners (and one with inverted infinite bounds at minus infinity,
+/// first of the sorted children). An experiment: the console's own software
+/// form of the test misses such boxes.
+pub fn inverted_miss() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_BVH_INVERTED_MISS").is_ok_and(|v| v.trim() == "1"))
+}
+
 /// The box test: child pointers of the boxes the ray enters, `NONE` for
 /// the others; sorted by entry distance when `sort`, in child order
 /// otherwise.
 pub fn boxes(children: &[u32; 4], boxes: &[[f32; 6]; 4], ray: &Ray, sort: bool) -> [u32; 4] {
+    boxes_as(children, boxes, ray, sort, inverted_miss())
+}
+
+/// [`boxes`], with inverted boxes missed as `inverted_miss` says
+/// ([`inverted_miss`]). Pure, for testing.
+pub fn boxes_as(children: &[u32; 4], boxes: &[[f32; 6]; 4], ray: &Ray, sort: bool, inverted_miss: bool) -> [u32; 4] {
     // An infinite inverse (a direction component of 0) would turn an
     // origin exactly on a box's face into a NaN. (Maximum then minimum, as
     // the emitted code: a NaN becomes the lower bound, where `clamp` would
@@ -203,7 +220,8 @@ pub fn boxes(children: &[u32; 4], boxes: &[[f32; 6]; 4], ray: &Ray, sort: bool) 
         // there may have inverted infinite bounds, which every ray enters at
         // minus infinity: it would be first of the sorted children and end
         // the walk before them (DexNom/VIctory bc3cd4b0).
-        if children[n] != NONE && !b[0].is_nan() && leave >= enter.max(0.0) && enter < ray.extent {
+        let inverted = inverted_miss && (b[0] > b[3] || b[1] > b[4] || b[2] > b[5]);
+        if children[n] != NONE && !b[0].is_nan() && !inverted && leave >= enter.max(0.0) && enter < ray.extent {
             ids[n] = children[n];
             distances[n] = enter;
         }
@@ -302,6 +320,23 @@ pub(crate) mod tests {
         let bounds = [inside(30.0), [up, up, up, down, down, down], inside(10.0), [up, up, up, down, down, down]];
         let ray = Ray::new([0.0; 3], [1.0, 0.0, 0.0], 100.0);
         assert_eq!(boxes(&[8, NONE, 16, NONE], &bounds, &ray, true), [16, 8, NONE, NONE]);
+    }
+
+    /// A child whose box is inverted on one axis is entered as the box
+    /// between its corners, or with `VICTORY_BVH_INVERTED_MISS` missed; a
+    /// flat box (minimum equal to maximum) is entered either way.
+    #[test]
+    fn an_inverted_box_is_missed_only_when_asked() {
+        let inside = |x: f32| [x - 1.0, -1.0, -1.0, x + 1.0, 1.0, 1.0];
+        let inverted = [21.0, 1.0, -1.0, 19.0, -1.0, 1.0];
+        let (up, down) = (f32::INFINITY, f32::NEG_INFINITY);
+        let flat = [40.0, -1.0, -1.0, 40.0, 1.0, 1.0];
+        let bounds = [inside(30.0), inverted, [up, up, up, down, down, down], flat];
+        let ray = Ray::new([0.0; 3], [1.0, 0.0, 0.0], 100.0);
+        let children = [8, 16, 24, 32];
+        assert_eq!(boxes_as(&children, &bounds, &ray, true, false), [24, 16, 8, 32]);
+        assert_eq!(boxes_as(&children, &bounds, &ray, true, true), [8, 32, NONE, NONE]);
+        assert_eq!(boxes_as(&children, &bounds, &ray, false, true), [8, NONE, NONE, 32]);
     }
 
     /// The smallest 16-bit float not below `x` (`up`) or not above it.

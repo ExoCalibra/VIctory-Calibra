@@ -1681,6 +1681,10 @@ pub(crate) struct HostList {
     /// Set once `deferred.prelude_uploads` is non-empty so `prelude_uploads`
     /// skips locking `deferred` on lists with none.
     has_prelude_uploads: std::sync::atomic::AtomicBool,
+    /// Last `(depth_gpu_handle, depth_size)` gathered into `ambient`'s `points`
+    /// buffer on this list since the last reset, radiance keep, or depth write.
+    ambient_gathered: Mutex<Option<(u64, [u32; 2])>>,
+    has_ambient_gathered: std::sync::atomic::AtomicBool,
     /// The list that runs those transitions just before this one: taken
     /// from [`PRELUDES`] when a submission of the list first needs one, given
     /// back when the list is reset (every submission of it has run).
@@ -4986,13 +4990,15 @@ impl RelayBack {
         let merging = std::time::Instant::now();
         let mut written: Vec<u64> = Vec::new();
         if land::on() {
-            // Pieces in the same block of title memory in one job, in order.
+            // Pieces of one copy in the same block of title memory in one job,
+            // in order; a copy's pieces cut for the landing threads.
             let pieces: Vec<(usize, usize, usize)> =
                 found.iter().enumerate().flat_map(|(i, found)| found.iter().map(move |&(at, n)| (i, at, n))).collect();
             let start = |i: usize| self.work[i].0.span().0 as usize;
             let mut order: Vec<usize> = (0..pieces.len()).collect();
-            order.sort_by_key(|&p| (start(pieces[p].0) + pieces[p].1) / crate::land::BLOCK);
-            let cut: Vec<(usize, usize)> = order.iter().map(|&p| (start(pieces[p].0) + pieces[p].1, pieces[p].2)).collect();
+            order.sort_by_key(|&p| (pieces[p].0, (start(pieces[p].0) + pieces[p].1) / crate::land::BLOCK));
+            let cut: Vec<(usize, usize, usize)> =
+                order.iter().map(|&p| (pieces[p].0, start(pieces[p].0) + pieces[p].1, pieces[p].2)).collect();
             let jobs = land::jobs(&cut);
             let put: Vec<std::sync::atomic::AtomicU64> = self.work.iter().map(|_| Default::default()).collect();
             land::each(jobs.len(), &|j| {
@@ -5607,6 +5613,8 @@ impl Host {
                 twins: Mutex::default(),
                 has_twins: std::sync::atomic::AtomicBool::new(false),
                 has_prelude_uploads: std::sync::atomic::AtomicBool::new(false),
+                ambient_gathered: Mutex::default(),
+                has_ambient_gathered: std::sync::atomic::AtomicBool::new(false),
                 prelude,
                 pipelines,
                 #[cfg(feature = "diagnostics")]
@@ -6016,16 +6024,24 @@ impl Host {
                 (|| -> windows::core::Result<ID3D12CommandList> {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
-                    // What the submission's shaders wrote, first.
-                    list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                        Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                                pResource: std::mem::ManuallyDrop::new(None),
-                            }),
-                        },
-                    }]);
+                    // What the submission's shaders wrote to the compared copies,
+                    // plus the compare's hash and result buffers, first.
+                    let mut uav_targets: Vec<&ID3D12Resource> = Vec::new();
+                    for r in &plan.ranges {
+                        if !r.compared || r.span.pieces == 0 {
+                            continue;
+                        }
+                        let Some((_, Some(before), _)) = r.shadow.card_sides() else {
+                            continue;
+                        };
+                        uav_targets.push(&r.shadow.buffer);
+                        uav_targets.push(before);
+                    }
+                    if !uav_targets.is_empty() {
+                        uav_targets.push(&shared.differs.0);
+                        let uav = scoped_uav_barriers(uav_targets);
+                        list.ResourceBarrier(&uav);
+                    }
                     list.SetComputeRootSignature(&shared.root);
                     list.SetPipelineState(&shared.pso);
                     list.SetComputeRootUnorderedAccessView(3, shared.differs.0.GetGPUVirtualAddress());
@@ -6210,7 +6226,7 @@ impl Host {
         if let Some(differs) = differs {
             // Pieces caught while a later flight was at them (`torn`).
             let suspects = fetch.as_ref().map(|f| &f.suspects);
-            let mut seen = std::collections::HashSet::new();
+            let mut seen: Vec<(usize, usize, usize)> = Vec::new();
             let mut fetched: Vec<(usize, u32)> = Vec::new();
             for &(plan, behind) in plans {
                 plan.picked_found(differs);
@@ -6241,7 +6257,7 @@ impl Host {
                     for &(_, piece) in flagged_in_range(&fetched, copy, r.span.first, r.span.pieces) {
                         let p = piece - r.span.first;
                         let (lo, hi) = r.shadow.card_piece(&r.span, p);
-                        if lo < hi && !seen.contains(&(copy, lo, hi)) {
+                        if lo < hi && seen.binary_search(&(copy, lo, hi)).is_err() {
                             let key = (r.shadow.id(), r.shadow.span().0 as usize + lo, hi - lo);
                             if fetch.as_ref().is_some_and(|f| f.had.holds(behind, key)) {
                                 land::count(land::stat::HAD, 1);
@@ -6253,7 +6269,9 @@ impl Host {
                             if upcheck::on() {
                                 upcheck::fetched(r.shadow.id(), lo);
                             }
-                            seen.insert((copy, lo, hi));
+                            let seen_key = (copy, lo, hi);
+                            let pos = seen.partition_point(|&s| s < seen_key);
+                            seen.insert(pos, seen_key);
                             pieces.push((r.shadow.clone(), lo, hi, total));
                             total += (hi - lo) as u64;
                         }
@@ -6396,26 +6414,57 @@ impl Host {
         let _merging = crate::timeline::span("landing: merging fetched pieces");
         let mut written = 0;
         if land::on() {
-            let titles: Vec<(usize, usize)> =
-                pieces.iter().map(|(shadow, lo, hi, _)| (shadow.span().0 as usize + lo, hi - lo)).collect();
-            let jobs = land::jobs(&titles);
+            // A copy's pieces together, in address order, so `land_card` asks
+            // its locks once for them and opens their guards at once; the
+            // jobs still fill the landing threads (`land::jobs`).
+            let mut order: Vec<usize> = (0..pieces.len()).collect();
+            order.sort_by_key(|&i| {
+                let (shadow, lo, _, _) = &pieces[i];
+                (shadow.id() as usize, (shadow.span().0 as usize + lo) / land::BLOCK)
+            });
+            let cut: Vec<(usize, usize, usize)> = order
+                .iter()
+                .map(|&i| {
+                    let (shadow, lo, hi, _) = &pieces[i];
+                    (shadow.id() as usize, shadow.span().0 as usize + lo, hi - lo)
+                })
+                .collect();
+            let jobs = land::jobs(&cut);
             let put = std::sync::atomic::AtomicU64::new(0);
             land::each(jobs.len(), &|j| {
                 let working = std::time::Instant::now();
+                let slot = jobs[j].clone();
                 if let Some(check) = &check {
-                    for i in jobs[j].clone() {
+                    for &i in &order[slot.clone()] {
                         // SAFETY: as below.
                         unsafe { check.look(i, data) };
                     }
                 }
                 let mut notes = land::Notes::default();
-                for run in pieces[jobs[j].clone()].chunk_by(|a, b| std::sync::Arc::ptr_eq(&a.0, &b.0)) {
-                    let addressed: Vec<(usize, usize, usize)> =
-                        run.iter().map(|(_, lo, hi, at)| (*lo, *hi, data + *at as usize)).collect();
+                // A job holds one copy's pieces with the switch on; with it
+                // off the old cut may hold several, each its own `land_card`.
+                let mut at = slot.start;
+                while at < slot.end {
+                    let copy = cut[at].0;
+                    let mut to = at + 1;
+                    while to < slot.end && cut[to].0 == copy {
+                        to += 1;
+                    }
+                    let addressed: Vec<(usize, usize, usize)> = (at..to)
+                        .map(|k| {
+                            let i = order[k];
+                            let (lo, hi, off) = (pieces[i].1, pieces[i].2, pieces[i].3);
+                            (lo, hi, data + off as usize)
+                        })
+                        .collect();
                     // SAFETY: the mapping of the fetched bytes, `total` of
-                    // them; the copy into it has run, and the next waits
-                    // for this call.
-                    put.fetch_add(unsafe { run[0].0.land_card(&addressed, after, &mut notes) }, Ordering::Relaxed);
+                    // them; the copy into it has run, and the next waits for
+                    // this call.
+                    put.fetch_add(
+                        unsafe { pieces[order[at]].0.land_card(&addressed, after, &mut notes) },
+                        Ordering::Relaxed,
+                    );
+                    at = to;
                 }
                 notes.flush();
                 land::spent(land::stat::CARD_ALL, working);
@@ -7893,6 +7942,21 @@ impl Host {
 }
 
 impl HostList {
+    /// Whether `ambient::after` already ran `place` + `gather` for `key` on
+    /// this command list with no intervening reset, radiance update, or depth write.
+    pub(crate) fn ambient_gathered(&self, key: (u64, [u32; 2])) -> bool {
+        self.has_ambient_gathered.load(Ordering::Relaxed)
+            && *self.ambient_gathered.lock().unwrap_or_else(|e| e.into_inner()) == Some(key)
+    }
+
+    pub(crate) fn set_ambient_gathered(&self, key: Option<(u64, [u32; 2])>) {
+        if key.is_none() && !self.has_ambient_gathered.load(Ordering::Relaxed) {
+            return;
+        }
+        *self.ambient_gathered.lock().unwrap_or_else(|e| e.into_inner()) = key;
+        self.has_ambient_gathered.store(key.is_some(), Ordering::Relaxed);
+    }
+
     /// The timestamp heap and its read-back buffer (diagnostics, timing on).
     #[cfg(feature = "diagnostics")]
     fn stamps(&self) -> Option<&(ID3D12QueryHeap, ID3D12Resource)> {
@@ -8132,6 +8196,7 @@ impl HostList {
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.has_twins.store(false, Ordering::Relaxed);
         self.has_prelude_uploads.store(false, Ordering::Relaxed);
+        self.set_ambient_gathered(None);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         #[cfg(feature = "diagnostics")]
         self.indirects.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -8417,6 +8482,9 @@ impl HostList {
         wanted: u32,
     ) -> Option<(&'static ID3D12Resource, u32)> {
         let copy = crate::resource::host_copy(resource)?;
+        if wanted & (0x10 | 0x400) != 0 && self.has_ambient_gathered.load(Ordering::Relaxed) {
+            self.set_ambient_gathered(None);
+        }
         if copy.alias_extent.is_some() {
             self.transition_aliased(&copy, wanted);
             return None;
@@ -8425,6 +8493,9 @@ impl HostList {
         // hold the copy from here on.
         let texture: &'static ID3D12Resource = unsafe { &*std::ptr::from_ref(&copy.texture) };
         let wanted = legal_for(copy.flags(), wanted);
+        if wanted & (0x10 | 0x400) != 0 && self.has_ambient_gathered.load(Ordering::Relaxed) {
+            self.set_ambient_gathered(None);
+        }
         let mut book = self.states.lock().unwrap_or_else(|e| e.into_inner());
         match book.map.entry(std::sync::Arc::as_ptr(&copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
@@ -8467,11 +8538,17 @@ impl HostList {
     /// records the barrier: for textures that are not a title resource's
     /// host copy (colour twins) and for the copies between the two.
     fn settle(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
+        if wanted & (0x10 | 0x400) != 0 && self.has_ambient_gathered.load(Ordering::Relaxed) {
+            self.set_ambient_gathered(None);
+        }
         if copy.alias_extent.is_some() {
             self.transition_aliased(copy, wanted);
             return;
         }
         let wanted = legal_for(copy.flags(), wanted);
+        if wanted & (0x10 | 0x400) != 0 && self.has_ambient_gathered.load(Ordering::Relaxed) {
+            self.set_ambient_gathered(None);
+        }
         self.changed_something();
         let mut book = self.states.lock().unwrap_or_else(|e| e.into_inner());
         let before = match book.map.entry(std::sync::Arc::as_ptr(copy) as usize) {
@@ -9258,9 +9335,9 @@ impl HostList {
         scratch.chunks.iter().map(|c| c.1).sum()
     }
 
-    /// The host address of the list's indirect-work budget, zeroed at each
-    /// submission of the list from the first use after a reset on.
-    pub(crate) fn budget(&self) -> Option<u64> {
+    /// The resource and host address of the list's indirect-work budget,
+    /// zeroed at each submission of the list from the first use after a reset on.
+    pub(crate) fn budget(&self) -> Option<(&ID3D12Resource, u64)> {
         // (`VICTORY_BUDGET_PACK=1`: a slot of a shared buffer; memory stack by skornuta,
         // skornuta/victory-memory-stack 57fb136, GPL-3.0.)
         let budget = self.budget.get_or_init(Budget::new).as_ref()?;
@@ -9296,7 +9373,13 @@ impl HostList {
             }
         }
         // SAFETY: a live buffer; a packed budget lies `offset` into its own.
-        Some(unsafe { card.map_or_else(|| buffer.GetGPUVirtualAddress() + offset, |card| card.GetGPUVirtualAddress()) })
+        let (resource, gpu) = unsafe {
+            card.map_or_else(
+                || (buffer, buffer.GetGPUVirtualAddress() + offset),
+                |card| (card, card.GetGPUVirtualAddress()),
+            )
+        };
+        Some((resource, gpu))
     }
 
     /// The budget's words in the card's own memory ([`card_budget`]), if
@@ -13484,6 +13567,37 @@ pub(crate) fn transition(
             }),
         },
     }
+}
+
+/// Resource-scoped UAV barrier borrowing `resource` without altering its COM refcount.
+pub(crate) fn uav_barrier(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                // SAFETY: a borrowed pointer; the barrier never releases it.
+                pResource: unsafe { std::mem::transmute_copy(resource) },
+            }),
+        },
+    }
+}
+
+/// Builds deduplicated resource-scoped UAV barriers (by COM pointer identity),
+/// preserving first-seen order.
+pub(crate) fn scoped_uav_barriers<'a>(
+    resources: impl IntoIterator<Item = &'a ID3D12Resource>,
+) -> Vec<D3D12_RESOURCE_BARRIER> {
+    let mut seen: Vec<*mut std::ffi::c_void> = Vec::new();
+    let mut barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
+    for res in resources {
+        let raw = res.as_raw();
+        if !seen.contains(&raw) {
+            seen.push(raw);
+            barriers.push(uav_barrier(res));
+        }
+    }
+    barriers
 }
 
 /// Every translated shader indexes the descriptor heaps directly (Shader

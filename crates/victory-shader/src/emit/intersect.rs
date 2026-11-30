@@ -570,6 +570,18 @@ impl<'a> Lower<'a> {
             let on = self.s.m.bin(c, Bin::Xor, off, on);
             let hit = self.s.m.bin(c, Bin::And, through, before);
             let hit = self.s.m.bin(c, Bin::And, hit, on);
+            // An inverted box, missed when asked ([`bvh::inverted_miss`]).
+            let hit = if bvh::inverted_miss() {
+                let mut inverted = self.s.m.cmp(c, pred::OGT, bx[0], bx[3]);
+                for a in 1..3 {
+                    let past = self.s.m.cmp(c, pred::OGT, bx[a], bx[3 + a]);
+                    inverted = self.s.m.bin(c, Bin::Or, inverted, past);
+                }
+                let ordered = self.s.m.bin(c, Bin::Xor, inverted, on);
+                self.s.m.bin(c, Bin::And, hit, ordered)
+            } else {
+                hit
+            };
             let child = self.s.m.cmp(c, pred::NE, children[n], none);
             let hit = self.s.m.bin(c, Bin::And, hit, child);
             let hit = match there {

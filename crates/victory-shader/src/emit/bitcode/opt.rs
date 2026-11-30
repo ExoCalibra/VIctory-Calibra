@@ -43,7 +43,7 @@
 //! Which passes run is `emit::shader_opt()` (`VICTORY_SHADER_OPT`), part of
 //! the translation and so of the shader cache's key.
 
-use std::collections::HashMap;
+use crate::structure::FxMap as HashMap;
 
 use super::{
     Attr, Bin, Cast, Const, Func, MdDef, Module, Op, Term, Ty, TypeDef, V, for_each_operand, pred,
@@ -391,7 +391,11 @@ fn resolve(repl: &[Option<V>], mut v: V) -> V {
 /// Replaces every value `op` reads by `f` of it.
 fn map_operands(op: &mut Op, mut f: impl FnMut(V) -> V) {
     match op {
-        Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::Store(a, b) | Op::AtomicRmw(_, a, b) => {
+        Op::Bin(_, a, b)
+        | Op::FDivArcp(a, b)
+        | Op::Cmp(_, a, b)
+        | Op::Store(a, b)
+        | Op::AtomicRmw(_, a, b) => {
             *a = f(*a);
             *b = f(*b);
         }
@@ -1372,7 +1376,7 @@ impl Module {
     /// path (or [`PtrPath::Dynamic`] for any dynamic, out-of-bounds, negative,
     /// aggregate, or non-canonical pointer).
     fn trace_ptr(&self, mut v: V, escaped: &[bool]) -> (PtrRoot, PtrPath) {
-        let mut hops: Vec<(Ty, Ty, Vec<V>)> = Vec::new();
+        let mut hops: Vec<(Ty, Ty, &[V])> = Vec::new();
         for _ in 0..=self.insts.len() {
             match v {
                 V::Global(g) => {
@@ -1396,17 +1400,13 @@ impl Module {
                         if gep_ty != cur_ty || idx.is_empty() {
                             return (root, PtrPath::Dynamic);
                         }
-                        let mut consts = Vec::with_capacity(idx.len());
-                        for ix in idx {
-                            let Some((bits, k)) = self.int_k(ix) else {
-                                return (root, PtrPath::Dynamic);
-                            };
-                            if bits == 0 {
-                                return (root, PtrPath::Dynamic);
-                            }
-                            consts.push(signed(bits, k));
+                        let Some((bits0, k0)) = self.int_k(idx[0]) else {
+                            return (root, PtrPath::Dynamic);
+                        };
+                        if bits0 == 0 {
+                            return (root, PtrPath::Dynamic);
                         }
-                        let s0 = consts[0];
+                        let s0 = signed(bits0, k0);
                         if s0 != 0 {
                             let (Some(len), Some(last)) = (parent_array_len, path.last_mut())
                             else {
@@ -1418,7 +1418,14 @@ impl Module {
                             }
                             *last = next as u64;
                         }
-                        for &s in &consts[1..] {
+                        for &ix in &idx[1..] {
+                            let Some((bits, k)) = self.int_k(ix) else {
+                                return (root, PtrPath::Dynamic);
+                            };
+                            if bits == 0 {
+                                return (root, PtrPath::Dynamic);
+                            }
+                            let s = signed(bits, k);
                             if s < 0 {
                                 return (root, PtrPath::Dynamic);
                             }
@@ -1453,7 +1460,7 @@ impl Module {
                     let Op::Gep(gep_ty, base, idx) = &inst.op else {
                         return (PtrRoot::Unknown, PtrPath::Dynamic);
                     };
-                    hops.push((*gep_ty, inst.ty, idx.clone()));
+                    hops.push((*gep_ty, inst.ty, idx.as_slice()));
                     v = *base;
                 }
                 _ => return (PtrRoot::Unknown, PtrPath::Dynamic),
@@ -1523,10 +1530,160 @@ impl Module {
         )
     }
 
+    /// Whether any reached block in `order` executes a call that may write
+    /// title resource memory (UAV stores, atomics, or opaque `WriteKind::All`
+    /// calls). Excludes `dx.op.discard`, wave/quad intrinsics, and writes to
+    /// host-only telemetry UAVs (`SLOT_SAMPLED`, `SLOT_FAULTS`) which never
+    /// alias title SRVs.
+    fn has_resource_writes(&self, effects: &[Effect], order: &[usize]) -> bool {
+        for &b in order {
+            for &i in &self.blocks[b].body {
+                if let Op::Call(f, ref args) = self.insts[i as usize].op
+                    && effects[f as usize] == Effect::Writes
+                {
+                    match write_kind(&self.funcs[f as usize]) {
+                        WriteKind::Barrier | WriteKind::OutputOnly => {}
+                        WriteKind::ResourceMemory => {
+                            if !args.get(1).is_some_and(|&h| self.is_host_telemetry_uav(h)) {
+                                return true;
+                            }
+                        }
+                        WriteKind::All => {
+                            let name = self.funcs[f as usize]
+                                .name
+                                .strip_prefix("dx.op.")
+                                .unwrap_or(&self.funcs[f as usize].name);
+                            if name != "discard" && !name.starts_with("wave") && !name.starts_with("quad") {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// If `handle` is an annotated handle to a single root binding in
+    /// `ROOT_CBV_SPACE`, returns `(resource_class, slot)`.
+    fn root_binding_slot(&self, handle: V) -> Option<(i64, u8)> {
+        let V::Inst(ann_id) = handle else {
+            return None;
+        };
+        let Op::Call(ann_f, ref ann_args) = self.insts[ann_id as usize].op else {
+            return None;
+        };
+        if self.funcs[ann_f as usize].name != "dx.op.annotateHandle" || ann_args.len() < 2 {
+            return None;
+        }
+        let V::Inst(bind_id) = ann_args[1] else {
+            return None;
+        };
+        let Op::Call(bind_f, ref bind_args) = self.insts[bind_id as usize].op else {
+            return None;
+        };
+        if self.funcs[bind_f as usize].name != "dx.op.createHandleFromBinding" || bind_args.len() < 2 {
+            return None;
+        }
+        let V::Const(agg_c) = bind_args[1] else {
+            return None;
+        };
+        let Const::Aggregate(ref fields) = self.consts[agg_c as usize].1 else {
+            return None;
+        };
+        if fields.len() != 4 {
+            return None;
+        }
+        let field_i64 = |idx: usize| match self.consts[fields[idx] as usize].1 {
+            Const::Int(x) => Some(x),
+            _ => None,
+        };
+        let (lo, hi, space, class) = (field_i64(0)?, field_i64(1)?, field_i64(2)?, field_i64(3)?);
+        (space == i64::from(super::super::shader::ROOT_CBV_SPACE) && lo == hi)
+            .then_some((class, lo as u8))
+    }
+
+    /// Whether `handle` is an annotated handle to one of the host's immutable
+    /// root SRV metadata tables (`SLOT_STRIDES`, `SLOT_TABLE_STRIDES` in
+    /// `ROOT_CBV_SPACE`), which no shader can write.
+    fn is_immutable_host_srv(&self, handle: V) -> bool {
+        matches!(
+            self.root_binding_slot(handle),
+            Some((
+                0,
+                super::super::shader::SLOT_STRIDES | super::super::shader::SLOT_TABLE_STRIDES
+            ))
+        )
+    }
+
+    /// Whether `handle` is a host-only write-only telemetry UAV (`SLOT_SAMPLED`
+    /// or `SLOT_FAULTS` in `ROOT_CBV_SPACE`), which never aliases title SRVs.
+    fn is_host_telemetry_uav(&self, handle: V) -> bool {
+        matches!(
+            self.root_binding_slot(handle),
+            Some((
+                1,
+                super::super::shader::SLOT_SAMPLED | super::super::shader::SLOT_FAULTS
+            ))
+        )
+    }
+
+    /// Whether `handle` is annotated as a non-UAV resource (`props0 & 0x1000 == 0`).
+    fn is_readonly_srv_handle(&self, handle: V) -> bool {
+        let V::Inst(ann_id) = handle else {
+            return false;
+        };
+        let Op::Call(ann_f, ref ann_args) = self.insts[ann_id as usize].op else {
+            return false;
+        };
+        if self.funcs[ann_f as usize].name != "dx.op.annotateHandle" || ann_args.len() < 3 {
+            return false;
+        }
+        let V::Const(props_c) = ann_args[2] else {
+            return false;
+        };
+        let Const::Aggregate(ref fields) = self.consts[props_c as usize].1 else {
+            return false;
+        };
+        let Some(&p0_id) = fields.first() else {
+            return false;
+        };
+        matches!(self.consts[p0_id as usize].1, Const::Int(p0) if (p0 as u32) & 0x1000 == 0)
+    }
+
+    /// Whether a `ReadOnly` resource load call is pure for GVN/LICM:
+    /// - `rawBufferLoad` from an immutable host metadata table (`SLOT_STRIDES`,
+    ///   `SLOT_TABLE_STRIDES`) is always pure;
+    /// - any non-UAV SRV `rawBufferLoad`, `bufferLoad`, or `textureLoad` is pure
+    ///   when the module contains no resource writes at all.
+    fn is_pure_srv_load(&self, f: u32, args: &[V], no_resource_writes: bool) -> bool {
+        if args.len() < 2 {
+            return false;
+        }
+        let name = self.funcs[f as usize].name.as_str();
+        let name = name.strip_prefix("dx.op.").unwrap_or(name);
+        let handle = args[1];
+        if name.starts_with("rawBufferLoad") {
+            return self.is_immutable_host_srv(handle)
+                || (no_resource_writes && self.is_readonly_srv_handle(handle));
+        }
+        if no_resource_writes
+            && (name.starts_with("bufferLoad") || name.starts_with("textureLoad"))
+        {
+            return self.is_readonly_srv_handle(handle);
+        }
+        false
+    }
+
     /// What kind of instruction `i` is for merging.
     fn class(&self, effects: &[Effect], i: u32) -> Effect {
+        self.class_with(effects, i, false)
+    }
+
+    fn class_with(&self, effects: &[Effect], i: u32, no_resource_writes: bool) -> Effect {
         match &self.insts[i as usize].op {
             Op::Bin(..)
+            | Op::FDivArcp(..)
             | Op::Cast(..)
             | Op::Cmp(..)
             | Op::Select(..)
@@ -1553,7 +1710,14 @@ impl Module {
             }
             Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => Effect::Writes,
             Op::Phi(_) => Effect::Lanes,
-            Op::Call(f, _) => effects[*f as usize],
+            Op::Call(f, args) => {
+                let eff = effects[*f as usize];
+                if eff == Effect::Reads && self.is_pure_srv_load(*f, args, no_resource_writes) {
+                    Effect::Pure
+                } else {
+                    eff
+                }
+            }
         }
     }
 
@@ -1573,6 +1737,7 @@ impl Module {
                 };
                 Key::Bin(*op as u8, a, b)
             }
+            Op::FDivArcp(a, b) => Key::Bin(0x80 | Bin::SDiv as u8, *a, *b),
             Op::Cast(op, v) => Key::Cast(*op as u8, inst.ty, *v),
             Op::Cmp(p, a, b) => {
                 let (cp, ca, cb) = canonical_cmp(*p, *a, *b);
@@ -1595,6 +1760,7 @@ impl Module {
         }
         let effects = self.effects();
         let tree = self.dominator_tree();
+        let no_resource_writes = !self.has_resource_writes(&effects, &tree.order);
         let escaped = self.escaped_globals(&tree.order);
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
         let mut changed = false;
@@ -1636,19 +1802,19 @@ impl Module {
         }
         // The values every path to the block being walked has computed
         // (those of the blocks above it in the tree, and its own so far).
-        let mut known: HashMap<Key, V> = HashMap::new();
+        let mut known: HashMap<Key, V> = HashMap::default();
         // Per-block resource memory reads (`dx.op.*` with `Effect::Reads`).
-        let mut read_mem: HashMap<Key, V> = HashMap::new();
+        let mut read_mem: HashMap<Key, V> = HashMap::default();
         // Per-block wave/quad lane ops (`Effect::Lanes`).
-        let mut read_lanes: HashMap<Key, V> = HashMap::new();
+        let mut read_lanes: HashMap<Key, V> = HashMap::default();
         // Per-block shared memory (LDS, space 3) tracked values.
-        let mut shared_const: HashMap<(u32, Vec<u64>), V> = HashMap::new();
-        let mut shared_dyn: HashMap<(u32, V, Ty), V> = HashMap::new();
+        let mut shared_const: HashMap<(u32, Vec<u64>), V> = HashMap::default();
+        let mut shared_dyn: HashMap<(u32, V, Ty), V> = HashMap::default();
         // Per-block escaped/unknown pointer loads.
-        let mut unknown_loads: HashMap<V, V> = HashMap::new();
+        let mut unknown_loads: HashMap<V, V> = HashMap::default();
         // Per-block un-observed local/shared stores eligible for overwritten DSE.
-        let mut pending_const_stores: HashMap<(u32, Vec<u64>), usize> = HashMap::new();
-        let mut pending_dyn_stores: HashMap<(u32, V, Ty), usize> = HashMap::new();
+        let mut pending_const_stores: HashMap<(u32, Vec<u64>), usize> = HashMap::default();
+        let mut pending_dyn_stores: HashMap<(u32, V, Ty), usize> = HashMap::default();
         // Exit state of non-escaping thread-private globals for single-pred children.
         let mut exit_private: Vec<Option<PrivateVals>> = vec![None; self.blocks.len()];
         let mut facts = Facts::default();
@@ -1709,7 +1875,7 @@ impl Module {
             let mut dropped_kept = false;
             // Two joins of the same values from the same blocks are one.
             if passes & REUSE != 0 && self.blocks[b].phis.len() > 1 {
-                let mut joins: HashMap<Vec<(usize, V)>, V> = HashMap::new();
+                let mut joins: HashMap<Vec<(usize, V)>, V> = HashMap::default();
                 for &p in &self.blocks[b].phis {
                     if repl[p as usize].is_some() {
                         continue;
@@ -1769,7 +1935,7 @@ impl Module {
                     changed = true;
                     continue;
                 }
-                let class = self.class(&effects, i);
+                let class = self.class_with(&effects, i, no_resource_writes);
                 if passes & REUSE != 0
                     && class == Effect::Pure
                     && let Some(key) = self.key(i)
@@ -1782,11 +1948,11 @@ impl Module {
                     known.insert(key.clone(), V::Inst(i));
                     added.push(key);
                 }
-                match self.insts[i as usize].op.clone() {
+                match &self.insts[i as usize].op {
                     Op::Load(_) if class == Effect::Pure => {
                         barriers.on_load(PtrRoot::ConstGlobal(0));
                     }
-                    Op::Load(ptr) => {
+                    &Op::Load(ptr) => {
                         if passes & (LOADS | BARRIERS) != 0 {
                             let val_ty = self.insts[i as usize].ty;
                             let (root, raw_path) = self.trace_ptr(ptr, &escaped);
@@ -1874,7 +2040,7 @@ impl Module {
                             barriers.reset();
                         }
                     }
-                    Op::Store(ptr, val) => {
+                    &Op::Store(ptr, val) => {
                         if passes & LOADS != 0 {
                             let val_ty = self.type_of(val);
                             let (root, raw_path) = self.trace_ptr(ptr, &escaped);
@@ -1976,7 +2142,7 @@ impl Module {
                         }
                         barriers.reset();
                     }
-                    Op::AtomicRmw(_, ptr, _) | Op::CmpXchg(ptr, _, _) => {
+                    &Op::AtomicRmw(_, ptr, _) | &Op::CmpXchg(ptr, _, _) => {
                         if passes & LOADS != 0 {
                             let (root, _) = self.trace_ptr(ptr, &escaped);
                             match root {
@@ -1999,7 +2165,9 @@ impl Module {
                         }
                         barriers.reset();
                     }
-                    Op::Call(f, args) => match class {
+                    Op::Call(f, args) => {
+                        let f = *f;
+                        match class {
                         Effect::Reads => {
                             if passes & LOADS != 0
                                 && let Some(key) = self.key(i)
@@ -2171,7 +2339,8 @@ impl Module {
                                 barriers.reset();
                             }
                         }
-                    },
+                        }
+                    }
                     Op::Phi(_) => barriers.reset(),
                     _ => {}
                 }
@@ -2263,7 +2432,7 @@ impl Module {
     /// hoist to the loop preheader (`guaranteed`: `i` executes on every entry
     /// to the loop with the exact same active lanes as the preheader, before
     /// any `dx.op.discard` or unknown side-effecting call).
-    fn can_hoist(&self, effects: &[Effect], i: u32, guaranteed: bool) -> bool {
+    fn can_hoist(&self, effects: &[Effect], i: u32, guaranteed: bool, no_resource_writes: bool) -> bool {
         match &self.insts[i as usize].op {
             Op::Bin(Bin::UDiv | Bin::URem, _, rhs) => {
                 self.int_k(*rhs).is_some_and(|(_, k)| k != 0)
@@ -2272,6 +2441,7 @@ impl Module {
                 .int_k(*rhs)
                 .is_some_and(|(bits, k)| k != 0 && signed(bits, k) != -1),
             Op::Bin(..)
+            | Op::FDivArcp(..)
             | Op::Cast(..)
             | Op::Cmp(..)
             | Op::Select(..)
@@ -2283,7 +2453,7 @@ impl Module {
                         || self.is_in_bounds_const_global_ptr(*p, self.insts[i as usize].ty))
             }
             Op::Call(f, _) => {
-                if effects[*f as usize] != Effect::Pure {
+                if self.class_with(effects, i, no_resource_writes) != Effect::Pure {
                     return false;
                 }
                 if guaranteed {
@@ -2386,8 +2556,9 @@ impl Module {
         }
         let effects = self.effects();
         let mut tree = self.dominator_tree();
+        let no_resource_writes = !self.has_resource_writes(&effects, &tree.order);
         // Group all backedges `(latch -> header)` by header.
-        let mut latches_by_header: HashMap<usize, Vec<usize>> = HashMap::new();
+        let mut latches_by_header: HashMap<usize, Vec<usize>> = HashMap::default();
         for &b in &tree.order {
             for &s in successors(self.blocks[b].term).iter() {
                 if dominates(&tree.idom, s, b) {
@@ -2511,7 +2682,7 @@ impl Module {
                             guaranteed = false;
                         }
                         let dom_target = preheader.unwrap_or(entry_pred);
-                        if self.can_hoist(&effects, i, guaranteed)
+                        if self.can_hoist(&effects, i, guaranteed, no_resource_writes)
                             && self.operands_invariant(
                                 i,
                                 &loops[idx].in_loop,
@@ -6813,5 +6984,100 @@ mod tests {
         assert_eq!(k.m.float_k(V::Const(u32::MAX)), None);
         assert_eq!(k.m.float_k(V::Inst(u32::MAX)), None);
         assert_eq!(k.m.int_bits(Ty(u32::MAX)), None);
+    }
+
+    #[test]
+    fn slot_strides_and_readonly_srv_loads_cse_across_blocks() {
+        use super::super::super::shader::{SLOT_SAMPLED, SLOT_STRIDES, Shader};
+        let count_raw_loads = |m: &Module| -> usize {
+            m.blocks
+                .iter()
+                .flat_map(|b| &b.body)
+                .filter(|&&i| {
+                    matches!(m.insts[i as usize].op, Op::Call(f, _) if m.funcs[f as usize].name == "dx.op.rawBufferLoad.f32")
+                })
+                .count()
+        };
+
+        // 1. With a UAV store in between, SLOT_STRIDES rawBufferLoad STILL CSEs across blocks,
+        //    while an ordinary heap SRV rawBufferLoad stays separate (aliasing conservative).
+        let mut s = Shader::new(false);
+        let entry = s.entry;
+        let then = s.m.new_block();
+        let k0 = s.m.i32(0);
+        let k4 = s.m.i32(4);
+        let iu = s.m.undef(s.t.i32);
+        let m1 = s.m.i8(1);
+        let f0 = s.m.f32(0);
+        let strides_h = s.root_srv_handle(SLOT_STRIDES);
+        let heap_srv = s.heap_handle(entry, k0, false, false, (11, 0));
+        let uav_h = s.heap_handle(entry, k4, false, false, (11 | 0x1000, 0));
+
+        let st1 = s.op(entry, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[strides_h, k0, iu, m1, k4]);
+        let sr1 = s.op(entry, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[heap_srv, k0, iu, m1, k4]);
+        let v1 = s.m.extract(entry, st1, 0);
+        let v2 = s.m.extract(entry, sr1, 0);
+        s.op(entry, "rawBufferStore.f32", Attr::NoUnwind, s.t.void, 140, &[uav_h, k0, iu, v1, v2, f0, f0, m1, k4]);
+        s.m.terminate(entry, Term::Br(then));
+
+        let st2 = s.op(then, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[strides_h, k0, iu, m1, k4]);
+        let sr2 = s.op(then, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[heap_srv, k0, iu, m1, k4]);
+        let w1 = s.m.extract(then, st2, 0);
+        let w2 = s.m.extract(then, sr2, 0);
+        s.op(then, "rawBufferStore.f32", Attr::NoUnwind, s.t.void, 140, &[uav_h, k4, iu, w1, w2, f0, f0, m1, k4]);
+        s.m.terminate(then, Term::Ret);
+
+        assert_eq!(count_raw_loads(&s.m), 4);
+        s.m.optimise(DEAD | REUSE | LOADS);
+        // st2 collapsed into st1; sr1 and sr2 stayed separate because of rawBufferStore.
+        assert_eq!(count_raw_loads(&s.m), 3);
+
+        // 2. Without any resource writes (read-only shader), heap SRV rawBufferLoad CSEs across blocks.
+        let mut ro = Shader::new(false);
+        let e = ro.entry;
+        let b2 = ro.m.new_block();
+        let k0 = ro.m.i32(0);
+        let k4 = ro.m.i32(4);
+        let iu = ro.m.undef(ro.t.i32);
+        let m1 = ro.m.i8(1);
+        let srv = ro.heap_handle(e, k0, false, false, (11, 0));
+        let l1 = ro.op(e, "rawBufferLoad.f32", Attr::ReadOnly, ro.t.res_ret, 139, &[srv, k0, iu, m1, k4]);
+        let x1 = ro.m.extract(e, l1, 0);
+        ro.m.terminate(e, Term::Br(b2));
+        let l2 = ro.op(b2, "rawBufferLoad.f32", Attr::ReadOnly, ro.t.res_ret, 139, &[srv, k0, iu, m1, k4]);
+        let x2 = ro.m.extract(b2, l2, 0);
+        let sum = ro.m.bin(b2, Bin::Add, x1, x2);
+        ro.op(b2, "storeOutput.f32", Attr::NoUnwind, ro.t.void, 5, &[k0, k0, m1, sum]);
+        ro.m.terminate(b2, Term::Ret);
+
+        assert_eq!(count_raw_loads(&ro.m), 2);
+        ro.m.optimise(DEAD | REUSE | LOADS);
+        assert_eq!(count_raw_loads(&ro.m), 1);
+
+        // 3. With SLOT_SAMPLED telemetry atomic + waveIsFirstLane, heap SRV still CSEs.
+        let mut sm = Shader::new(false);
+        let e = sm.entry;
+        let b2 = sm.m.new_block();
+        let k0 = sm.m.i32(0);
+        let k2 = sm.m.i32(2);
+        let k4 = sm.m.i32(4);
+        let iu = sm.m.undef(sm.t.i32);
+        let m1 = sm.m.i8(1);
+        let srv = sm.heap_handle(e, k0, false, false, (11, 0));
+        let marks = sm.root_uav_handle(SLOT_SAMPLED);
+        let _first = sm.op(e, "waveIsFirstLane", Attr::NoUnwind, sm.t.i1, 110, &[]);
+        let l1 = sm.op(e, "rawBufferLoad.f32", Attr::ReadOnly, sm.t.res_ret, 139, &[srv, k0, iu, m1, k4]);
+        let x1 = sm.m.extract(e, l1, 0);
+        sm.op(e, "atomicBinOp.i32", Attr::NoUnwind, sm.t.i32, 78, &[marks, k2, k0, iu, iu, k4]);
+        sm.m.terminate(e, Term::Br(b2));
+        let l2 = sm.op(b2, "rawBufferLoad.f32", Attr::ReadOnly, sm.t.res_ret, 139, &[srv, k0, iu, m1, k4]);
+        let x2 = sm.m.extract(b2, l2, 0);
+        let sum = sm.m.bin(b2, Bin::Add, x1, x2);
+        sm.op(b2, "storeOutput.f32", Attr::NoUnwind, sm.t.void, 5, &[k0, k0, m1, sum]);
+        sm.m.terminate(b2, Term::Ret);
+
+        assert_eq!(count_raw_loads(&sm.m), 2);
+        sm.m.optimise(DEAD | REUSE | LOADS);
+        assert_eq!(count_raw_loads(&sm.m), 1);
     }
 }
