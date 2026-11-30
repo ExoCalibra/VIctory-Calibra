@@ -72,10 +72,6 @@ pub struct Asked {
     pub reactive: bool,
     /// `VICTORY_STREAMLINE_LOG=<folder>`: Streamline's own log there, verbose.
     pub log_dir: Option<PathBuf>,
-    /// `VICTORY_FRAMEGEN_HUDLESS=0`: with frame generation, no colour
-    /// without the interface is copied or tagged where the title draws its
-    /// interface into the frame (Series X).
-    pub hudless: bool,
     /// `VICTORY_STREAMLINE_PRESENT=1`: with DLSS and no frame generation,
     /// our swap chain is Streamline's proxy of it, so that Streamline sees
     /// the presents (its bookkeeping per frame).
@@ -122,7 +118,6 @@ impl Asked {
             mvec: plan::pair(var("VICTORY_DLSS_MV").as_deref()),
             reactive: var("VICTORY_DLSS_REACTIVE").is_none_or(|v| v.trim() != "0"),
             log_dir: var("VICTORY_STREAMLINE_LOG").filter(|v| !v.trim().is_empty() && v.trim() != "0").map(PathBuf::from),
-            hudless: var("VICTORY_FRAMEGEN_HUDLESS").is_none_or(|v| v.trim() != "0"),
             present_hook: on("VICTORY_STREAMLINE_PRESENT"),
             fsr_framegen,
             fidelityfx_dir: fsr::dir_from_env(),
@@ -1097,7 +1092,7 @@ pub(crate) fn swap_chain_factory(factory: &IDXGIFactory2) -> Option<(IDXGIFactor
 /// frame generation stays off).
 pub(crate) fn swap_chain_made(proxied: bool, error: Option<&windows::core::Error>) {
     SWAP_CHAIN_PROXIED.store(proxied, Release);
-    HUDLESS_WANTED.store(proxied && FG_READY.load(Acquire) && PLAN.get().is_some_and(|p| p.asked.hudless), Release);
+    HUDLESS_WANTED.store(proxied && FG_READY.load(Acquire) && hudless_asked(), Release);
     if proxied {
         tracing::info!("Streamline: our swap chain is Streamline's proxy; DLSS Frame Generation can run on its presents");
     } else {
@@ -1926,8 +1921,19 @@ pub fn upscaler_destroyed(context: usize) {
 /// (DexNom's) names the same draw.
 const INTERFACE_COMPOSITE: [&str; 2] = ["0602c2384acbb3b2", "a78d088fa55aa495"];
 
+/// Whether draws are looked at for the colour without the interface (`PR #4282`):
+/// off on Series S by default because the title presents its interface as a
+/// separate plane (`planes.base` is already HUD-less).
+fn hudless_asked() -> bool {
+    match std::env::var("VICTORY_FRAMEGEN_HUDLESS").ok().as_deref().map(str::trim) {
+        Some("0") => false,
+        Some("1") => true,
+        _ => crate::console::current() == crate::console::Console::SeriesX,
+    }
+}
+
 /// Whether draws are looked at for the colour without the interface: frame
-/// generation runs on our swap chain and `VICTORY_FRAMEGEN_HUDLESS` is not 0.
+/// generation runs on our swap chain and [`hudless_asked`] allows it.
 #[inline]
 pub(crate) fn hudless_wanted() -> bool {
     HUDLESS_WANTED.load(Relaxed)

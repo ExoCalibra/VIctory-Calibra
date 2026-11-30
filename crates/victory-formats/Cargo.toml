@@ -3,7 +3,8 @@ name = "victory-formats"
 description = "Platform-level data formats: texture layouts, compressed textures, audio codecs."
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+# AVX-512 intrinsics (the BCPack decoder's vector rounds) are stable from 1.89.
+rust-version = "1.89"
 license.workspace = true
 publish.workspace = true
 

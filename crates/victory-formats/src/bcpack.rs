@@ -17,6 +17,9 @@ use std::fmt;
 #[path = "bcpack_bc2_tables.rs"]
 mod bc2_tables;
 
+#[cfg(target_arch = "x86_64")]
+mod wide;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Error(pub &'static str);
 
@@ -770,6 +773,34 @@ fn lanes_strip<const LANES: usize, const PER: usize, const STRIDE: usize>(
             rounds = rounds.min(lane.left as usize).min(lane.remaining);
         }
         rounds = rounds.saturating_sub(1);
+        #[cfg(target_arch = "x86_64")]
+        if rounds >= 4
+            && src.len() - *src_pos >= ROUND_BYTES
+            && wide::available()
+            && !scalar_only()
+            && lanes.iter().all(|l| l.remaining <= u32::MAX as usize)
+        {
+            // SAFETY: `wide::available()` checked AVX-512 F/BW/VL/VBMI2/BMI2/POPCNT,
+            // every lane is in phase 3 with `left > rounds` and `remaining > rounds`.
+            if unsafe {
+                wide::payload_rounds::<LANES, PER, STRIDE>(
+                    t,
+                    lanes,
+                    src,
+                    src_pos,
+                    records,
+                    symbols,
+                    final_strip,
+                    &mut pos,
+                    &mut slots,
+                    &mut idle,
+                    rounds,
+                )?
+            } {
+                return Ok(());
+            }
+            rounds = 0;
+        }
         while rounds > 0 && src.len() - *src_pos >= ROUND_BYTES {
             let mut taken = 0;
             let mut progress = false;
@@ -881,6 +912,29 @@ fn lanes_strip<const LANES: usize, const PER: usize, const STRIDE: usize>(
             return Err(Error("the stream ends early or is corrupt"));
         }
     }
+}
+
+#[cfg(test)]
+fn scalar_only() -> bool {
+    SCALAR_ONLY.get()
+}
+
+#[cfg(not(test))]
+fn scalar_only() -> bool {
+    false
+}
+
+#[cfg(test)]
+thread_local! {
+    static SCALAR_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn with_scalar_rounds<T>(f: impl FnOnce() -> T) -> T {
+    SCALAR_ONLY.set(true);
+    let result = f();
+    SCALAR_ONLY.set(false);
+    result
 }
 
 // Block reconstruction helpers.
@@ -3849,5 +3903,88 @@ mod tests {
             t.bc7[0].1.ix[0],
             [2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         );
+    }
+
+    /// AVX-512 payload rounds decode bit-identically to the scalar loop across
+    /// all formats, multi-fragment strip boundaries, skewed models, and noise.
+    #[test]
+    fn the_vector_rounds_decode_what_the_scalar_ones_do() {
+        #[cfg(target_arch = "x86_64")]
+        if !wide::available() {
+            eprintln!("no AVX-512 here: both runs take the scalar rounds");
+        }
+        let builtin = Tables::builtin().unwrap();
+        let builtin_ref = ref_oracle::RefTables::builtin().unwrap();
+        let synth = Tables::parse(&tables()).unwrap();
+        let mut skewed_raw = tables();
+        for m in 0..MODELS {
+            let used = m / 16 + 2;
+            let rest = (1u32 << 16) - 2 - (2..used).map(|b| 1u32 << (b - 1)).sum::<u32>();
+            for b in 0..used {
+                let f = match b {
+                    0 => 2,
+                    1 => rest,
+                    _ => 1,
+                };
+                skewed_raw[(m * BUCKETS + b) * 2..][..2].copy_from_slice(&(f as u16).to_le_bytes());
+            }
+        }
+        let skewed = Tables::parse(&skewed_raw).unwrap();
+        let skewed_ref = ref_oracle::RefTables::parse(&skewed_raw).unwrap();
+        let both = |bc: u8, src: &[u8], blocks: usize, t: &Tables| {
+            let bytes = blocks * if matches!(bc, 1 | 4) { 8 } else { 16 };
+            let (mut wide_out, mut scalar_out) = (vec![0u8; bytes], vec![0u8; bytes]);
+            let wide_res = decode(bc, src, &mut wide_out, t);
+            let scalar_res = with_scalar_rounds(|| decode(bc, src, &mut scalar_out, t));
+            assert_eq!(
+                (&wide_res, &wide_out),
+                (&scalar_res, &scalar_out),
+                "BC{bc}, {blocks} blocks, {} bytes",
+                src.len()
+            );
+            (wide_res, wide_out)
+        };
+        for (bc, widths, per) in [
+            (1u8, &BC1_WIDTHS[..], 1usize),
+            (3, &BC3_WIDTHS[..], 2),
+            (4, &BC4_WIDTHS[..], 1),
+            (5, &BC5_WIDTHS[..], 2),
+            (6, &BC6_WIDTHS[..], 2),
+            (7, &BC7_WIDTHS[..], 2),
+        ] {
+            for blocks in [1usize, 255, 257, 600] {
+                let recs = valid_records_for(bc, &builtin, blocks, 0x517cc1b727220a95 ^ u64::from(bc));
+                let src = stream_multi_fragment(&builtin_ref, widths, per, &recs, 137);
+                let (res, _) = both(bc, &src, blocks, &builtin);
+                assert!(res.is_ok(), "BC{bc} {blocks} blocks failed: {res:?}");
+                if src.len() > 16 {
+                    let _ = both(bc, &src[..src.len() - 7], blocks, &builtin);
+                }
+            }
+        }
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        for round in 0..120 {
+            let src: Vec<u8> = (0..(round * 29) % 2500)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    seed as u8
+                })
+                .collect();
+            let blocks = 1 + round % 60;
+            for bc in [1u8, 3, 4, 5, 6, 7] {
+                for t in [&builtin, &synth] {
+                    let _ = both(bc, &src, blocks, t);
+                }
+                let (res, got) = both(bc, &src, blocks, &skewed);
+                let mut want = vec![0u8; got.len()];
+                let want_res = ref_oracle::decode(bc, &src, &mut want, &skewed_ref);
+                assert_eq!(res, want_res, "skewed noise round {round} BC{bc}");
+                if res.is_ok() {
+                    assert_eq!(got, want, "skewed noise round {round} BC{bc}");
+                }
+            }
+        }
     }
 }

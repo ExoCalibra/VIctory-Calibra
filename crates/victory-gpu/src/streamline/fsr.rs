@@ -474,9 +474,8 @@ pub(crate) fn swap_chain(
     *live() = Some(Live { swap_chain_context: context, swap_chain: swap_chain.as_raw(), framegen: None, frame_id: 0, refused: None });
     SWAP_CHAIN.store(true, Release);
     // The colour without the interface is copied in front of the title's interface composite, as for DLSS
-    // Frame Generation (`VICTORY_FRAMEGEN_HUDLESS=0`: not).
-    let hudless = std::env::var("VICTORY_FRAMEGEN_HUDLESS").map_or(true, |v| v.trim() != "0");
-    super::HUDLESS_WANTED.store(hudless, Release);
+    // Frame Generation; on Series S the title's own second plane is that colour and nothing is copied.
+    super::HUDLESS_WANTED.store(super::hudless_asked(), Release);
     tracing::info!(
         width = desc.Width,
         height = desc.Height,

@@ -127,11 +127,26 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_LEAVE_OUT", "02384a60fda6f2d0,731a39171b568298"),
     // Pipelines the title makes are written down, for `victory warm`
     ("VICTORY_PIPELINE_BOOK", "1"),
-    // Memory stack (skornuta): texture slots left unused are given back, old command allocators
-    // are taken anew, small buffers share card memory (off since .8; on again 2026-11-28)
+    ("VICTORY_PIPELINE_NOW_FIRST", "1"),
+    ("VICTORY_PIPELINE_WAIT_ONCE_MS", "50"),
+    // Memory stack (skornuta): texture slots left unused are given back off-thread, old command allocators
+    // are taken anew, small buffers share card memory
     ("VICTORY_SLOT_EVICT", "1"),
+    ("VICTORY_SLOT_EVICT_ASIDE", "1"),
     ("VICTORY_ALLOCATOR_TRIM", "1"),
     ("VICTORY_BUDGET_PACK", "1"),
+    // Driving CPU/submit & VRAM pacing stack
+    ("VICTORY_TABLE_SAME", "1"),
+    ("VICTORY_QUIET_WAITS", "1"),
+    ("VICTORY_WAIT_SHARE", "1"),
+    ("VICTORY_UAV_FOLD", "1"),
+    ("VICTORY_LAZY_COMPARE_MB", "64"),
+    ("VICTORY_LAZY_NARROW", "1"),
+    ("VICTORY_MAP_ONCE", "1"),
+    ("VICTORY_DEFER_LIST_RECYCLE", "1"),
+    ("VICTORY_TEXTURE_SOFT_MB", "4096"),
+    ("VICTORY_TEXTURE_KEEP_FREE_MB", "512"),
+    ("VICTORY_SWEEP_PRESSED_MS", "3000"),
 ];
 
 /// Path settings a start keeps from its surroundings; every other

@@ -85,6 +85,11 @@ $settings = @{
     VICTORY_THIN = '1'; VICTORY_JOIN_PARTS = '8'; VICTORY_JOIN_LISTS = '96'
     VICTORY_RELAY = '2'; VICTORY_RELAY_COPY = '1'; VICTORY_WIDE_BACK = '1'
     VICTORY_CARD_REHASH_RUNS = '1'; VICTORY_JOIN_COPIES = '1'; VICTORY_CARD_STEPS = '2'
+    # Driving CPU/submit stack: skip identical tables, quiet/shared waits, UAV barrier folding,
+    # lazy compare & narrow card_steps for large heaps, single-lock MAP_ONCE, deferred list recycle
+    VICTORY_TABLE_SAME = '1'; VICTORY_QUIET_WAITS = '1'; VICTORY_WAIT_SHARE = '1'; VICTORY_UAV_FOLD = '1'
+    VICTORY_LAZY_COMPARE_MB = '64'; VICTORY_LAZY_NARROW = '1'
+    VICTORY_MAP_ONCE = '1'; VICTORY_DEFER_LIST_RECYCLE = '1'
     # Not VICTORY_CARD_AWAKE (a compute job kept running between submissions): slower in the game, 17.4 fps against
     # 19.0 on an RTX 4070 Ti SUPER, and it held a menu back (#771). -More @{VICTORY_CARD_AWAKE='1'} turns it on.
     VICTORY_CARD_WINDOWS_MB = '768'; VICTORY_CARD_BUFFERS_MIN_KB = '64'; VICTORY_RESIDENCY_HIGH = '1'
@@ -102,7 +107,8 @@ $settings = @{
     VICTORY_ALIAS_TARGETS = '0'
     VICTORY_TEXTURE_POOL = '1'; VICTORY_RIPE_BLOCKS = '0'; VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_TEXTURE_CATCHUP = '0'
     VICTORY_TEXTURE_STAGE_MS = '12'; VICTORY_LEVELS_ON_DEMAND = '0'; VICTORY_TEXTURE_ROOM_PERCENT = '76'
-    VICTORY_PRELUDE_UPLOADS = '1'; VICTORY_SHOW_NEW_LATER = '1'; VICTORY_POOL_SMALL = '1'; VICTORY_TABLED_REREAD = '1'
+    VICTORY_TEXTURE_SOFT_MB = '4096'; VICTORY_TEXTURE_KEEP_FREE_MB = '512'; VICTORY_SWEEP_PRESSED_MS = '3000'
+    VICTORY_PRELUDE_UPLOADS = '1'; VICTORY_SHOW_NEW_LATER = '1'; VICTORY_POOL_SMALL = '0'; VICTORY_TABLED_REREAD = '1'
     VICTORY_QUEUE_HOST_TEXTURES = '0'
     # Descriptor heaps' records (8-page batches = -5 ms vs SYNC_FINE=1; 393K dynamic slots stops area-streaming draw drops)
     VICTORY_HEAP_SYNC_FIRST = '1'; VICTORY_SYNC_IN_PLACE = '1'; VICTORY_SPANS_QUICK = '1'; VICTORY_SYNC_FINE = '0'
@@ -121,12 +127,13 @@ $settings = @{
     VICTORY_LEAVE_OUT = '02384a60fda6f2d0,731a39171b568298'
     # Pipelines the title makes are written down; waited-on pipelines jump to the front;
     # cap live-gameplay workers to 6 on 8C/16T so thin-list & submit threads are not starved
-    # (12 during offline -Preload), and cap non-screen cold draw waits to 500 ms once per run.
+    # (12 during offline -Preload), and cap non-screen cold draw waits to 50 ms so new
+    # driving shaders never freeze a frame for half a second.
     VICTORY_PIPELINE_BOOK = '1'; VICTORY_PIPELINE_NOW_FIRST = '1'
     VICTORY_PIPELINE_WORKERS = if ($preload) { '12' } else { '6' }
-    VICTORY_PIPELINE_WAIT_ONCE_MS = '500'
-    # Memory stack (skornuta): unused texture slots given back, old allocators taken anew, small buffers packed
-    VICTORY_SLOT_EVICT = '1'
+    VICTORY_PIPELINE_WAIT_ONCE_MS = '50'
+    # Memory stack (skornuta): unused texture slots given back off-thread, old allocators taken anew, small buffers packed
+    VICTORY_SLOT_EVICT = '1'; VICTORY_SLOT_EVICT_ASIDE = '1'
     VICTORY_ALLOCATOR_TRIM = '1'
     VICTORY_BUDGET_PACK = '1'
 }
