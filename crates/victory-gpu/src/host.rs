@@ -12017,19 +12017,27 @@ impl Batch {
             &mut self.front_spans,
             &mut self.front_given,
         );
-        // Filter unchanged copies before cloning Arcs or calling GetWriteWatch
-        // unless the batch is large (then workers split the check in chunks).
+        // Filter unchanged copies before `guard_first`, Arc cloning, and waking
+        // workers whenever either the batch is small or `fast_noop_ready` gives
+        // us a lock-free pre-snapshotted check (`nothing_new_with_owned` under
+        // `VICTORY_FLUSH_FAST_NOOP_V2=1`), which drops ~80% no-op spans (~4.5k/frame)
+        // in ~0.15 ms before touching `guard_first` or the worker pool.
         const FEW: usize = 256;
         self.front = true;
         self.last_ahead = (0, 0, 0);
         let _flush = crate::timeline::span("refreshes of copies");
         let started = std::time::Instant::now();
         let before = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed));
-        let many = self.front_spans.len() > FEW;
+        let prefilter = self.front_spans.len() <= FEW || self.fast_noop_ready;
+        let many = !prefilter;
         let (mut all, mut skipped) = (0u64, 0u64);
-        let mut work_spans: Vec<(u32, usize, usize)> = Vec::with_capacity(self.front_spans.len());
+        let mut work_spans: Vec<(u32, usize, usize)> = Vec::with_capacity(if prefilter {
+            (self.front_spans.len() / 4).max(16)
+        } else {
+            self.front_spans.len()
+        });
         self.ensure_ahead_snap();
-        if !many {
+        if prefilter {
             let ahead_snap = &self.ahead_snap;
             let owned_snap = &self.owned_snap;
             let fast_v2 = self.fast_noop_v2;

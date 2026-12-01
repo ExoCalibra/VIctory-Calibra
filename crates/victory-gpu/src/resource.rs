@@ -1472,6 +1472,9 @@ pub(crate) struct HostTexture {
     /// tracks its physical `(section, page_ranges)` so barriers only retire
     /// genuinely overlapping aliases and keep textures in `COMMON` between lists.
     pub(crate) alias_extent: Option<crate::alias_rt::AliasExtent>,
+    /// Texture pool block index (`crate::pool::texture_with_block`), if placed
+    /// in a 64 MiB texture pool block (used by `VICTORY_POOL_MOVE=1` compaction).
+    pub(crate) pool_block: Option<usize>,
 }
 
 /// What a host copy was filled with last: the first level of it, the full
@@ -2033,7 +2036,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 && (!crate::texture::committed(r.data().cast_const(), bytes as usize)
                     || crate::descriptor::host::next_start(start, start.saturating_add(bytes)).is_some()
                     || crate::descriptor::host::first_viewed(start).is_some_and(|first| first > 0));
-            let reserved = if partly { host_texture_as(&r.desc, r.host.state, clear, true, None).map(|(t, _)| t) } else { None };
+            let reserved = if partly { host_texture_as(&r.desc, r.host.state, clear, true, None).map(|(t, _, _)| t) } else { None };
             let cut = reserved
                 .as_ref()
                 .zip(crate::host::host())
@@ -2057,11 +2060,11 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             }
         }
         let alias = (!fills(&r.desc)).then(|| (r.data() as usize, footprint(&r.desc).map_or(0, |f| f.size)));
-        let (texture, alias_extent) = match texture {
-            Some(texture) => (Some(texture), None),
+        let (texture, alias_extent, pool_block) = match texture {
+            Some(texture) => (Some(texture), None, None),
             None => match host_texture_as(&r.desc.levels_from(base), r.host.state, clear, false, alias) {
-                Some((t, extent)) => (Some(t), extent),
-                None => (None, None),
+                Some((t, extent, block)) => (Some(t), extent, block),
+                None => (None, None, None),
             },
         };
         let Some(texture) = texture else {
@@ -2074,7 +2077,11 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             Some(tiled) => HostTexture::new_tiled(texture, state, tiled),
             None => match alias_extent {
                 Some(extent) => HostTexture::new_aliased_rt(texture, extent),
-                None => HostTexture::new(texture, state),
+                None => {
+                    let mut h = HostTexture::new(texture, state);
+                    h.pool_block = pool_block;
+                    h
+                }
             },
         };
         host.base = base;
@@ -3427,6 +3434,12 @@ pub(crate) fn let_go_idle() {
             tracing::info!(dead_rts, freed_mb = dead_bytes >> 20, "reclaimed unmapped idle render targets");
         }
     }
+    if pool_move_on() {
+        let draining = crate::pool::pick_draining_blocks(2);
+        if !draining.is_empty() {
+            move_out(&draining, &all);
+        }
+    }
     // The table of textures is let go first: `slot_evict` takes it itself,
     // and a lock taken twice by one thread waits for ever (upstream's patch
     // 07: the hang of every run with `VICTORY_SLOT_EVICT=1` as soon as the
@@ -4251,6 +4264,7 @@ impl HostTexture {
             ahead: crate::texture::ahead::fresh(),
             flags,
             alias_extent: None,
+            pool_block: None,
         }
     }
 
@@ -4277,6 +4291,7 @@ impl HostTexture {
             ahead: crate::texture::ahead::fresh(),
             flags,
             alias_extent: Some(extent),
+            pool_block: None,
         }
     }
 
@@ -4303,7 +4318,97 @@ impl HostTexture {
             ahead: crate::texture::ahead::fresh(),
             flags,
             alias_extent: None,
+            pool_block: None,
         }
+    }
+}
+
+/// Active texture pool block compaction (`VICTORY_POOL_MOVE=1`, off by default;
+/// `VICTORY_POOL_MOVE_MB`, default 128 MiB/s), adapted from VIctory-xmem PR #31.
+/// Once per second, detaches active placed textures inside sparse draining pool
+/// blocks so the texture pass re-uploads them into tight blocks while slots keep
+/// showing the old copy until replacement completes (`grown`), allowing fragmented
+/// 64 MiB blocks to empty and return VRAM to Windows.
+#[cfg(windows)]
+fn pool_move_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_MOVE").is_some_and(|v| v == "1"))
+}
+
+#[cfg(windows)]
+fn pool_move_bytes() -> u64 {
+    static MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MB.get_or_init(|| {
+        std::env::var("VICTORY_POOL_MOVE_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(128)
+            .clamp(8, 4096)
+    }) << 20
+}
+
+#[cfg(windows)]
+pub(crate) static MOVED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+#[cfg(windows)]
+fn move_out(draining: &[usize], all: &std::collections::BTreeSet<usize>) {
+    use std::sync::atomic::Ordering::Relaxed;
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    if now < NEXT.load(Relaxed) {
+        return;
+    }
+    NEXT.store(now + 1000, Relaxed);
+    let budget = pool_move_bytes();
+    let (mut bytes, mut n) = (0u64, 0u64);
+    let mut starts = Vec::new();
+    for &at in all.iter() {
+        if bytes >= budget {
+            break;
+        }
+        // SAFETY: caller holds the global texture table lock `all`.
+        let r = unsafe { &*(at as *const Resource) };
+        if !fills(&r.desc) || !r.host.placed.load(Relaxed) || crate::texture::host_wrote(at) {
+            continue;
+        }
+        let Ok(mut made) = r.host.made.try_lock() else {
+            continue;
+        };
+        let inside = made.as_ref().is_some_and(|(host, twin)| {
+            twin.is_none() && host.pool_block.is_some_and(|b| draining.contains(&b))
+        });
+        if !inside {
+            continue;
+        }
+        crate::texture::unstage(at as This);
+        r.host.grown.store(true, Relaxed);
+        if let Some(old) = made.take() {
+            bytes += old.0.bytes;
+            REPLACED
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((crate::host::moment(), old));
+        }
+        n += 1;
+        starts.push(r.data() as u64);
+    }
+    if n == 0 {
+        return;
+    }
+    MOVED[0].fetch_add(n, Relaxed);
+    MOVED[1].fetch_add(bytes, Relaxed);
+    let passes = MOVED[2].fetch_add(1, Relaxed) + 1;
+    crate::descriptor::host::moved(starts);
+    if passes == 1 || passes.is_multiple_of(10) {
+        tracing::info!(
+            frame = crate::frame::current(),
+            moved = n,
+            mb = bytes >> 20,
+            blocks = draining.len(),
+            total = MOVED[0].load(Relaxed),
+            total_mb = MOVED[1].load(Relaxed) >> 20,
+            "texture pool: active textures compacted out of sparse blocks (VICTORY_POOL_MOVE=1)"
+        );
     }
 }
 
@@ -4393,7 +4498,7 @@ fn host_texture(
     state: u32,
     clear: *const c_void,
 ) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
-    host_texture_as(desc, state, clear, false, None).map(|(t, _)| t)
+    host_texture_as(desc, state, clear, false, None).map(|(t, _, _)| t)
 }
 
 /// [`host_texture`]; `reserved`: without memory of its own, to be given
@@ -4405,7 +4510,11 @@ fn host_texture_as(
     clear: *const c_void,
     reserved: bool,
     alias: Option<(usize, u64)>,
-) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Option<crate::alias_rt::AliasExtent>)> {
+) -> Option<(
+    windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    Option<crate::alias_rt::AliasExtent>,
+    Option<usize>,
+)> {
     use windows::Win32::Graphics::Direct3D12::*;
     const PC_FLAGS: u32 = 0xf; // render target, depth, UAV, no shader access
     if desc.dimension == BUFFER {
@@ -4467,8 +4576,8 @@ fn host_texture_as(
         && clear_value.is_none()
         && texture_layout(desc).is_some_and(|t| !t.planes[0].layout.desc.swizzle.xor())
         // SAFETY: the description has the host layout, as below.
-        && let Some(t) = unsafe {
-            crate::pool::texture(
+        && let Some((t, block)) = unsafe {
+            crate::pool::texture_with_block(
                 &host.device,
                 (&raw const d).cast(),
                 D3D12_RESOURCE_STATES(crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32),
@@ -4478,7 +4587,7 @@ fn host_texture_as(
         crate::host::name(&t, || {
             format!("texture {}x{} f{} flags {:#x} (in a block)", d.width, d.height, d.format, d.flags)
         });
-        return Some((t, None));
+        return Some((t, None, Some(block)));
     }
     // Physical-page transient RT/DS/UAV aliasing (`crate::alias_rt`): mirror
     // the title's XMemMapPhysicalPages aliasing onto shared Tier-2 heap tiles.
@@ -4495,7 +4604,7 @@ fn host_texture_as(
             crate::host::name(&t, || {
                 format!("aliased RT {}x{} f{} flags {:#x}", d.width, d.height, d.format, d.flags)
             });
-            return Some((t, Some(extent)));
+            return Some((t, Some(extent), None));
         }
     }
     let mut texture: Option<ID3D12Resource> = None;
@@ -4551,7 +4660,7 @@ fn host_texture_as(
             crate::host::hot(&host.device, t);
         }
     }
-    texture.map(|t| (t, None))
+    texture.map(|t| (t, None, None))
 }
 
 /// The host copy of title texture `this` if it is made and was made

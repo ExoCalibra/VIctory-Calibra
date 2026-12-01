@@ -1433,6 +1433,9 @@ struct Views {
     /// with the generation each was made at: past [`ownerless_cap`] the
     /// oldest is freed, so they cannot grow for the whole run.
     ownerless: std::collections::VecDeque<(u32, u32)>,
+    /// True for the global [`VIEWS`] table (publishes generations into
+    /// [`GENERATIONS_SEEN`]); false for isolated unit-test tables.
+    publish: bool,
 }
 
 /// Append-only table of placed-view shapes, kept under its own `RwLock` so
@@ -1461,6 +1464,7 @@ fn views_lock() -> &'static std::sync::RwLock<Views> {
             by_resource: FastMap::default(),
             free: Vec::new(),
             ownerless: std::collections::VecDeque::new(),
+            publish: true,
         })
     })
 }
@@ -1617,6 +1621,10 @@ fn placed_words(shape: u32, address: u64) -> [u32; 2] {
     kind_words(PLACED, u64::from(shape) << PLACED_ADDRESS_BITS | address)
 }
 
+/// Number of append-only placed-view shapes published in [`ViewShapes`], for
+/// lock-free [`record_live`] checks.
+static SHAPE_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 impl ViewShapes {
     /// The number of `shape`, a new one if it is not there yet; `None` when
     /// the shapes are full (the view is then a table entry).
@@ -1632,6 +1640,7 @@ impl ViewShapes {
         let at = self.shapes.len() as u32;
         self.shapes.push(shape);
         self.shape_index.insert(shape, at);
+        SHAPE_COUNT.store(self.shapes.len(), std::sync::atomic::Ordering::Release);
         Some(at)
     }
 
@@ -1749,6 +1758,9 @@ impl Views {
         }
         self.index.remove(&view);
         self.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
+        if self.publish {
+            publish_generation(i, 0);
+        }
         self.free.push(i);
     }
 
@@ -1770,6 +1782,9 @@ impl Views {
                     self.by_resource.entry(r).or_default().push(i);
                 }
                 self.index.insert(view, i);
+                if self.publish {
+                    publish_generation(i, self.list[i as usize].1);
+                }
                 i
             }
         };
@@ -2293,10 +2308,104 @@ pub(crate) fn forget(resource: usize) {
         views.index.remove(&view);
         // (Below the bits that say a record is no table entry.)
         views.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
+        // Kept views of it stop being taken ([`view_at`]); the entry is
+        // published again when it holds a view once more.
+        publish_generation(i, 0);
         // The view's other resource (a counter) keeps a stale entry, which
         // `forget` of that resource skips.
         views.free.push(i);
     }
+}
+
+/// Entries of [`Views`] whose generation [`view_at`] can read without the
+/// lock: chunks of [`GENERATION_CHUNK`], made when first needed (under the
+/// write lock) and never freed. 0: the entry holds no view (released) or
+/// was never published.
+static GENERATIONS_SEEN: [std::sync::atomic::AtomicPtr<std::sync::atomic::AtomicU32>; GENERATION_CHUNKS] =
+    [const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; GENERATION_CHUNKS];
+const GENERATION_CHUNK: usize = 4096;
+const GENERATION_CHUNKS: usize = 4096;
+
+/// Whether the record of `i` and `generation` still names a live view,
+/// without acquiring [`VIEWS`] or constructing the `View`.
+pub(crate) fn record_live(i: u32, generation: u32) -> bool {
+    match generation >> KIND_SHIFT {
+        0 => generation_of(i) == Some(generation),
+        CONSTANT => true,
+        PLACED => ((payload(i, generation) >> PLACED_ADDRESS_BITS) as usize)
+            < SHAPE_COUNT.load(std::sync::atomic::Ordering::Acquire),
+        _ => false,
+    }
+}
+
+#[inline]
+fn generation_of(i: u32) -> Option<u32> {
+    use std::sync::atomic::Ordering::Acquire;
+    let chunk = GENERATIONS_SEEN.get(i as usize / GENERATION_CHUNK)?.load(Acquire);
+    // SAFETY: a published chunk of GENERATION_CHUNK cells, never freed.
+    (!chunk.is_null()).then(|| unsafe { &*chunk.add(i as usize % GENERATION_CHUNK) }.load(Acquire))
+}
+
+/// Entry `i` now holds its view at `generation` (0: none). Only under
+/// [`VIEWS`]'s write lock, which also keeps chunks from being made twice.
+fn publish_generation(i: u32, generation: u32) {
+    use std::sync::atomic::Ordering::{Acquire, Release};
+    let Some(slot) = GENERATIONS_SEEN.get(i as usize / GENERATION_CHUNK) else {
+        return;
+    };
+    let mut chunk = slot.load(Acquire);
+    if chunk.is_null() {
+        if generation == 0 {
+            return;
+        }
+        let cells: Box<[std::sync::atomic::AtomicU32]> =
+            (0..GENERATION_CHUNK).map(|_| std::sync::atomic::AtomicU32::new(0)).collect();
+        chunk = Box::leak(cells).as_mut_ptr();
+        slot.store(chunk, Release);
+    }
+    // SAFETY: as in `generation_of`.
+    unsafe { &*chunk.add(i as usize % GENERATION_CHUNK) }.store(generation, Release);
+}
+
+/// Views a thread looked up, by record words, a slot for each hash of them.
+const KEPT_VIEWS: usize = 4096;
+
+thread_local! {
+    static KEPT_VIEW_SLOTS: std::cell::RefCell<Vec<Option<(u64, View)>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[inline]
+fn kept_view_slot(key: u64) -> usize {
+    (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 40) as usize & (KEPT_VIEWS - 1)
+}
+
+/// The view this thread kept under `key`, if `current` says its entry still
+/// has the record's generation. Checks the thread-local slot first so cache
+/// misses avoid cross-cacheline atomic loads in `generation_of`.
+fn kept_view(key: u64, current: impl FnOnce() -> bool) -> Option<View> {
+    KEPT_VIEW_SLOTS
+        .try_with(|kept| {
+            let kept = kept.try_borrow().ok()?;
+            let entry = kept.get(kept_view_slot(key))?;
+            match entry {
+                Some((k, view)) if *k == key && current() => Some(view.clone()),
+                _ => None,
+            }
+        })
+        .ok()
+        .flatten()
+}
+
+fn keep_view(key: u64, view: &View) {
+    let _ = KEPT_VIEW_SLOTS.try_with(|kept| {
+        if let Ok(mut kept) = kept.try_borrow_mut() {
+            if kept.is_empty() {
+                kept.resize(KEPT_VIEWS, None);
+            }
+            kept[kept_view_slot(key)] = Some((key, view.clone()));
+        }
+    });
 }
 
 /// The view the record words `i` and `generation` name: the one they hold
@@ -2304,9 +2413,17 @@ pub(crate) fn forget(resource: usize) {
 fn view_at(i: u32, generation: u32) -> Option<View> {
     match generation >> KIND_SHIFT {
         0 => {
-            let views = views_read();
-            let (view, current) = views.list.get(i as usize)?;
-            (*current == generation).then(|| view.clone())
+            let key = u64::from(i) << 32 | u64::from(generation);
+            if let Some(view) = kept_view(key, || generation_of(i) == Some(generation)) {
+                return Some(view);
+            }
+            let view = {
+                let views = views_read();
+                let (view, current) = views.list.get(i as usize)?;
+                (*current == generation).then(|| view.clone())?
+            };
+            keep_view(key, &view);
+            Some(view)
         }
         CONSTANT => Some(constant_of(i, generation)),
         PLACED if shape_cache() => {
@@ -3188,6 +3305,7 @@ mod tests {
             by_resource: FastMap::default(),
             free: Vec::new(),
             ownerless: std::collections::VecDeque::new(),
+            publish: false,
         };
         let placed = |n: u32| View::Placed(false, [n; 14], [n; 16]);
         let named = |views: &Views, words: [u32; 2], view: &View| {
@@ -3462,5 +3580,21 @@ mod audit_regressions {
         assert_eq!(&dst_buf[96..128], &[3u8; 32]);
         assert_eq!(&dst_buf[128..160], &[4u8; 32]);
         assert_eq!(*heap.pending.lock().unwrap(), vec![0, 2, 3, 4]);
+    }
+
+    #[test]
+    fn kept_views_die_with_their_entry() {
+        let mut slot = [0u32; 8];
+        let handle = slot.as_mut_ptr() as u64;
+        let resource = 0xfeed_f00d_0001usize;
+        create_srv(std::ptr::null(), resource as This, std::ptr::null(), handle);
+        let words = record_at(handle).expect("recorded");
+        assert!(record_live(words[1], words[2]));
+        assert_eq!(view(handle), Some(View::Shader(resource, None)));
+        // Second lookup hits thread-local KEPT_VIEW_SLOTS.
+        assert_eq!(view(handle), Some(View::Shader(resource, None)));
+        forget(resource);
+        assert!(!record_live(words[1], words[2]));
+        assert_eq!(view(handle), None, "forgetting resource invalidates TLS view cache");
     }
 }

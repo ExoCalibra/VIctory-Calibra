@@ -122,6 +122,11 @@ struct List {
     uploads: std::sync::Mutex<Vec<Upload>>,
     #[cfg(windows)]
     host: Option<crate::host::HostList>,
+    /// Opt-in (`VICTORY_BORROW_RECORDING=1`): detach takes `host` without
+    /// replacing it immediately, and `reset` borrows from the idle pool only
+    /// when a new recording actually starts.
+    #[cfg(windows)]
+    borrow_recording: bool,
     #[cfg(windows)]
     state: std::sync::Mutex<crate::draw::State>,
     /// The parts of the recording before `host`, in order, each closed: the
@@ -343,6 +348,28 @@ static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::ne
 #[cfg(windows)]
 const IDLE_MOST: (usize, u64) = (512, 256 << 20);
 
+/// Maximum idle reset host lists retained in [`IDLE`] (`VICTORY_LIST_RESETS_MOST`;
+/// default 512, clamp 16..=2048).
+#[cfg(windows)]
+fn idle_lists_most() -> usize {
+    static MOST: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        std::env::var("VICTORY_LIST_RESETS_MOST")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map_or(IDLE_MOST.0, |n| n.clamp(16, 2048))
+    })
+}
+
+/// Opt-in lazy list borrowing (`VICTORY_BORROW_RECORDING=1`, off by default):
+/// avoids eagerly replacing every detached command list until `Reset` begins
+/// the next recording.
+#[cfg(windows)]
+fn borrow_recording_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_BORROW_RECORDING"))
+}
+
 /// Drop old excess lists only under pressure. Recent lists and a small warm
 /// reserve stay reusable; only reset, GPU-complete lists are in IDLE.
 #[cfg(windows)]
@@ -438,9 +465,8 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             }
         }
     }
-    let mut room = IDLE_MOST
-        .0
-        .saturating_sub(IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len());
+    let max_idle = idle_lists_most();
+    let mut room = max_idle.saturating_sub(IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len());
     let mut ready: Vec<(crate::host::HostList, u64)> = Vec::with_capacity(ran.len().min(room));
     for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
         // The descriptor slots and the upload memory its commands named.
@@ -475,7 +501,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
     {
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         for (host, bytes) in ready {
-            if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
+            if idle.0.len() < max_idle && idle.1 + bytes <= IDLE_MOST.1 {
                 idle.0.push(Idle(host, bytes, now));
                 idle.1 += bytes;
             } else {
@@ -618,16 +644,10 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             }
             continue;
         }
-        let Some(fresh) = fresh_list() else {
-            continue;
-        };
-        // A new host list is open; the title's next call on its list is a
-        // reset, which finds it so (or wants it closed).
-        fresh.leave_open();
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        let Some(host) = list.host.replace(fresh) else {
+        let Some(host) = detach_host(list) else {
             continue;
         };
         // (Submitted again without a reset: it runs closed, empty.)
@@ -677,6 +697,22 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
     parts
 }
 
+#[cfg(windows)]
+fn detach_host(list: &mut List) -> Option<crate::host::HostList> {
+    if list.borrow_recording
+        && let Some(recorded) = list.host.take()
+    {
+        return Some(recorded);
+    }
+    let fresh = fresh_list()?;
+    fresh.leave_open();
+    if list.borrow_recording {
+        Some(fresh)
+    } else {
+        list.host.replace(fresh)
+    }
+}
+
 /// Takes the host sides of submitted lists (each once, however often the
 /// submission names it) and leaves each list a new, closed host list for
 /// its next reset: what was taken, and which of them run in what order.
@@ -693,17 +729,11 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             order.push(i);
             continue;
         }
-        let Some(fresh) = fresh_list() else {
-            continue;
-        };
-        // A new host list is open; the title's next call on its list is a
-        // reset, which finds it so (or wants it closed).
-        fresh.leave_open();
         let list = this.cast_mut().cast::<List>();
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let (host, uploads, state) = unsafe {
-            let Some(host) = (*list).host.replace(fresh) else {
+            let Some(host) = detach_host(&mut *list) else {
                 continue;
             };
             // (Submitted again without a reset: it runs closed, empty.)
@@ -836,6 +866,8 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
             }
         }),
         #[cfg(windows)]
+        borrow_recording: !thin && borrow_recording_on(),
+        #[cfg(windows)]
         state: {
             let mut state = crate::draw::State::default();
             state.set_pipeline(pipeline);
@@ -906,12 +938,22 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
         list.earlier.clear();
         list.gate.clear();
+        if list.borrow_recording && list.host.is_none() {
+            list.host = fresh_list();
+            if list.host.is_none() {
+                crate::host::fail(format_args!("no command list for the next recording"));
+            }
+            list.state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .reset(pipeline);
+        } else {
+            with_state(this, |host, state| {
+                host.reset();
+                state.reset(pipeline);
+            });
+        }
     }
-    #[cfg(windows)]
-    with_state(this, |host, state| {
-        host.reset();
-        state.reset(pipeline);
-    });
     crate::pipeline::bound(pipeline);
     #[cfg(not(windows))]
     let _ = this;

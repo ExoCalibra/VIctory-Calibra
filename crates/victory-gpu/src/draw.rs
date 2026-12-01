@@ -726,6 +726,10 @@ pub(crate) struct State {
     >,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
+    /// Per-list memoization of table entries brought up to date by `readable`
+    /// (`VICTORY_DRAW_MEMO` / `VICTORY_ENTRY_QUICK`), keyed by record words
+    /// without the slot handle so ring-buffer table slots reuse hits.
+    entries_ready: EntriesReady,
     /// This recording, for [`crate::descriptor::host::HostHeap::make_listed`]
     /// (0: it has none yet).
     recording: u64,
@@ -759,6 +763,7 @@ impl State {
         self.dynamic.clear();
         self.dynamic_bump = None;
         self.fresh_tables.clear();
+        self.entries_ready.clear();
         self.recording = 0;
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
@@ -1688,7 +1693,12 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let found: Vec<std::sync::OnceLock<Vec<_>>> = parts.iter().map(|_| Default::default()).collect();
     crate::land::each_view(false, parts.len(), &|n| {
         let mut batch = crate::descriptor::host::QueueFlusher::new(host);
-        let looked: Vec<_> = parts[n].iter().map(|&index| (index, look(&mut batch, index))).collect();
+        let looked: Vec<_> = crate::shadow::with_held_scope(|| {
+            parts[n]
+                .iter()
+                .map(|&index| (index, look(&mut batch, index)))
+                .collect()
+        });
         let _ = found[n].set(looked);
     });
     if alive
@@ -1867,6 +1877,7 @@ impl State {
             self.last_tlas_list = (0, 0);
         }
         self.fresh_tables.clear();
+        self.entries_ready.clear();
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
         self.root_views.clear();
@@ -5471,12 +5482,72 @@ impl State {
         }
     }
 
+    fn entry_done(
+        &mut self,
+        now: MemoStamp,
+        kind: ResourceType,
+        words: [u32; 3],
+        stores: bool,
+        tested_depth: usize,
+    ) -> Option<bool> {
+        let key = (words, kind, stores, tested_depth);
+        let &(stamp, depth, texture) = self.entries_ready.get(&key)?;
+        if stamp != now {
+            return None;
+        }
+        if depth {
+            TESTED_DEPTH.set((tested_depth, true));
+        }
+        MEMO_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+        Some(texture)
+    }
+
+    fn entry_readable(
+        &mut self,
+        list: &HostList,
+        kind: ResourceType,
+        handle: u64,
+        words: [u32; 3],
+        view: &View,
+    ) {
+        let tested = TESTED_DEPTH.get();
+        let key = (words, kind, STORES.get(), tested.0);
+        let now = MemoStamp::now(list);
+        if memo_on()
+            && let Some(&(stamp, depth, _)) = self.entries_ready.get(&key)
+            && stamp == now
+        {
+            if depth {
+                TESTED_DEPTH.set((tested.0, true));
+            }
+            MEMO_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        TESTED_DEPTH.set((tested.0, false));
+        readable(list, kind, view);
+        let depth = TESTED_DEPTH.get().1;
+        TESTED_DEPTH.set((tested.0, tested.1 || depth));
+        // SAFETY: as in `table_entry`.
+        let after = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+        if after == words {
+            let texture = crate::descriptor::host::is_texture_view(view);
+            self.entries_ready
+                .note(key, (MemoStamp { epoch: list.epoch(), ..now }, depth, texture));
+        }
+        MEMO_COUNTS[1].fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn table_entry(
-        &self,
+        &mut self,
         list: &HostList,
         u: &UsedResource,
         compute: bool,
         flusher: &mut Option<crate::descriptor::host::QueueFlusher<'static>>,
+        entry_quick: bool,
+        stores: bool,
+        tested_depth: usize,
+        now: &mut MemoStamp,
     ) {
         let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
             return;
@@ -5490,9 +5561,27 @@ impl State {
         };
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TableEntries, 1);
-        // The same entry brought up to date in this list for the same
-        // reader, with nothing changed in the list since: done already (426f5764).
-        let key: Option<SameEntry> = (table_same() && u.kind != ResourceType::Uav).then(|| {
+        // SAFETY: a descriptor slot in title memory, as `mirror` reads it.
+        let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+        // Already mirrored from this live record AND already made readable in
+        // this list epoch: skip `view_at`, `mirror`, and `readable` entirely
+        // (`VICTORY_ENTRY_QUICK` + `VICTORY_DRAW_MEMO`).
+        if entry_quick
+            && host.made_from(index, words)
+            && let Some(texture) = self.entry_done(*now, u.kind, words, stores, tested_depth)
+        {
+            if texture {
+                host.texture_slot_tabled(index, true);
+            } else {
+                host.slot_tabled(index);
+            }
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::TableEntriesSame, 1);
+            return;
+        }
+        // Fallback handle-keyed fast skip when `VICTORY_DRAW_MEMO=0` and
+        // `VICTORY_TABLE_SAME=1`.
+        let key: Option<SameEntry> = (!memo_on() && table_same() && u.kind != ResourceType::Uav).then(|| {
             // SAFETY: a descriptor slot in title memory.
             let record = unsafe { (handle as *const [u64; 4]).read_unaligned() };
             (handle, std::ptr::from_ref(heap) as usize, u.kind, record, TESTED_DEPTH.get().0)
@@ -5524,7 +5613,13 @@ impl State {
         }
         let batch = flusher.as_mut().expect("flusher initialized");
         if let Some((view, already_tabled)) = batch.mirror_tabled(index, handle) {
-            readable(list, u.kind, &view);
+            if memo_on() {
+                self.entry_readable(list, u.kind, handle, words, &view);
+                now.epoch = list.epoch();
+                now.copies = crate::shadow::copies_changed();
+            } else {
+                readable(list, u.kind, &view);
+            }
             // Up to date by this draw: not the texture pass's to make.
             if !already_tabled {
                 if crate::descriptor::host::is_texture_view(&view) {
@@ -5589,10 +5684,23 @@ impl State {
         }
         {
             let mut flusher: Option<crate::descriptor::host::QueueFlusher<'static>> = None;
+            let entry_quick = memo_on() && crate::toggled!("VICTORY_ENTRY_QUICK");
+            let stores = STORES.get();
+            let tested_depth = TESTED_DEPTH.get().0;
+            let mut now = MemoStamp::now(list);
             for &(g, e) in &plan.direct {
                 let group = &plan.groups[g];
                 if !selected_slot(&fresh, group.slot) {
-                    self.table_entry(list, &group.entries[e], compute, &mut flusher);
+                    self.table_entry(
+                        list,
+                        &group.entries[e],
+                        compute,
+                        &mut flusher,
+                        entry_quick,
+                        stores,
+                        tested_depth,
+                        &mut now,
+                    );
                 }
             }
         }
@@ -5672,8 +5780,10 @@ impl State {
                 TESTED_DEPTH.set((depth_before.0, false));
                 for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
                     let handle = table + u64::from(u.table_offset_dwords) * 4;
-                    if let Some(view) = crate::descriptor::view(handle) {
-                        readable(list, u.kind, &view);
+                    if let Some(words) = crate::descriptor::record_at(handle)
+                        && let Some(view) = crate::descriptor::view(handle)
+                    {
+                        self.entry_readable(list, u.kind, handle, words, &view);
                     }
                 }
                 for &k in selected.iter() {
@@ -5681,10 +5791,11 @@ impl State {
                         continue;
                     }
                     let handle = table + u64::from(k) * 32;
-                    if let Some(view) = crate::descriptor::view(handle)
+                    if let Some(words) = crate::descriptor::record_at(handle)
+                        && let Some(view) = crate::descriptor::view(handle)
                         && let Some(kind) = view_kind(&view)
                     {
-                        readable(list, kind, &view);
+                        self.entry_readable(list, kind, handle, words, &view);
                     }
                 }
                 let depth = TESTED_DEPTH.get().1;
@@ -7844,5 +7955,176 @@ mod zero_alloc_tests {
         assert_eq!(s.last_tlas, [(0, 0); 12]);
         assert_eq!(s.last_tlas_version, 0);
         assert_eq!(s.last_tlas_list, (0, 0));
+    }
+}
+
+/// Whether per-draw table-entry work a list already performed in the same
+/// epoch/copy/moment state is reused across draws (`VICTORY_DRAW_MEMO`, on;
+/// `0`: disabled).
+fn memo_on() -> bool {
+    crate::toggled!("VICTORY_DRAW_MEMO")
+}
+
+/// Validity stamp for [`EntriesReady`]: list epoch, shadow copy table version,
+/// and host moment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MemoStamp {
+    epoch: u64,
+    copies: u64,
+    moment: u64,
+}
+
+impl MemoStamp {
+    #[inline]
+    fn now(list: &HostList) -> Self {
+        MemoStamp {
+            epoch: list.epoch(),
+            copies: crate::shadow::copies_changed(),
+            moment: crate::host::moment(),
+        }
+    }
+}
+
+/// Packed key for [`EntriesReady`] without the slot `handle` so repeated
+/// descriptor records across ring-buffer table slots reuse hits.
+type EntryKey = (u64, u64, usize);
+type EntryMap = std::collections::HashMap<
+    EntryKey,
+    (MemoStamp, bool, bool),
+    std::hash::BuildHasherDefault<crate::host::AddressHash>,
+>;
+
+/// Hits and misses of [`EntriesReady`] since last reset.
+static MEMO_COUNTS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+/// Pooled [`EntriesReady`] maps (`VICTORY_MEMO_ROOMS`, on) so resetting or
+/// dropping a command list does not free and re-fault megabyte hash tables.
+static ROOMS: std::sync::Mutex<Vec<EntryMap>> = std::sync::Mutex::new(Vec::new());
+const ROOMS_MOST: usize = 32;
+static ROOM_COUNTS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+fn memo_rooms_on() -> bool {
+    crate::toggled!("VICTORY_MEMO_ROOMS")
+}
+
+#[derive(Default)]
+struct EntriesReady(EntryMap);
+
+impl EntriesReady {
+    /// Under half of [`Self::ROOM`] so the map never grows past 32,768 slots.
+    const MOST: usize = 14_000;
+    const ROOM: usize = 28_672;
+
+    #[inline]
+    fn key(([a, b, c], kind, stores, tested): ([u32; 3], ResourceType, bool, usize)) -> EntryKey {
+        let kind_bits = match kind {
+            ResourceType::Cbv => 0u64,
+            ResourceType::Srv => 1u64,
+            ResourceType::Uav => 2u64,
+            ResourceType::Sampler => 3u64,
+            ResourceType::Other(v) => 4u64 | (u64::from(v) << 3),
+        };
+        (
+            u64::from(a) << 32 | u64::from(b),
+            u64::from(c) | (kind_bits << 32) | (u64::from(stores) << 43),
+            tested,
+        )
+    }
+
+    fn get(&self, key: &([u32; 3], ResourceType, bool, usize)) -> Option<&(MemoStamp, bool, bool)> {
+        self.0.get(&Self::key(*key))
+    }
+
+    fn note(&mut self, key: ([u32; 3], ResourceType, bool, usize), done: (MemoStamp, bool, bool)) {
+        let key = Self::key(key);
+        if self.0.capacity() == 0
+            && let Some(kept) = memo_rooms_on()
+                .then(|| ROOMS.lock().unwrap_or_else(|e| e.into_inner()).pop())
+                .flatten()
+        {
+            self.0 = kept;
+            ROOM_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+        }
+        if self.0.len() >= Self::MOST && !self.0.contains_key(&key) {
+            self.0.clear();
+        }
+        self.0.insert(key, done);
+    }
+
+    #[cfg(test)]
+    fn remove(&mut self, key: &([u32; 3], ResourceType, bool, usize)) {
+        self.0.remove(&Self::key(*key));
+    }
+
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+}
+
+impl Drop for EntriesReady {
+    fn drop(&mut self) {
+        if self.0.capacity() > 0 && self.0.capacity() <= Self::ROOM && memo_rooms_on() {
+            let mut map = std::mem::take(&mut self.0);
+            map.clear();
+            let mut rooms = ROOMS.lock().unwrap_or_else(|e| e.into_inner());
+            if rooms.len() < ROOMS_MOST {
+                rooms.push(map);
+                ROOM_COUNTS[1].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod memo_tests {
+    use super::{EntriesReady, MemoStamp, ResourceType};
+    use std::sync::atomic::Ordering::Relaxed;
+
+    #[test]
+    fn table_entries_are_kept_by_all_they_are_read_by() {
+        let stamp = MemoStamp { epoch: 7, copies: 3, moment: 1 };
+        let mut ready = EntriesReady::default();
+        let key = ([5u32, 6, 7], ResourceType::Srv, true, 0usize);
+        ready.note(key, (stamp, true, false));
+        assert_eq!(ready.get(&key), Some(&(stamp, true, false)));
+        for other in [
+            ([6, 5, 7], ResourceType::Srv, true, 0),
+            ([5, 6, 8], ResourceType::Srv, true, 0),
+            ([5, 6, 7], ResourceType::Uav, true, 0),
+            ([5, 6, 7], ResourceType::Srv, false, 0),
+            ([5, 6, 7], ResourceType::Srv, true, 9),
+        ] {
+            assert_eq!(ready.get(&other), None, "{other:?}");
+        }
+        ready.remove(&key);
+        assert_eq!(ready.get(&key), None);
+        for rec in 0..EntriesReady::MOST as u32 {
+            ready.note(([1, rec, 3], ResourceType::Srv, true, 0), (stamp, false, true));
+        }
+        assert_eq!(ready.0.len(), EntriesReady::MOST);
+        ready.note(([1, 0, 3], ResourceType::Srv, true, 0), (stamp, true, true));
+        assert_eq!(ready.0.len(), EntriesReady::MOST);
+        ready.note(key, (stamp, false, true));
+        assert_eq!(ready.0.len(), 1);
+    }
+
+    #[test]
+    fn dropped_entries_map_is_reused() {
+        let stamp = MemoStamp { epoch: 1, copies: 0, moment: 0 };
+        let mut ready = EntriesReady::default();
+        for n in 0..1000u32 {
+            ready.note(([1, n, 3], ResourceType::Srv, false, 0), (stamp, false, false));
+        }
+        let kept = super::ROOM_COUNTS[1].load(Relaxed);
+        drop(ready);
+        assert!(
+            super::ROOM_COUNTS[1].load(Relaxed) > kept
+                || super::ROOMS.lock().unwrap().len() >= super::ROOMS_MOST
+        );
+        let taken = super::ROOM_COUNTS[0].load(Relaxed);
+        let mut next = EntriesReady::default();
+        next.note(([1, 0, 3], ResourceType::Srv, false, 0), (stamp, false, false));
+        assert_eq!(next.0.len(), 1);
+        assert!(super::ROOM_COUNTS[0].load(Relaxed) > taken || next.0.capacity() > 0);
     }
 }

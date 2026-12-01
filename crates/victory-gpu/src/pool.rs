@@ -210,12 +210,26 @@ impl Ranges {
         Ranges(BTreeMap::from([(0, size)]))
     }
 
-    /// The lowest place for `len` bytes at a multiple of `align`.
+    /// The tightest place for `len` bytes at a multiple of `align`: the free
+    /// range with the least left over, the lowest such on a tie; an exact fit
+    /// ends the search (ported from VIctory-xmem PR #44). Keeps large contiguous
+    /// ranges intact for large textures instead of fragmenting them with small pieces.
     fn take(&mut self, len: u64, align: u64) -> Option<u64> {
-        let (start, size, at) = self.0.iter().find_map(|(&start, &size)| {
+        let mut best: Option<(u64, u64, u64, u64)> = None;
+        for (&start, &size) in &self.0 {
             let at = start.next_multiple_of(align);
-            (at + len <= start + size).then_some((start, size, at))
-        })?;
+            if at + len > start + size {
+                continue;
+            }
+            let left = start + size - at - len;
+            if best.is_none_or(|(least, ..)| left < least) {
+                best = Some((left, start, size, at));
+            }
+            if left == 0 {
+                break;
+            }
+        }
+        let (_, start, size, at) = best?;
         self.0.remove(&start);
         if at > start {
             self.0.insert(start, at - start);
@@ -252,6 +266,12 @@ pub(crate) struct Piece {
     len: u64,
 }
 
+impl Piece {
+    pub(crate) fn block(&self) -> usize {
+        self.block
+    }
+}
+
 struct Block<B> {
     memory: B,
     free: Ranges,
@@ -263,6 +283,9 @@ struct Block<B> {
     /// When that was (ms).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     since: u64,
+    /// Being actively compacted (`VICTORY_POOL_MOVE=1`): skipped for new
+    /// placements unless no non-draining block has room.
+    draining: bool,
 }
 
 struct Pool<B> {
@@ -342,11 +365,25 @@ impl<B: Clone> Pool<B> {
         let mut found = None;
         for (i, block) in self.blocks.iter_mut().enumerate() {
             if let Some(block) = block
+                && !block.draining
                 && ripe.is(block)
                 && let Some(start) = block.free.take(len, align)
             {
                 found = Some((i, start));
                 break;
+            }
+        }
+        if found.is_none() {
+            for (i, block) in self.blocks.iter_mut().enumerate() {
+                if let Some(block) = block
+                    && block.draining
+                    && ripe.is(block)
+                    && let Some(start) = block.free.take(len, align)
+                {
+                    block.draining = false;
+                    found = Some((i, start));
+                    break;
+                }
             }
         }
         if found.is_none() && ripe.ahead > 0 {
@@ -412,7 +449,14 @@ impl<B: Clone> Pool<B> {
                 self.blocks.len() - 1
             }
         };
-        self.blocks[i] = Some(Block { memory, free: Ranges::new(BLOCK), used_to: 0, made, since: crate::host::now_ms() });
+        self.blocks[i] = Some(Block {
+            memory,
+            free: Ranges::new(BLOCK),
+            used_to: 0,
+            made,
+            since: crate::host::now_ms(),
+            draining: false,
+        });
         self.free_bytes += BLOCK;
         i
     }
@@ -597,6 +641,46 @@ static HELD: AtomicU64 = AtomicU64::new(0);
 /// Returned pieces begin contributing when reclaim makes their ranges reusable.
 pub(crate) fn texture_room() -> u64 {
     lock(&TEXTURES).free_bytes
+}
+
+/// Marks up to `max_drain` fragmented non-empty texture pool blocks (having at
+/// least half of their 64 MiB free) as draining so new placements go elsewhere
+/// and `resource::move_out` (`VICTORY_POOL_MOVE=1`) can compact their remaining
+/// live textures out and return whole blocks to Windows.
+pub(crate) fn pick_draining_blocks(max_drain: usize) -> Vec<usize> {
+    const MIN_POOL_FREE: u64 = 256 << 20;
+    const MIN_BLOCK_FREE: u64 = BLOCK / 2;
+    let mut pool = lock(&TEXTURES);
+    if pool.free_bytes < MIN_POOL_FREE || max_drain == 0 {
+        return Vec::new();
+    }
+    let mut draining: Vec<usize> = Vec::new();
+    let mut candidates: Vec<(u64, usize)> = Vec::new();
+    for (i, b) in pool.blocks.iter().enumerate() {
+        let Some(block) = b else { continue };
+        if block.free.whole(BLOCK) {
+            continue;
+        }
+        if block.draining {
+            draining.push(i);
+            continue;
+        }
+        let free: u64 = block.free.0.values().copied().sum();
+        if free >= MIN_BLOCK_FREE {
+            candidates.push((free, i));
+        }
+    }
+    if draining.len() < max_drain && !candidates.is_empty() {
+        // Drain the sparsest blocks first (most free bytes = fewest textures to move).
+        candidates.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        for (_, i) in candidates.into_iter().take(max_drain - draining.len()) {
+            if let Some(block) = pool.blocks[i].as_mut() {
+                block.draining = true;
+                draining.push(i);
+            }
+        }
+    }
+    draining
 }
 
 /// The widest free range of the texture blocks now: a texture no wider is
@@ -1019,11 +1103,26 @@ fn give_back_to(texture: &ID3D12Resource, piece: Piece, small: u64, to: &'static
 ///
 /// # Safety
 /// `desc` is a valid description.
+#[allow(dead_code)]
 pub(crate) unsafe fn texture(
     device: &ID3D12Device,
     desc: *const D3D12_RESOURCE_DESC,
     state: D3D12_RESOURCE_STATES,
 ) -> Option<ID3D12Resource> {
+    // SAFETY: caller's contract.
+    unsafe { texture_with_block(device, desc, state) }.map(|(t, _)| t)
+}
+
+/// As [`texture`], also returning the pool block index the texture resides in
+/// (used by `VICTORY_POOL_MOVE=1` block compaction).
+///
+/// # Safety
+/// `desc` is a valid description.
+pub(crate) unsafe fn texture_with_block(
+    device: &ID3D12Device,
+    desc: *const D3D12_RESOURCE_DESC,
+    state: D3D12_RESOURCE_STATES,
+) -> Option<(ID3D12Resource, usize)> {
     if !on() {
         return None;
     }
@@ -1105,7 +1204,7 @@ pub(crate) unsafe fn texture(
                     )
                 });
             }
-            Some(made)
+            Some((made, piece.block()))
         }
         _ => {
             lock(&TEXTURES).give(piece, now());
@@ -1914,5 +2013,26 @@ mod tests {
             // SAFETY: plain query.
             assert!(host.device.GetDeviceRemovedReason().is_ok());
         }
+    }
+
+    /// A small piece takes the tightest hole, not the lowest range that fits,
+    /// keeping large contiguous ranges whole for big textures (VIctory-xmem PR #44).
+    #[test]
+    fn a_small_piece_takes_the_tightest_hole() {
+        let mut r = Ranges::new(4096);
+        assert_eq!(r.take(2048, 1), Some(0));
+        assert_eq!(r.take(256, 1), Some(2048));
+        assert_eq!(r.take(1536, 1), Some(2304));
+        r.give(0, 2048);
+        assert_eq!(r.take(256, 1), Some(3840));
+        assert_eq!(r.take(2048, 1), Some(0));
+        let mut t = Ranges::new(1024);
+        for _ in 0..3 {
+            t.take(256, 1);
+        }
+        t.give(0, 256);
+        t.give(512, 256);
+        assert_eq!(t.take(128, 1), Some(0));
+        assert_eq!(t.take(128, 256), Some(512));
     }
 }

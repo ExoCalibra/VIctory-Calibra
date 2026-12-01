@@ -33,7 +33,7 @@
 // (`victory-hle`'s `xboxbvh` calls them from its exports), as `descriptor.rs`.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
@@ -84,6 +84,15 @@ pub fn requested() -> bool {
 fn blas_refit_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_HW_RT_REFIT").is_none_or(|v| v != "0"))
+}
+
+/// Whether host BLAS allocations are suballocated from 16 MiB
+/// `D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE` slabs instead of
+/// issuing `CreateCommittedResource` per BLAS (on by default; set
+/// `VICTORY_HWRT_BLAS_POOL=0` to revert to committed per-BLAS buffers).
+fn blas_pool_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HWRT_BLAS_POOL").is_none_or(|v| v != "0"))
 }
 
 /// Queries the host D3D12 device's DXR raytracing tier.
@@ -380,8 +389,9 @@ fn format_bytes(fmt: DXGI_FORMAT) -> u64 {
 }
 
 /// Returns how many contiguous committed, CPU-readable bytes exist starting at
-/// `addr` (capped at `max_bytes`).
-fn readable_len(addr: u64, max_bytes: u64) -> u64 {
+/// `addr` (stopping as soon as at least `min_bytes` are confirmed; may return
+/// more when the final `VirtualQuery` region extends further).
+fn readable_extent(addr: u64, min_bytes: u64) -> u64 {
     #[repr(C)]
     #[derive(Default)]
     struct MemBasicInfo {
@@ -407,7 +417,7 @@ fn readable_len(addr: u64, max_bytes: u64) -> u64 {
     const PAGE_NOACCESS: u32 = 0x01;
     const PAGE_GUARD: u32 = 0x100;
 
-    if addr == 0 || max_bytes == 0 {
+    if addr == 0 || min_bytes == 0 {
         return 0;
     }
     // Views the runtime keeps in its books alone (`VICTORY_SOFT_VIEWS`) are
@@ -416,9 +426,9 @@ fn readable_len(addr: u64, max_bytes: u64) -> u64 {
     // the fault handler does not see must (`watch::materialize`). Without
     // this nearly every the title's quant24 VB and meshlet IB read as not there
     // and the ray-tracing scene had 7 meshes instead of ~950 (nvrt-1).
-    crate::watch::materialize(addr as usize, max_bytes as usize);
+    crate::watch::materialize(addr as usize, min_bytes as usize);
     let mut cur = addr;
-    let end = addr.saturating_add(max_bytes);
+    let end = addr.saturating_add(min_bytes);
     while cur < end {
         let mut mbi = MemBasicInfo::default();
         // SAFETY: plain VirtualQuery on a process VA.
@@ -433,13 +443,19 @@ fn readable_len(addr: u64, max_bytes: u64) -> u64 {
         if next <= cur {
             break;
         }
-        cur = next.min(end);
+        cur = next;
     }
     cur.saturating_sub(addr)
 }
 
+/// Returns how many contiguous committed, CPU-readable bytes exist starting at
+/// `addr` (capped at `max_bytes`).
+fn readable_len(addr: u64, max_bytes: u64) -> u64 {
+    readable_extent(addr, max_bytes).min(max_bytes)
+}
+
 fn title_readable(addr: u64, len: u64) -> bool {
-    len > 0 && readable_len(addr, len) >= len
+    len > 0 && readable_extent(addr, len) >= len
 }
 
 #[inline]
@@ -472,10 +488,14 @@ fn decode_title_meshlet_ib(
 ) -> Option<(u64, u32)> {
     let ib = ib_va & !3;
     let req_tris = icount / 3;
-    if ib == 0 || req_tris == 0 || vertex_count == 0 || !title_readable(ib, 12) {
+    if ib == 0 || req_tris == 0 || vertex_count == 0 {
         return None;
     }
-    // SAFETY: `title_readable(ib, 12)` verified.
+    let mut known_readable = readable_extent(ib, 12);
+    if known_readable < 12 {
+        return None;
+    }
+    // SAFETY: `known_readable >= 12` verified.
     let (w0, w1) = unsafe {
         let p = ib as *const u32;
         (p.read_unaligned(), p.add(1).read_unaligned())
@@ -488,31 +508,35 @@ fn decode_title_meshlet_ib(
     }
     let packed_tris_off = 12u64.checked_add(u64::from(num_meshlets) * 16)?;
     let vertex_indices_off = packed_tris_off.checked_add(u64::from(num_packed_tris) * 4)?;
-    if !title_readable(ib, vertex_indices_off) {
-        return None;
+    if known_readable < vertex_indices_off {
+        known_readable = readable_extent(ib, vertex_indices_off);
+        if known_readable < vertex_indices_off {
+            return None;
+        }
     }
     let vi_addr = ib.checked_add(vertex_indices_off)?;
     let base_ptr = ib as *const u8;
     let packed_ptr = (ib + packed_tris_off) as *const u32;
 
-    // Decode reachable meshlet `base_vi` headers (`meshlet_id` is 11 bits) and
-    // compute the exact max `(base_vi + i_loc)` referenced by `tris` before calling
-    // `readable_len(vi_addr, ...)`, avoiding an unbounded 256 KiB `VirtualQuery` walk.
+    // Decode reachable meshlet `base_vi` headers (`meshlet_id` is 11 bits) into a
+    // stack array and compute the exact max `(base_vi + i_loc)` referenced by `tris`
+    // before querying past `known_readable`.
     let reachable_meshlets = num_meshlets.min(2048) as usize;
-    let mut meshlet_base_vi = Vec::with_capacity(reachable_meshlets);
-    for m in 0..reachable_meshlets {
+    let mut meshlet_base_vi = [0u32; 2048];
+    for (m, slot) in meshlet_base_vi[..reachable_meshlets].iter_mut().enumerate() {
         let m_off = 12usize + m * 16;
-        // SAFETY: `m < num_meshlets` is inside `[12, packed_tris_off)` verified by `title_readable`.
+        // SAFETY: `m < num_meshlets` is inside `[12, packed_tris_off)` verified above.
         let (m0, m1) = unsafe {
             let mp = base_ptr.add(m_off).cast::<u32>();
             (mp.read_unaligned(), mp.add(1).read_unaligned())
         };
-        meshlet_base_vi.push(((m0 << 2) & 0x1_0000) | (m1 & 0xFFFF));
+        *slot = ((m0 << 2) & 0x1_0000) | (m1 & 0xFFFF);
     }
+    let meshlet_base_vi = &meshlet_base_vi[..reachable_meshlets];
 
     let mut needed_vi_u16s = 0u64;
     for t in 0..tris as usize {
-        // SAFETY: `title_readable(ib, vertex_indices_off)` covers all packed tris.
+        // SAFETY: `known_readable >= vertex_indices_off` covers all packed tris.
         let packed = unsafe { packed_ptr.add(t).read_unaligned() };
         let meshlet_id = (packed >> 21) & 0x7FF;
         if let Some(&base_vi) = meshlet_base_vi.get(meshlet_id as usize) {
@@ -525,7 +549,13 @@ fn decode_title_meshlet_ib(
     }
 
     let max_vi_u16s = if needed_vi_u16s > 0 {
-        let got = readable_len(vi_addr, needed_vi_u16s * 2) / 2;
+        let need_bytes = needed_vi_u16s * 2;
+        let already = known_readable.saturating_sub(vertex_indices_off);
+        let got = if already >= need_bytes {
+            needed_vi_u16s
+        } else {
+            readable_len(vi_addr, need_bytes) / 2
+        };
         if got == 0 {
             return None;
         }
@@ -540,7 +570,7 @@ fn decode_title_meshlet_ib(
     let mut bad_tris = 0u32;
 
     for t in 0..tris as usize {
-        // SAFETY: `title_readable(ib, vertex_indices_off)` covers all packed tris.
+        // SAFETY: `known_readable >= vertex_indices_off` covers all packed tris.
         let packed = unsafe { packed_ptr.add(t).read_unaligned() };
         let i0_loc = packed & 0x7F;
         let i1_loc = (packed >> 7) & 0x7F;
@@ -557,7 +587,7 @@ fn decode_title_meshlet_ib(
             stage.extend_from_slice(&[0u8; 6]);
             continue;
         }
-        // SAFETY: `base_vi + max_loc < max_vi_u16s` verified by `readable_len`.
+        // SAFETY: `base_vi + max_loc < max_vi_u16s` verified above.
         let (mut v0, v1, mut v2) = unsafe {
             (
                 vi_ptr.add((base_vi + i0_loc) as usize).read_unaligned(),
@@ -574,9 +604,10 @@ fn decode_title_meshlet_ib(
             stage.extend_from_slice(&[0u8; 6]);
             continue;
         }
-        stage.extend_from_slice(&v0.to_le_bytes());
-        stage.extend_from_slice(&v1.to_le_bytes());
-        stage.extend_from_slice(&v2.to_le_bytes());
+        let b0 = v0.to_le_bytes();
+        let b1 = v1.to_le_bytes();
+        let b2 = v2.to_le_bytes();
+        stage.extend_from_slice(&[b0[0], b0[1], b1[0], b1[1], b2[0], b2[1]]);
     }
     if bad_tris > 0 {
         static BAD_MESHLET: AtomicU64 = AtomicU64::new(0);
@@ -663,9 +694,11 @@ fn decode_title_quant24_vb(
         if i == 0 {
             first_pos = pos;
         }
-        stage.extend_from_slice(&pos[0].to_le_bytes());
-        stage.extend_from_slice(&pos[1].to_le_bytes());
-        stage.extend_from_slice(&pos[2].to_le_bytes());
+        let mut out = [0u8; 12];
+        out[0..4].copy_from_slice(&pos[0].to_le_bytes());
+        out[4..8].copy_from_slice(&pos[1].to_le_bytes());
+        out[8..12].copy_from_slice(&pos[2].to_le_bytes());
+        stage.extend_from_slice(&out);
     }
     Some((stage_off, bias, scale, swizzle, first_pos))
 }
@@ -871,7 +904,8 @@ unsafe impl Sync for BlasRefs {}
 // once the list is reset after its last execution ([`Feedback`]). (Point of
 // akimfomin on #3706: never free under a TLAS still in flight.)
 
-/// The BLAS budget: this share (percent) of the card's local budget (DXGI)...
+/// The BLAS budget: this share (percent) of the card's local budget (DXGI)
+/// by default (`VICTORY_HWRT_BLAS_SHARE_PCT` overrides, clamped 5..=25)...
 const BLAS_BUDGET_SHARE: u64 = 10;
 /// ...at most...
 const BLAS_BUDGET_MOST: u64 = 1536 << 20;
@@ -890,9 +924,217 @@ const FEEDBACK_LOST_FRAMES: u64 = 600;
 /// Frames between two looks at the card's budget.
 const BUDGET_LOOK_FRAMES: u64 = 300;
 
+/// Configured share (percent) of the card's local budget for BLASes.
+fn blas_budget_share() -> u64 {
+    static SHARE: OnceLock<u64> = OnceLock::new();
+    *SHARE.get_or_init(|| {
+        std::env::var("VICTORY_HWRT_BLAS_SHARE_PCT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(BLAS_BUDGET_SHARE, |p| p.clamp(5, 25))
+    })
+}
+
+/// The BLAS budget for a card's local budget of `local` bytes (0: unknown)
+/// at `share` percent.
+fn blas_budget_with_share(local: u64, share: u64) -> u64 {
+    (local / 100 * share).clamp(BLAS_BUDGET_LEAST, BLAS_BUDGET_MOST)
+}
+
 /// The BLAS budget for a card's local budget of `local` bytes (0: unknown).
 fn blas_budget(local: u64) -> u64 {
-    (local / 100 * BLAS_BUDGET_SHARE).clamp(BLAS_BUDGET_LEAST, BLAS_BUDGET_MOST)
+    blas_budget_with_share(local, blas_budget_share())
+}
+
+// ---------------------------------------------------------------------------
+// Suballocated BLAS slab pool (eliminates per-BLAS CreateCommittedResource)
+// ---------------------------------------------------------------------------
+
+/// Slab size for suballocated host BLASes (16 MiB). BLASes larger than half a
+/// slab fall back to their own committed default buffer.
+const BLAS_SLAB_BYTES: u64 = 16 << 20;
+const BLAS_SLAB_MAX_ALLOC: u64 = BLAS_SLAB_BYTES / 2;
+/// Empty slabs kept warm before retiring excess empty slabs back to D3D12.
+const BLAS_SLAB_SPARE: usize = 2;
+
+/// Coalescing tightest-fit free-range map inside one BLAS slab (`start -> len`).
+struct BlasSlabRanges {
+    free: BTreeMap<u64, u64>,
+}
+
+impl BlasSlabRanges {
+    fn new(size: u64) -> Self {
+        let mut free = BTreeMap::new();
+        free.insert(0, size);
+        Self { free }
+    }
+
+    fn take(&mut self, len: u64) -> Option<u64> {
+        let (&start, &avail) = self
+            .free
+            .iter()
+            .filter(|(_, l)| **l >= len)
+            .min_by_key(|&(&s, &l)| (l, s))?;
+        self.free.remove(&start);
+        if avail > len {
+            self.free.insert(start + len, avail - len);
+        }
+        Some(start)
+    }
+
+    fn give(&mut self, mut start: u64, mut len: u64) {
+        if let Some((&ps, &pl)) = self.free.range(..start).next_back()
+            && ps + pl == start
+        {
+            self.free.remove(&ps);
+            start = ps;
+            len += pl;
+        }
+        if let Some(&nl) = self.free.get(&(start + len)) {
+            self.free.remove(&(start + len));
+            len += nl;
+        }
+        self.free.insert(start, len);
+    }
+
+    fn is_whole(&self, size: u64) -> bool {
+        self.free.len() == 1 && self.free.get(&0) == Some(&size)
+    }
+}
+
+struct BlasSlab<B> {
+    buffer: B,
+    gpu_va: u64,
+    ranges: BlasSlabRanges,
+}
+
+struct BlasPoolInner<B> {
+    slab_bytes: u64,
+    spare: usize,
+    slabs: Vec<Option<BlasSlab<B>>>,
+}
+
+impl<B: Clone> BlasPoolInner<B> {
+    fn new(slab_bytes: u64, spare: usize) -> Self {
+        Self { slab_bytes, spare, slabs: Vec::new() }
+    }
+
+    /// Tries to cut a `len`-byte slice from an existing slab, preferring the
+    /// tightest hole in a partially used slab before opening an empty slab.
+    fn try_take(&mut self, len: u64) -> Option<(usize, u64, B, u64)> {
+        let mut best: Option<(u64, usize)> = None;
+        for (i, slot) in self.slabs.iter().enumerate() {
+            let Some(slab) = slot.as_ref() else { continue };
+            let penalty = if slab.ranges.is_whole(self.slab_bytes) { u64::MAX / 2 } else { 0 };
+            if let Some(&hole) = slab.ranges.free.values().filter(|&&l| l >= len).min() {
+                let score = penalty.saturating_add(hole);
+                if best.is_none_or(|(b, _)| score < b) {
+                    best = Some((score, i));
+                }
+            }
+        }
+        let (_, idx) = best?;
+        let slab = self.slabs[idx].as_mut()?;
+        let off = slab.ranges.take(len)?;
+        Some((idx, off, slab.buffer.clone(), slab.gpu_va + off))
+    }
+
+    /// Adds a newly created slab and cuts `len` bytes at offset 0.
+    fn add_and_take(&mut self, buffer: B, gpu_va: u64, len: u64) -> (usize, u64, B, u64) {
+        let mut ranges = BlasSlabRanges::new(self.slab_bytes);
+        let off = ranges.take(len).expect("len <= slab_bytes");
+        let slab = BlasSlab { buffer: buffer.clone(), gpu_va, ranges };
+        let idx = match self.slabs.iter().position(Option::is_none) {
+            Some(i) => {
+                self.slabs[i] = Some(slab);
+                i
+            }
+            None => {
+                self.slabs.push(Some(slab));
+                self.slabs.len() - 1
+            }
+        };
+        (idx, off, buffer, gpu_va + off)
+    }
+
+    /// Returns a slice to its slab and yields any excess completely-empty slab
+    /// buffer to retire outside the lock.
+    fn give(&mut self, slab_idx: usize, off: u64, len: u64) -> Option<B> {
+        let slab = self.slabs.get_mut(slab_idx)?.as_mut()?;
+        slab.ranges.give(off, len);
+        if !slab.ranges.is_whole(self.slab_bytes) {
+            return None;
+        }
+        let empty = self
+            .slabs
+            .iter()
+            .flatten()
+            .filter(|s| s.ranges.is_whole(self.slab_bytes))
+            .count();
+        if empty > self.spare {
+            self.slabs[slab_idx].take().map(|s| s.buffer)
+        } else {
+            None
+        }
+    }
+}
+
+struct BlasPool(Mutex<BlasPoolInner<ID3D12Resource>>);
+
+// SAFETY: D3D12 resources are free-threaded; accessed under `Mutex`.
+unsafe impl Send for BlasPool {}
+// SAFETY: as above.
+unsafe impl Sync for BlasPool {}
+
+impl BlasPool {
+    fn new() -> Self {
+        Self(Mutex::new(BlasPoolInner::new(BLAS_SLAB_BYTES, BLAS_SLAB_SPARE)))
+    }
+
+    fn alloc(self: &Arc<Self>, device: &ID3D12Device, len: u64) -> Option<(ID3D12Resource, u64, BlasSlice)> {
+        if let Some((slab, offset, buffer, gpu_va)) = self.0.lock().unwrap_or_else(|e| e.into_inner()).try_take(len) {
+            return Some((buffer, gpu_va, BlasSlice { pool: Arc::clone(self), slab, offset, len }));
+        }
+        let buf = create_default_buffer(
+            device,
+            BLAS_SLAB_BYTES,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+        )
+        .ok()?;
+        // SAFETY: live resource.
+        let base_va = unsafe { buf.GetGPUVirtualAddress() };
+        let (slab, offset, buffer, gpu_va) = self
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .add_and_take(buf, base_va, len);
+        Some((buffer, gpu_va, BlasSlice { pool: Arc::clone(self), slab, offset, len }))
+    }
+}
+
+/// Owned suballocated slice inside [`BlasPool`]. Dropped only inside
+/// [`BlasMemory::drop`] strictly after every command list, `HostAs`, and TLAS
+/// [`BlasRefs`] holding it has retired past its GPU fence.
+struct BlasSlice {
+    pool: Arc<BlasPool>,
+    slab: usize,
+    offset: u64,
+    len: u64,
+}
+
+impl Drop for BlasSlice {
+    fn drop(&mut self) {
+        let retired = self
+            .pool
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .give(self.slab, self.offset, self.len);
+        if let Some(buf) = retired {
+            retire_resource(buf);
+        }
+    }
 }
 
 /// BLAS memory since the start: made, and let go after the last fence that
@@ -911,19 +1153,27 @@ static LEDGER: Ledger = Ledger {
 };
 
 /// The bytes of one BLAS, from its making until no holder is left: the
-/// lookup table ([`HostAs`], retired past the fences at its drop) and every
-/// TLAS or table in flight that may name it ([`BlasRefs`], retired likewise).
-/// Counted freed at its drop, never before.
+/// lookup table ([`HostAs`], retired past the fences at its drop), every build
+/// wave list that writes or refits it, and every TLAS or table in flight that
+/// may name it ([`BlasRefs`], retired likewise). Counted freed at its drop,
+/// never before; if suballocated from [`BlasPool`], returns its slice then too.
 struct BlasMemory {
     bytes: u64,
     evicted: std::sync::atomic::AtomicBool,
     ledger: &'static Ledger,
+    #[allow(dead_code)]
+    slice: Option<BlasSlice>,
 }
 
 impl BlasMemory {
+    #[cfg(test)]
     fn new(bytes: u64, ledger: &'static Ledger) -> Self {
+        Self::new_with_slice(bytes, ledger, None)
+    }
+
+    fn new_with_slice(bytes: u64, ledger: &'static Ledger, slice: Option<BlasSlice>) -> Self {
         ledger.alive.fetch_add(bytes, Ordering::Relaxed);
-        BlasMemory { bytes, evicted: std::sync::atomic::AtomicBool::new(false), ledger }
+        BlasMemory { bytes, evicted: std::sync::atomic::AtomicBool::new(false), ledger, slice }
     }
 }
 
@@ -948,31 +1198,31 @@ struct LiveBlas {
 /// each (what it is built again from), and those evicted.
 struct BlasLru {
     keep: u64,
-    last: HashMap<u64, u64>,
-    recipes: HashMap<u64, OwnedBuild>,
-    evicted: HashMap<u64, OwnedBuild>,
+    last: BTreeMap<u64, u64>,
+    recipes: BTreeMap<u64, OwnedBuild>,
+    evicted: BTreeMap<u64, OwnedBuild>,
     /// TLAS builds whose marks have not come back: stamp, frame.
-    in_flight: std::collections::BTreeMap<u32, u64>,
+    in_flight: BTreeMap<u32, u64>,
     stamp: u32,
     /// Evicted BLASes an instance named: to build again.
     wanted: Vec<u64>,
-    wanted_set: std::collections::HashSet<u64>,
+    wanted_set: HashSet<u64>,
     /// Queued to be built again; counted when given.
-    rebuilding: std::collections::HashSet<u64>,
+    rebuilding: BTreeSet<u64>,
 }
 
 impl BlasLru {
     fn new(keep: u64) -> Self {
         BlasLru {
             keep,
-            last: HashMap::new(),
-            recipes: HashMap::new(),
-            evicted: HashMap::new(),
-            in_flight: std::collections::BTreeMap::new(),
+            last: BTreeMap::new(),
+            recipes: BTreeMap::new(),
+            evicted: BTreeMap::new(),
+            in_flight: BTreeMap::new(),
             stamp: 0,
             wanted: Vec::new(),
-            wanted_set: std::collections::HashSet::new(),
-            rebuilding: std::collections::HashSet::new(),
+            wanted_set: HashSet::new(),
+            rebuilding: BTreeSet::new(),
         }
     }
 
@@ -1018,7 +1268,40 @@ impl BlasLru {
         self.last.insert(dest, frame);
     }
 
+    /// Whether any tracked BLAS key falls in `[lo, hi)` (O(log N) range probe).
+    fn has_in_range(&self, lo: u64, hi: u64) -> bool {
+        self.evicted.range(lo..hi).next().is_some()
+            || self.recipes.range(lo..hi).next().is_some()
+            || self.last.range(lo..hi).next().is_some()
+            || self.rebuilding.range(lo..hi).next().is_some()
+    }
+
+    /// Forgets all tracked BLAS keys in `[lo, hi)` in O(log N + K).
+    fn forget_range(&mut self, lo: u64, hi: u64) {
+        let last_keys: Vec<u64> = self.last.range(lo..hi).map(|(&k, _)| k).collect();
+        for k in last_keys {
+            self.last.remove(&k);
+        }
+        let recipe_keys: Vec<u64> = self.recipes.range(lo..hi).map(|(&k, _)| k).collect();
+        for k in recipe_keys {
+            self.recipes.remove(&k);
+        }
+        let evicted_keys: Vec<u64> = self.evicted.range(lo..hi).map(|(&k, _)| k).collect();
+        for k in evicted_keys {
+            self.evicted.remove(&k);
+        }
+        let reb_keys: Vec<u64> = self.rebuilding.range(lo..hi).copied().collect();
+        for k in reb_keys {
+            self.rebuilding.remove(&k);
+        }
+        if !self.wanted.is_empty() {
+            self.wanted.retain(|&k| !(lo <= k && k < hi));
+            self.wanted_set.retain(|&k| !(lo <= k && k < hi));
+        }
+    }
+
     /// Forgets the BLASes `gone` names (the title freed their memory).
+    #[cfg(test)]
     fn forget(&mut self, gone: impl Fn(u64) -> bool) {
         self.last.retain(|&k, _| !gone(k));
         self.recipes.retain(|&k, _| !gone(k));
@@ -1171,7 +1454,7 @@ impl Drop for Feedback {
             LRU[6].fetch_add(1, Ordering::Relaxed);
         }
         {
-            let mut lru = mgr.lru.lock().unwrap_or_else(|e| e.into_inner());
+            let mut lru = mgr.lru.write().unwrap_or_else(|e| e.into_inner());
             lru.complete(self.stamp, used);
             mgr.evicted_len.store(lru.evicted.len(), Ordering::Relaxed);
         }
@@ -1905,14 +2188,14 @@ impl<B> Drop for ClampedIbReady<B> {
 }
 
 struct ClampedIbCache<B = ClampedIbBuf> {
-    map: HashMap<ClampedIbKey, Arc<ClampedIb<B>>>,
+    map: BTreeMap<ClampedIbKey, Arc<ClampedIb<B>>>,
     total_bytes: u64,
 }
 
 impl<B> Default for ClampedIbCache<B> {
     fn default() -> Self {
         Self {
-            map: HashMap::new(),
+            map: BTreeMap::new(),
             total_bytes: 0,
         }
     }
@@ -1977,19 +2260,29 @@ impl<B> ClampedIbCache<B> {
         Some(old)
     }
 
+    /// Whether any cached clamped IB key falls in `[lo, hi)` (O(log N)).
+    fn has_in_range(&self, lo: u64, hi: u64) -> bool {
+        self.map
+            .range((lo, 0, i32::MIN, 0)..(hi, 0, i32::MIN, 0))
+            .next()
+            .is_some()
+    }
+
     /// Removes all entries whose guest index buffer address falls in `[lo, hi)`.
     fn invalidate_range(&mut self, lo: u64, hi: u64) -> Vec<Arc<ClampedIb<B>>> {
-        let mut freed = Vec::new();
+        let keys: Vec<ClampedIbKey> = self
+            .map
+            .range((lo, 0, i32::MIN, 0)..(hi, 0, i32::MIN, 0))
+            .map(|(&k, _)| k)
+            .collect();
+        let mut freed = Vec::with_capacity(keys.len());
         let mut removed_bytes = 0u64;
-        self.map.retain(|&(ib_va, ..), entry| {
-            if lo <= ib_va && ib_va < hi {
+        for k in keys {
+            if let Some(entry) = self.map.remove(&k) {
                 removed_bytes = removed_bytes.saturating_add(entry.bytes);
-                freed.push(entry.clone());
-                false
-            } else {
-                true
+                freed.push(entry);
             }
-        });
+        }
         self.total_bytes = self.total_bytes.saturating_sub(removed_bytes);
         freed
     }
@@ -2053,8 +2346,10 @@ struct HwRtManager {
     waiting_len: AtomicUsize,
     /// The BLAS budget's LRU (#3706). Lock order: `blas_table`, `queue`,
     /// this, `as_map`.
-    lru: Mutex<BlasLru>,
+    lru: RwLock<BlasLru>,
     evicted_len: AtomicUsize,
+    /// Suballocated 16 MiB slabs for host BLASes ([`blas_pool_enabled`]).
+    blas_pool: Arc<BlasPool>,
     /// Readback buffers for the TLASes' marks ([`Feedback`]).
     readbacks: Mutex<LeasePool<ID3D12Resource>>,
     /// The BLAS budget in bytes and the frame it was looked at.
@@ -2215,7 +2510,7 @@ pub(crate) fn report_line(frames: f64) {
     };
     let alive = LEDGER.alive.load(Ordering::Relaxed);
     let (evicted_now, kept) = {
-        let lru = mgr.lru.lock().unwrap_or_else(|e| e.into_inner());
+        let lru = mgr.lru.read().unwrap_or_else(|e| e.into_inner());
         (lru.evicted.len(), lru.recipes.len())
     };
     let l = |i: usize| LRU[i].load(Ordering::Relaxed);
@@ -2427,8 +2722,9 @@ impl HwRtManager {
             }),
             queue: Mutex::new(BlasQueue { budget: Budget::new(CAPS), waiting: Backlog::new() }),
             waiting_len: AtomicUsize::new(0),
-            lru: Mutex::new(BlasLru::new(BLAS_KEEP_FRAMES)),
+            lru: RwLock::new(BlasLru::new(BLAS_KEEP_FRAMES)),
             evicted_len: AtomicUsize::new(0),
+            blas_pool: Arc::new(BlasPool::new()),
             readbacks: Mutex::new(LeasePool::new()),
             blas_budget: Mutex::new((BLAS_BUDGET_LEAST, u64::MAX)),
         })
@@ -2590,6 +2886,12 @@ impl HwRtManager {
     /// Never one waiting, nor one without a request to build it from.
     fn evict_over_budget(&self, frame: u64, waiting: &std::collections::HashSet<u64>) {
         let budget = self.blas_budget_now(frame);
+        // Fast path: `LEDGER.alive` is `live_bytes + pinned_bytes >= live_bytes`.
+        // When total alive BLAS bytes are already within budget, skip walking
+        // `as_map` and allocating the temporary live-BLAS index altogether.
+        if LEDGER.alive.load(Ordering::Relaxed) <= budget {
+            return;
+        }
         let live: Vec<LiveBlas> = {
             let map = self.as_map.read().unwrap_or_else(|e| e.into_inner());
             let mut by_buffer: HashMap<usize, LiveBlas> = HashMap::new();
@@ -2610,7 +2912,7 @@ impl HwRtManager {
             return;
         }
         let excess = total - budget / 100 * BLAS_EVICT_DOWN_TO;
-        let mut lru = self.lru.lock().unwrap_or_else(|e| e.into_inner());
+        let mut lru = self.lru.write().unwrap_or_else(|e| e.into_inner());
         let victims = lru.victims(frame, &live, excess, BLAS_EVICT_PER_FRAME, |k| waiting.contains(&k));
         if victims.is_empty() {
             return;
@@ -2776,15 +3078,24 @@ impl HwRtManager {
         } else {
             need
         };
-        let buffer = create_default_buffer(
-            &self.device,
-            alloc_size,
-            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-            D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
-        )
-        .ok()?;
-        // SAFETY: live resource.
-        let gpu_va = unsafe { buffer.GetGPUVirtualAddress() };
+        let (buffer, gpu_va, slice) = if kind == AsKind::Blas
+            && blas_pool_enabled()
+            && alloc_size <= BLAS_SLAB_MAX_ALLOC
+        {
+            let (b, va, s) = self.blas_pool.alloc(&self.device, alloc_size)?;
+            (b, va, Some(s))
+        } else {
+            let buffer = create_default_buffer(
+                &self.device,
+                alloc_size,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+            )
+            .ok()?;
+            // SAFETY: live resource.
+            let gpu_va = unsafe { buffer.GetGPUVirtualAddress() };
+            (buffer, gpu_va, None)
+        };
         STATS[14].fetch_add(alloc_size, Ordering::Relaxed);
         let entry = Arc::new(HostAs {
             kind,
@@ -2797,13 +3108,16 @@ impl HwRtManager {
             geom_keys,
             num_descs,
             refs: Mutex::new(None),
-            memory: (kind == AsKind::Blas).then(|| Arc::new(BlasMemory::new(alloc_size, &LEDGER))),
+            memory: (kind == AsKind::Blas)
+                .then(|| Arc::new(BlasMemory::new_with_slice(alloc_size, &LEDGER, slice))),
         });
-        {
+        let replaced = {
             let mut map = self.as_map.write().unwrap_or_else(|e| e.into_inner());
-            map.insert(console_va, entry.clone());
+            let old = map.insert(console_va, entry.clone());
             self.as_map_len.store(map.len(), Ordering::Relaxed);
-        }
+            old
+        };
+        drop(replaced);
         if kind == AsKind::Blas {
             self.as_map_version.fetch_add(1, Ordering::Release);
         } else {
@@ -2924,8 +3238,8 @@ impl HwRtManager {
             // host address 0, masked; an evicted one named is marked, and
             // built again.
             let queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-            let mut waiting: std::collections::HashSet<u64> = queue.waiting.keys().collect();
-            waiting.extend(self.lru.lock().unwrap_or_else(|e| e.into_inner()).evicted.keys().copied());
+            let mut waiting: HashSet<u64> = queue.waiting.keys().collect();
+            waiting.extend(self.lru.read().unwrap_or_else(|e| e.into_inner()).evicted.keys().copied());
             drop(queue);
             let map = self.as_map.read().unwrap_or_else(|e| e.into_inner());
             let mut live = Vec::new();
@@ -2937,10 +3251,14 @@ impl HwRtManager {
                 }
             }
             let (entries, named) = table_entries(cap, &live, &waiting);
-            let mut held = Vec::with_capacity(named.len());
+            let mut held = Vec::new();
+            let mut held_ptrs: HashSet<usize> = HashSet::new();
             let mut memory = Vec::with_capacity(named.len());
             for i in named {
-                held.push(entries_of[i].buffer.clone());
+                let raw = entries_of[i].buffer.as_raw() as usize;
+                if held_ptrs.insert(raw) {
+                    held.push(entries_of[i].buffer.clone());
+                }
                 if let Some(m) = &entries_of[i].memory {
                     memory.push(m.clone());
                 }
@@ -3054,10 +3372,29 @@ impl HwRtManager {
             ..Default::default()
         };
 
+        // Pin every dest/src `BlasMemory` on `list` so suballocated `BlasPool`
+        // slices cannot be returned until this command list retires past its
+        // last GPU fence, even if replaced in `as_map` before submission.
+        let mut wave_mem: Vec<Arc<BlasMemory>> = Vec::with_capacity(wave.len());
+        let mut last_kept: usize = 0;
         for r in wave.iter() {
-            list.keep(&r.dest_as.buffer);
+            let dst_raw = r.dest_as.buffer.as_raw() as usize;
+            if dst_raw != last_kept {
+                list.keep(&r.dest_as.buffer);
+                last_kept = dst_raw;
+            }
+            if let Some(ref m) = r.dest_as.memory {
+                wave_mem.push(m.clone());
+            }
             if let Some(ref src) = r.src_as {
-                list.keep(&src.buffer);
+                let src_raw = src.buffer.as_raw() as usize;
+                if src_raw != last_kept {
+                    list.keep(&src.buffer);
+                    last_kept = src_raw;
+                }
+                if let Some(ref m) = src.memory {
+                    wave_mem.push(m.clone());
+                }
             }
             let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
                 Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
@@ -3082,6 +3419,9 @@ impl HwRtManager {
                     None,
                 );
             }
+        }
+        if !wave_mem.is_empty() {
+            list.hold(Box::new(wave_mem));
         }
         // One UAV barrier completes all concurrent BLAS builds/refits in this wave.
         // SAFETY: open list.
@@ -3431,7 +3771,7 @@ impl HwRtManager {
                 // wait for their build again, behind those waiting; then,
                 // past the BLAS budget, the least recently named go.
                 let wanted = {
-                    let mut lru = self.lru.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut lru = self.lru.write().unwrap_or_else(|e| e.into_inner());
                     let w = lru.take_wanted();
                     self.evicted_len.store(lru.evicted.len(), Ordering::Relaxed);
                     w
@@ -3441,7 +3781,7 @@ impl HwRtManager {
                     let (job, bytes) = (self.job_of(&recipe), input_bytes(&recipe));
                     moved |= waiting.push(key, recipe, job, bytes);
                 }
-                let held: std::collections::HashSet<u64> = waiting.keys().collect();
+                let held: HashSet<u64> = waiting.keys().collect();
                 self.evict_over_budget(frame, &held);
             }
             let mut taken: HashMap<u64, usize> = HashMap::new();
@@ -3452,7 +3792,7 @@ impl HwRtManager {
                 go.push((b, job, bytes));
             }
             {
-                let mut lru = self.lru.lock().unwrap_or_else(|e| e.into_inner());
+                let mut lru = self.lru.write().unwrap_or_else(|e| e.into_inner());
                 for b in new.iter().filter(|b| b.dest_va != 0 && !b.is_tlas) {
                     lru.asked(b, frame);
                 }
@@ -3499,7 +3839,7 @@ impl HwRtManager {
             self.waiting_len.store(wait_now, Ordering::Relaxed);
             BUDGET[8].fetch_max(wait_now as u64, Ordering::Relaxed);
             {
-                let mut lru = self.lru.lock().unwrap_or_else(|e| e.into_inner());
+                let mut lru = self.lru.write().unwrap_or_else(|e| e.into_inner());
                 if !lru.rebuilding.is_empty() {
                     for (b, ..) in &go {
                         if lru.rebuilding.remove(&b.dest_va) {
@@ -3831,14 +4171,14 @@ impl HwRtManager {
                 return None;
             }
             // Decoded on the CPU: triangles out of range are `0,0,0`
-            // ([`sane_triangle`]).
-            let decoded = if !b.is_rehydrate {
-                // Dynamic/skinned BLASes rebuild every frame with the same
-                // immutable meshlet IB: cache the decoded buffer once.
+            // ([`sane_triangle`]). Only cache decoded meshlet IBs in a dedicated
+            // `UPLOAD` buffer for refittable dynamic/skinned BLASes
+            // (`cache_static_ib`); one-shot static world builds and rehydrates
+            // pack directly into the shared batch `stage` upload buffer with
+            // zero per-geometry `CreateCommittedResource` calls.
+            let decoded = if cache_static_ib {
                 self.cached_meshlet_ib(list, index_buffer, index_count, vertex_count, flip_winding)
             } else {
-                // Static rehydrated BLASes are built once: pack into the
-                // shared batch upload chunk without allocating per-mesh buffers.
                 decode_title_meshlet_ib(index_buffer, index_count, vertex_count, flip_winding, stage).map(
                     |(off, n)| {
                         STATS[9].fetch_add(1, Ordering::Relaxed);
@@ -4252,7 +4592,7 @@ impl HwRtManager {
                     return;
                 };
                 list.keep(&table_buf);
-                let stamp = self.lru.lock().unwrap_or_else(|e| e.into_inner()).submit(crate::frame::current());
+                let stamp = self.lru.write().unwrap_or_else(|e| e.into_inner()).submit(crate::frame::current());
                 list.keep(&readback);
                 list.hold(Box::new(Feedback { stamp, cap, readback: Some(readback.clone()), bucket: rb_bucket, table: given }));
 
@@ -4570,7 +4910,7 @@ impl HwRtManager {
         }
         if is_blas {
             self.as_map_version.fetch_add(1, Ordering::Release);
-            let mut lru = self.lru.lock().unwrap_or_else(|e| e.into_inner());
+            let mut lru = self.lru.write().unwrap_or_else(|e| e.into_inner());
             lru.copied(dest, src, crate::frame::current());
             self.evicted_len.store(lru.evicted.len(), Ordering::Relaxed);
         } else if copied {
@@ -5013,10 +5353,20 @@ pub(crate) fn title_memory_freed(at: usize, len: usize) {
         .range((lo, 0, i32::MIN)..(hi, 0, i32::MIN))
         .next()
         .is_some();
-    let any_clamped = !mgr.clamped_ibs.read().unwrap_or_else(|e| e.into_inner()).map.is_empty();
+    let any_clamped = mgr
+        .clamped_ibs
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .has_in_range(lo, hi);
     let any_waiting = mgr.waiting_len.load(Ordering::Relaxed) != 0;
-    let any_evicted = mgr.evicted_len.load(Ordering::Relaxed) != 0;
-    if !(any_as || any_ib || any_vib || any_clamped || any_waiting || any_evicted) {
+    let any_lru = any_as
+        || any_waiting
+        || mgr
+            .lru
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .has_in_range(lo, hi);
+    if !(any_as || any_ib || any_vib || any_clamped || any_waiting || any_lru) {
         return;
     }
     let mut removed = 0usize;
@@ -5041,10 +5391,10 @@ pub(crate) fn title_memory_freed(at: usize, len: usize) {
         removed += q.waiting.retain(|va| !(lo <= va && va < hi));
         mgr.waiting_len.store(q.waiting.len(), Ordering::Relaxed);
     }
-    // Nor are those evicted built again.
-    if any_evicted {
-        let mut lru = mgr.lru.lock().unwrap_or_else(|e| e.into_inner());
-        lru.forget(|va| lo <= va && va < hi);
+    // Nor are those evicted or remembered built again.
+    if any_lru {
+        let mut lru = mgr.lru.write().unwrap_or_else(|e| e.into_inner());
+        lru.forget_range(lo, hi);
         mgr.evicted_len.store(lru.evicted.len(), Ordering::Relaxed);
     }
     if any_ib {
@@ -5799,5 +6149,74 @@ mod tests {
         unsafe {
             VirtualFree(base.cast(), 0, MEM_RELEASE);
         }
+    }
+
+    #[test]
+    fn blas_slab_pool_suballocates_coalesces_and_retires_empty_slabs() {
+        use super::BlasPoolInner;
+
+        let mut pool: BlasPoolInner<u32> = BlasPoolInner::new(1024, 1);
+        assert!(pool.try_take(256).is_none());
+
+        // Add slab 0 (id=10, va=0x10000) and slice three 256-byte BLASes.
+        let (s0, off0, b0, va0) = pool.add_and_take(10, 0x1_0000, 256);
+        assert_eq!((s0, off0, b0, va0), (0, 0, 10, 0x1_0000));
+        let (s1, off1, b1, va1) = pool.try_take(256).unwrap();
+        assert_eq!((s1, off1, b1, va1), (0, 256, 10, 0x1_0100));
+        let (s2, off2, b2, va2) = pool.try_take(512).unwrap();
+        assert_eq!((s2, off2, b2, va2), (0, 512, 10, 0x1_0200));
+        assert!(pool.try_take(256).is_none(), "slab 0 full");
+
+        // Free off0 and off1 in reverse order: must coalesce back to [0..512).
+        assert_eq!(pool.give(0, 256, 256), None);
+        assert_eq!(pool.give(0, 0, 256), None);
+        let (_, off_big, _, _) = pool.try_take(512).unwrap();
+        assert_eq!(off_big, 0, "coalesced 512-byte hole reused");
+
+        // Add slab 1 (id=20) and slab 2 (id=30); freeing slab 1 keeps 1 spare,
+        // freeing slab 2 retires the excess empty slab buffer.
+        let (idx1, _, _, _) = pool.add_and_take(20, 0x2_0000, 512);
+        let (idx2, _, _, _) = pool.add_and_take(30, 0x3_0000, 512);
+        assert_eq!(pool.give(idx1, 0, 512), None, "kept as 1 spare empty slab");
+        assert_eq!(pool.give(idx2, 0, 512), Some(30), "excess empty slab retired");
+    }
+
+    #[test]
+    fn blas_budget_share_scales_and_clamps() {
+        use super::blas_budget_with_share;
+
+        assert_eq!(blas_budget_with_share(10_000 << 20, 10), 1000 << 20);
+        assert_eq!(blas_budget_with_share(10_000 << 20, 14), 1400 << 20);
+        assert_eq!(blas_budget_with_share(12_000 << 20, 20), 1536 << 20, "capped at BLAS_BUDGET_MOST");
+        assert_eq!(blas_budget_with_share(1000 << 20, 10), 256 << 20, "floored at BLAS_BUDGET_LEAST");
+    }
+
+    #[test]
+    fn lru_range_probe_and_forget_range_remove_only_matching_keys() {
+        use super::{BlasLru, OwnedBuild};
+
+        let build = |va: u64| OwnedBuild {
+            dest_va: va,
+            source_va: 0,
+            is_tlas: false,
+            is_rehydrate: false,
+            flags: 0,
+            num_descs: 0,
+            instance_descs_va: 0,
+            geometries: Vec::new(),
+            postbuild: Vec::new(),
+        };
+
+        let mut lru = BlasLru::new(10);
+        lru.asked(&build(0x1000), 1);
+        lru.asked(&build(0x2000), 1);
+        lru.asked(&build(0x3000), 1);
+        lru.evict(0x2000);
+        assert!(!lru.has_in_range(0x100, 0x1000));
+        assert!(lru.has_in_range(0x1F00, 0x2100));
+        lru.forget_range(0x1F00, 0x2100);
+        assert!(!lru.has_in_range(0x1F00, 0x2100));
+        assert!(lru.has_in_range(0x1000, 0x1001));
+        assert!(lru.has_in_range(0x3000, 0x3001));
     }
 }

@@ -458,10 +458,22 @@ fn back_list(kind: u32) -> This {
     list
 }
 
+thread_local! {
+    /// Whether this thread is one of our `victory-list-*` translating workers.
+    static TRANSLATING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the current thread is one of our `victory-list-*` translating workers.
+#[inline]
+pub(crate) fn translating() -> bool {
+    TRANSLATING.with(std::cell::Cell::get)
+}
+
 fn start() {
     let threads = std::env::var("VICTORY_THIN_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8usize).clamp(1, 32);
     for i in 0..threads {
         let worker = move || {
+            TRANSLATING.with(|t| t.set(true));
             crate::cores::keep_many_on_fast_cores("victory-list");
             crate::queue::no_drain_here();
             loop {
@@ -470,7 +482,17 @@ fn start() {
                     loop {
                         match ready.pop_front() {
                             Some(r) => break r,
-                            None => ready = WORK.wait(ready).unwrap_or_else(|e| e.into_inner()),
+                            None => {
+                                let (g, timeout) = WORK
+                                    .wait_timeout(ready, std::time::Duration::from_secs(1))
+                                    .unwrap_or_else(|e| e.into_inner());
+                                ready = g;
+                                if timeout.timed_out() && ready.is_empty() {
+                                    drop(ready);
+                                    crate::shadow::let_go_held();
+                                    ready = held(&READY);
+                                }
+                            }
                         }
                     }
                 };

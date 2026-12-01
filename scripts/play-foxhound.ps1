@@ -103,11 +103,19 @@ $settings = @{
     VICTORY_MAP_ONCE = '1'; VICTORY_DEFER_LIST_RECYCLE = '1'
     # Not VICTORY_CARD_AWAKE (a compute job kept running between submissions): slower in the game, 17.4 fps against
     # 19.0 on an RTX 4070 Ti SUPER, and it held a menu back (#771). -More @{VICTORY_CARD_AWAKE='1'} turns it on.
-    VICTORY_CARD_WINDOWS_MB = '768'; VICTORY_CARD_BUFFERS_MIN_KB = '64'; VICTORY_RESIDENCY_HIGH = '1'
+    VICTORY_CARD_WINDOWS_MB = '768'; VICTORY_CARD_BUFFERS_MIN_KB = '256'; VICTORY_RESIDENCY_HIGH = '1'
     VICTORY_INDIRECT_WINDOW = '1'; VICTORY_INDIRECT_BATCH = '2'; VICTORY_INDIRECT_MERGE = '1'
     VICTORY_UPLOAD_AHEAD = '1'; VICTORY_SHOW_AFTER = '1'; VICTORY_MAP_THREADS = '1'
     VICTORY_WIDE_CHUNK = '64'; VICTORY_ASK_FIRST = '1'; VICTORY_WAIT_SPIN = '250'
     VICTORY_TEXSPK_PASS_MS = '8'; VICTORY_PASSES_HOT = '1'; VICTORY_HELPER_PRIORITY = '1'; VICTORY_SPARE_SCALE = '1'
+    # Wave 5 Stage 2 CPU/streaming/HWRT tuning: merge solo command-list submits, cross-queue wait borrow,
+    # texture pool compaction, 32-slot streaming ring & 2x texture job caps, oldest/costliest-first
+    # DirectStorage ordering with exact worker wakeups, and 14% HWRT BLAS budget share (10% when FG is active).
+    VICTORY_TITLE_SUBMIT_MERGE = '1'; VICTORY_JOIN_BORROW = '1'
+    VICTORY_POOL_MOVE = '1'
+    VICTORY_TITLE_STREAM_RING = '32'; VICTORY_TITLE_TEX_JOB_CAPS = '2'
+    VICTORY_DSTORAGE_ORDER = 'oldest'; VICTORY_DSTORAGE_WAKE = 'one'
+    VICTORY_HWRT_BLAS_SHARE_PCT = '14'
     # Wait residency on texture heaps/textures only (eliminates ~30 s of synchronous buffer MakeResident stalls)
     VICTORY_WAIT_RESIDENT = 'textures'
     # Shader writes into big write-combined copies stay on the card (-5 ms a frame)
@@ -117,7 +125,7 @@ $settings = @{
     # Textures: keep 12 GB VRAM safely below DXGI budget while avoiding transient RT aliasing glitches (#1889/#1976/#2139)
     VICTORY_ALIAS_TARGETS = '0'
     VICTORY_TEXTURE_POOL = '1'; VICTORY_RIPE_BLOCKS = '0'; VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_TEXTURE_CATCHUP = '0'
-    VICTORY_TEXTURE_STAGE_MS = '12'; VICTORY_LEVELS_ON_DEMAND = '0'; VICTORY_TEXTURE_ROOM_PERCENT = '76'
+    VICTORY_TEXTURE_STAGE_MS = '12'; VICTORY_LEVELS_ON_DEMAND = '0'; VICTORY_TEXTURE_ROOM_PERCENT = '85'
     VICTORY_TEXTURE_SOFT_MB = '4096'; VICTORY_TEXTURE_KEEP_FREE_MB = '512'; VICTORY_SWEEP_PRESSED_MS = '3000'
     VICTORY_TEXTURE_HASH_EVERY = '64'; VICTORY_TEXTURE_TURN_SPREAD = '1'; VICTORY_TEXTURE_FAST_QUEUE = '1'
     VICTORY_PRELUDE_UPLOADS = '1'; VICTORY_SHOW_NEW_LATER = '1'; VICTORY_POOL_SMALL = '0'; VICTORY_TABLED_REREAD = '1'
@@ -170,6 +178,7 @@ if ($Dlss -ne 'off') {
         # is left a fifth of the budget; ready but off, a little less is held back.
         if ($settings.VICTORY_FRAMEGEN -eq '1') {
             $settings.VICTORY_TEXTURE_ROOM_PERCENT = if ($FrameGen -and $timesWanted -gt 2) { '72' } elseif ($FrameGen) { '76' } else { '78' }
+            $settings.VICTORY_HWRT_BLAS_SHARE_PCT = '10'
         }
     } else {
         Write-Host "No NVIDIA files in ${sl}: running without DLSS and frame generation. Get-NVIDIA-DLSS.cmd in the"
@@ -192,6 +201,7 @@ if ($FgType -ne 'dlss' -and ($FrameGen -or ($FrameGenReady -and -not $NoFrameGen
     if ($FgType -eq 'fsr') { $settings.Remove('VICTORY_FRAMEGEN') }
     if (-not $settings.VICTORY_FRAMEGEN_X) { $settings.VICTORY_FRAMEGEN_X = if ($FrameGen) { [string]$timesWanted } else { '0' } }
     $settings.VICTORY_TEXTURE_ROOM_PERCENT = if ($FrameGen) { '76' } else { '78' }
+    $settings.VICTORY_HWRT_BLAS_SHARE_PCT = '10'
 }
 if ($FixedStep) { $settings.VICTORY_FRAME_INTERVAL_US = [string][int][math]::Round(1000000 / $fpsWanted) }
 elseif ($fpsWanted -ge 1000) {

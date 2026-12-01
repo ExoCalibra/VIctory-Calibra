@@ -82,6 +82,27 @@ pub(super) trait Work: Send {
     {
         Err(next)
     }
+    /// Whether this, refused by [`Work::take_along`], is a wait that work of
+    /// another queue already in the line may meet ([`Work::meets`]): the
+    /// line then looks for it ([`Lane::borrow_plan`]).
+    fn borrows(&self) -> bool {
+        false
+    }
+    /// Whether this submission, done before `wait`, meets it.
+    fn meets(&self, _wait: &Self) -> bool {
+        false
+    }
+    /// Whether another queue's entries up to the one that meets a refused
+    /// wait are taken along before it (`VICTORY_JOIN_BORROW`).
+    fn borrow_on() -> bool {
+        false
+    }
+    /// A wait of `queue` ended a taking along; `writer`: the other queue
+    /// whose `count`-th entry in the line meets it, if one does.
+    fn borrow_seen(_queue: usize, _wait: &Self, _writer: Option<(usize, usize)>) {}
+    /// What came of taking another queue's entries along for a refused wait:
+    /// whether the wait was taken after them.
+    fn borrow_done(_taken: bool) {}
     /// Does it. `forced`: its wait was not met.
     fn go(self, forced: bool);
     /// A mark taken when an entry that runs is put in the line (by the thread
@@ -370,6 +391,115 @@ impl<W: Work> Lane<W> {
         }
     }
 
+    /// Puts `entry` back at its place: before the first entry that came
+    /// after it, or that is behind it in its own queue (parts of one
+    /// submission share its number).
+    fn reinsert(state: &mut State<W>, entry: Entry<W>) {
+        let at = state
+            .items
+            .iter()
+            .position(|e| e.number > entry.number || (e.number == entry.number && e.queue == entry.queue))
+            .unwrap_or(state.items.len());
+        state.items.insert(at, entry);
+    }
+
+    /// For `wait`, which `queue` stands at: another queue whose entries in
+    /// the line, from its first, meet it with a submission ([`Work::meets`]);
+    /// that queue and how many of its entries up to and including that
+    /// submission. Never crosses a present or untranslated folded entry.
+    fn borrow_plan(state: &State<W>, queue: usize, wait: &W, limit: u64) -> Option<(usize, usize)> {
+        let present = state
+            .items
+            .iter()
+            .take_while(|e| e.number < limit)
+            .find(|e| e.what.shows())
+            .map_or(limit, |e| e.number);
+        let mut walked: Vec<(usize, usize, bool)> = Vec::new();
+        for e in state.items.iter().take_while(|e| e.number < present) {
+            if e.queue == queue {
+                continue;
+            }
+            let at = match walked.iter().position(|w| w.0 == e.queue) {
+                Some(at) => at,
+                None => {
+                    walked.push((e.queue, 0, false));
+                    walked.len() - 1
+                }
+            };
+            let w = &mut walked[at];
+            if w.2 {
+                continue;
+            }
+            if e.what.folded() || w.1 >= BORROW_DEPTH {
+                w.2 = true;
+                continue;
+            }
+            w.1 += 1;
+            if e.what.runs() && e.what.meets(wait) {
+                return Some((e.queue, w.1));
+            }
+        }
+        None
+    }
+
+    /// `wait`, of `queue`, was refused by `taking`: finds another queue in the
+    /// line that writes the value, and with `VICTORY_JOIN_BORROW=1` takes that
+    /// queue's entries up to the writer first, then takes `wait`.
+    fn borrow(&self, taking: &mut W, queue: usize, wait: W, limit: u64, runs: &mut usize, mark: &mut u64) -> Result<(), W> {
+        let plan = Self::borrow_plan(&self.lock(), queue, &wait, limit);
+        W::borrow_seen(queue, &wait, plan);
+        let Some((other, count)) = plan.filter(|_| W::borrow_on()) else {
+            return Err(wait);
+        };
+        let mut all = true;
+        for _ in 0..count {
+            let next = {
+                let mut state = self.lock();
+                let at = state.items.iter().position(|e| e.queue == other && e.number < limit);
+                at.and_then(|at| state.items.remove(at))
+            };
+            let Some(Entry { number, queue: theirs_queue, what, mark: theirs }) = next else {
+                all = false;
+                break;
+            };
+            if what.folded() {
+                Self::reinsert(&mut self.lock(), Entry { number, queue: theirs_queue, what, mark: theirs });
+                all = false;
+                break;
+            }
+            let waits = what.ask().is_some() && what.raises();
+            match taking.take_along(what) {
+                Ok(run) => {
+                    *runs += usize::from(run);
+                    *mark = (*mark).max(theirs);
+                    if waits {
+                        let later = W::mark_later();
+                        self.lock().raise(theirs_queue, later);
+                    }
+                }
+                Err(what) => {
+                    Self::reinsert(&mut self.lock(), Entry { number, queue: theirs_queue, what, mark: theirs });
+                    all = false;
+                    break;
+                }
+            }
+        }
+        let back = if all {
+            match taking.take_along(wait) {
+                Ok(run) => {
+                    *runs += usize::from(run);
+                    W::borrow_done(true);
+                    return Ok(());
+                }
+                Err(wait) => wait,
+            }
+        } else {
+            wait
+        };
+        W::borrow_done(false);
+        Err(back)
+    }
+
     /// Does one entry: the oldest that is the first of its queue and free to
     /// run. Whether there was one. Only one thread calls this.
     fn step(&self, limit: u64) -> bool {
@@ -515,6 +645,22 @@ impl<W: Work> Lane<W> {
                     if waits {
                         let later = W::mark_later();
                         self.lock().raise(queue, later);
+                    }
+                }
+                Err(what) if what.borrows() => {
+                    // A wait: another queue's work in the line may meet it.
+                    match self.borrow(&mut entry.what, queue, what, limit, &mut runs, &mut mark) {
+                        Ok(()) => {
+                            mark = mark.max(theirs);
+                            if waits {
+                                let later = W::mark_later();
+                                self.lock().raise(queue, later);
+                            }
+                        }
+                        Err(what) => {
+                            Self::reinsert(&mut self.lock(), Entry { number, queue, what, mark: theirs });
+                            break;
+                        }
                     }
                 }
                 Err(what) => {
@@ -687,6 +833,44 @@ impl Work for Job {
 
     fn runs(&self) -> bool {
         matches!(self, Job::Run(..) | Job::Joined(..) | Job::Lists(..))
+    }
+
+    fn borrows(&self) -> bool {
+        matches!(self, Job::Value(..))
+    }
+
+    fn meets(&self, wait: &Job) -> bool {
+        let Job::Value(_, wait) = wait else {
+            return false;
+        };
+        let (lists, order) = match self {
+            Job::Run(_, lists, order) | Job::Joined(_, lists, order, ..) => (lists, order),
+            _ => return false,
+        };
+        order.iter().rev().any(|&i| crate::host::will_meet(lists[i].host(), wait))
+    }
+
+    fn borrow_on() -> bool {
+        borrow_on()
+    }
+
+    fn borrow_seen(_queue: usize, wait: &Job, writer: Option<(usize, usize)>) {
+        if !matches!(wait, Job::Value(..)) {
+            return;
+        }
+        BORROW[B_SEEN].fetch_add(1, Relaxed);
+        if let Some((_, count)) = writer {
+            BORROW[B_FOUND].fetch_add(1, Relaxed);
+            BORROW[B_ENTRIES].fetch_add(count as u64, Relaxed);
+        }
+    }
+
+    fn borrow_done(taken: bool) {
+        if taken {
+            BORROW[B_TAKEN].fetch_add(1, Relaxed);
+        } else {
+            BORROW[B_STOPPED].fetch_add(1, Relaxed);
+        }
     }
 
     fn take_along(&mut self, next: Job) -> Result<bool, Job> {
@@ -1114,6 +1298,42 @@ pub(super) fn line(frames: f64) {
         s[FORCED] / frames,
         s[JOINED] / frames
     );
+    let b: Vec<f64> = BORROW.iter().map(|s| s.swap(0, Relaxed) as f64).collect();
+    if b[B_SEEN] > 0.0 {
+        tracing::info!(
+            "waits for memory values that ended a pass, per frame: {:.1}; written by another queue already in the line {:.1} \
+             ({:.1} entries avg); borrowed (VICTORY_JOIN_BORROW={}) {:.1}, stopped {:.1}",
+            b[B_SEEN] / frames,
+            b[B_FOUND] / frames,
+            b[B_ENTRIES] / b[B_FOUND].max(1.0),
+            u8::from(borrow_on()),
+            b[B_TAKEN] / frames,
+            b[B_STOPPED] / frames,
+        );
+    }
+}
+
+/// Cross-queue wait-borrowing counters since the last report line.
+static BORROW: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+const B_SEEN: usize = 0;
+const B_FOUND: usize = 1;
+const B_ENTRIES: usize = 2;
+const B_TAKEN: usize = 3;
+const B_STOPPED: usize = 4;
+const BORROW_DEPTH: usize = 8;
+
+/// Whether a wait for a memory value that ends a joined pass borrows the other
+/// queue's submissions already in the line that write that value
+/// (`VICTORY_JOIN_BORROW=1`; off by default).
+fn borrow_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_JOIN_BORROW").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("cross-queue memory-wait borrowing enabled (VICTORY_JOIN_BORROW=1)");
+        }
+        on
+    })
 }
 
 #[cfg(test)]
@@ -1134,6 +1354,9 @@ mod tests {
         Present(&'static str, Log),
         /// Takes others of its kind, waits that are met, and signals along.
         Group(Vec<&'static str>, Log, Vec<(usize, u64)>),
+        /// A wait for a memory value: met in a group that has a part of that
+        /// name (it writes it); free to go alone otherwise.
+        Value(&'static str),
     }
 
     impl Work for T {
@@ -1167,11 +1390,28 @@ mod tests {
                     signals.push((f, v));
                     Ok(false)
                 }
+                T::Value(label) if names.contains(&label) => Ok(false),
                 other => Err(other),
             }
         }
+        fn borrows(&self) -> bool {
+            matches!(self, T::Value(_))
+        }
+        fn meets(&self, wait: &T) -> bool {
+            matches!((self, wait), (T::Group(names, ..), T::Value(label)) if names.contains(label))
+        }
+        fn borrow_on() -> bool {
+            BORROW_HERE.get()
+        }
+        fn borrow_seen(queue: usize, _wait: &T, writer: Option<(usize, usize)>) {
+            SEEN.with(|s| s.borrow_mut().push((queue, writer)));
+        }
+        fn borrow_done(taken: bool) {
+            DONE.with(|d| d.borrow_mut().push(taken));
+        }
         fn go(self, forced: bool) {
             match self {
+                T::Value(_) => {}
                 T::Wait(..) => {
                     if forced {
                         FORCED_HERE.with(|f| f.set(f.get() + 1));
@@ -1536,5 +1776,60 @@ mod tests {
         while log.lock().unwrap().len() < 6 {
             std::thread::yield_now();
         }
+    }
+
+    thread_local! {
+        static BORROW_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static SEEN: std::cell::RefCell<Vec<(usize, Option<(usize, usize)>)>> = const { std::cell::RefCell::new(Vec::new()) };
+        static DONE: std::cell::RefCell<Vec<bool>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    #[test]
+    fn a_wait_takes_in_the_other_queues_part_that_writes_it() {
+        let log: Log = Default::default();
+        let part = |name| T::Group(vec![name], log.clone(), Vec::new());
+        let fill = |lane: &Lane<T>| {
+            lane.push(1, [part("a"), T::Value("wX"), part("b")]);
+            lane.push(2, [part("c"), part("wX"), part("d")]);
+        };
+        BORROW_HERE.set(false);
+        let lane = Lane::new();
+        fill(&lane);
+        look(&lane);
+        assert_eq!(SEEN.take(), [(1, Some((2, 2)))]);
+        assert!(DONE.take().is_empty());
+        assert_eq!(*log.lock().unwrap(), ["a", "b", "c+wX+d"]);
+        log.lock().unwrap().clear();
+
+        BORROW_HERE.set(true);
+        let lane = Lane::new();
+        fill(&lane);
+        look(&lane);
+        assert_eq!(SEEN.take(), [(1, Some((2, 2)))]);
+        assert_eq!(DONE.take(), [true]);
+        assert_eq!(*log.lock().unwrap(), ["a+c+wX", "b", "d"]);
+        log.lock().unwrap().clear();
+
+        let lane = Lane::new();
+        lane.push(1, [part("a"), T::Value("wX"), part("b")]);
+        lane.push(2, [T::Present("present", log.clone()), part("wX")]);
+        look(&lane);
+        assert_eq!(SEEN.take(), [(1, None)]);
+        assert_eq!(*log.lock().unwrap(), ["a", "b", "present", "wX"]);
+        log.lock().unwrap().clear();
+
+        let f = fence();
+        let lane = Lane::new();
+        lane.push(1, [part("a"), T::Value("wX"), part("b")]);
+        lane.push(2, [T::Wait(f, 9), part("wX")]);
+        let limit = lane.lock().next;
+        lane.look(limit);
+        assert_eq!(SEEN.take(), [(1, Some((2, 2)))]);
+        assert_eq!(DONE.take(), [false]);
+        assert_eq!(*log.lock().unwrap(), ["a", "b"]);
+        crate::fence::set(f as This, 9);
+        look(&lane);
+        assert_eq!(*log.lock().unwrap(), ["a", "b", "wX"]);
+        BORROW_HERE.set(false);
     }
 }
