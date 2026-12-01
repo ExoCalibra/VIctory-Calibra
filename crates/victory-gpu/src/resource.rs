@@ -4792,6 +4792,9 @@ impl Drop for Resource {
                 std::ptr::from_ref::<Resource>(self) as usize,
                 self.data() as u64,
             );
+            // Ray tracing structures and GPU-owned blocks in this buffer go with it.
+            crate::hwrt::title_buffer_released(self.data() as usize, self.desc.width as usize);
+            crate::gpu_owned::release_range(self.data() as usize, self.desc.width as usize);
         }
     }
 }

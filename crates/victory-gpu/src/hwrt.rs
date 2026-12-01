@@ -33,7 +33,7 @@
 // (`victory-hle`'s `xboxbvh` calls them from its exports), as `descriptor.rs`.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
@@ -2026,7 +2026,7 @@ struct HwRtManager {
     inactive: ID3D12Resource,
     leases: Mutex<LeasePool<ID3D12Resource>>,
     empty_tlas: Arc<HostAs>,
-    as_map: RwLock<HashMap<u64, Arc<HostAs>>>,
+    as_map: RwLock<BTreeMap<u64, Arc<HostAs>>>,
     as_map_len: AtomicUsize,
     /// Monotonically incremented whenever a BLAS `console_va -> host_va`
     /// mapping is inserted, replaced with a new GPU VA, copied, or evicted.
@@ -2037,7 +2037,7 @@ struct HwRtManager {
     blas_table: Mutex<CachedBlasTable>,
     /// Cache of decoded title meshlet index buffers (`(ib_va, icount, vcount, flip)` -> UPLOAD buffer).
     /// Skinned dynamic BLAS updates reuse the same immutable meshlet IB every frame.
-    decoded_ibs: RwLock<HashMap<(u64, u32, u32, bool), Arc<DecodedIb>>>,
+    decoded_ibs: RwLock<BTreeMap<(u64, u32, u32, bool), Arc<DecodedIb>>>,
     /// Cache of clamped static `R32_UINT` GPU index buffers (`(ib_va, icount, ifmt, eff_vc)` -> DEFAULT buffer)
     /// across `PERFORM_UPDATE` refits when `!sh.written()`.
     clamped_ibs: RwLock<ClampedIbCache>,
@@ -2045,7 +2045,7 @@ struct HwRtManager {
     /// per-frame dynamic BLAS updates skip `VirtualQuery` + linear CPU scans.
     /// Only a hint for widening `VertexCount`: every build's indices are
     /// clamped on the card against the count given (`clamp_ib`).
-    validated_ibs: RwLock<HashMap<(u64, u32, i32), u32>>,
+    validated_ibs: RwLock<BTreeMap<(u64, u32, i32), u32>>,
     pool: Mutex<ScratchPool>,
     /// BLAS requests past the frame's budget (#3706). Lock order:
     /// `blas_table`, this, `as_map`.
@@ -2412,14 +2412,14 @@ impl HwRtManager {
             inactive,
             leases: Mutex::new(LeasePool::new()),
             empty_tlas,
-            as_map: RwLock::new(HashMap::new()),
+            as_map: RwLock::new(BTreeMap::new()),
             as_map_len: AtomicUsize::new(0),
             as_map_version: AtomicU64::new(1),
             tlas_version: AtomicU64::new(1),
             blas_table: Mutex::new(CachedBlasTable::default()),
-            decoded_ibs: RwLock::new(HashMap::new()),
+            decoded_ibs: RwLock::new(BTreeMap::new()),
             clamped_ibs: RwLock::new(ClampedIbCache::default()),
-            validated_ibs: RwLock::new(HashMap::new()),
+            validated_ibs: RwLock::new(BTreeMap::new()),
             pool: Mutex::new(ScratchPool {
                 postbuild,
                 stats,
@@ -4964,6 +4964,23 @@ pub(crate) fn tlas_for_descriptor(console_tlas_va: u64) -> Option<(u64, ID3D12Re
     Some((mgr.empty_tlas.gpu_va, mgr.empty_tlas.buffer.clone()))
 }
 
+/// Whether the title releasing a buffer lets go of the acceleration structures
+/// and decoded index buffers kept for the memory it covered
+/// (`VICTORY_HW_RT_EVICT=0`: kept, as before).
+fn evict_on_release() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HW_RT_EVICT").is_none_or(|v| v != "0"))
+}
+
+/// The title released a buffer resource over `[at, at + len)` (see `Resource`'s
+/// drop): any acceleration structures or cached index buffers built into it go
+/// with it (adapted from `Leslie-d-a/VIctory-NVIDIA-HWRT` `93d25392`).
+pub(crate) fn title_buffer_released(at: usize, len: usize) {
+    if evict_on_release() {
+        title_memory_freed(at, len);
+    }
+}
+
 /// Evicts any host acceleration structures keyed inside `[at, at + len)` when
 /// the title frees or unmaps that memory.
 pub(crate) fn title_memory_freed(at: usize, len: usize) {
@@ -4973,55 +4990,96 @@ pub(crate) fn title_memory_freed(at: usize, len: usize) {
     let Some(mgr) = manager() else { return };
     let lo = at as u64;
     let hi = lo.saturating_add(len as u64);
-    let mut removed_as = Vec::new();
-    let mut map = mgr.as_map.write().unwrap_or_else(|e| e.into_inner());
-    let before = map.len();
-    map.retain(|&va, entry| {
-        if lo <= va && va < hi {
-            removed_as.push(entry.clone());
-            false
-        } else {
-            true
+    // Most buffer releases cover nothing of ours: probe under read locks first
+    // so unrelated streaming buffer drops never contend on write locks.
+    let any_as = mgr
+        .as_map
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .range(lo..hi)
+        .next()
+        .is_some();
+    let any_ib = mgr
+        .decoded_ibs
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .range((lo, 0, 0, false)..(hi, 0, 0, false))
+        .next()
+        .is_some();
+    let any_vib = mgr
+        .validated_ibs
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .range((lo, 0, i32::MIN)..(hi, 0, i32::MIN))
+        .next()
+        .is_some();
+    let any_clamped = !mgr.clamped_ibs.read().unwrap_or_else(|e| e.into_inner()).map.is_empty();
+    let any_waiting = mgr.waiting_len.load(Ordering::Relaxed) != 0;
+    let any_evicted = mgr.evicted_len.load(Ordering::Relaxed) != 0;
+    if !(any_as || any_ib || any_vib || any_clamped || any_waiting || any_evicted) {
+        return;
+    }
+    let mut removed = 0usize;
+    if any_as {
+        let mut removed_as = Vec::new();
+        {
+            let mut map = mgr.as_map.write().unwrap_or_else(|e| e.into_inner());
+            let keys: Vec<u64> = map.range(lo..hi).map(|(&va, _)| va).collect();
+            for va in keys {
+                if let Some(entry) = map.remove(&va) {
+                    removed_as.push(entry);
+                }
+            }
+            removed += removed_as.len();
+            mgr.as_map_len.store(map.len(), Ordering::Relaxed);
         }
-    });
-    let mut removed = before - map.len();
-    mgr.as_map_len.store(map.len(), Ordering::Relaxed);
-    drop(map);
-    drop(removed_as);
+        drop(removed_as);
+    }
     // Requests waiting for a structure there go with it.
-    {
+    if any_waiting {
         let mut q = mgr.queue.lock().unwrap_or_else(|e| e.into_inner());
         removed += q.waiting.retain(|va| !(lo <= va && va < hi));
         mgr.waiting_len.store(q.waiting.len(), Ordering::Relaxed);
     }
     // Nor are those evicted built again.
-    {
+    if any_evicted {
         let mut lru = mgr.lru.lock().unwrap_or_else(|e| e.into_inner());
         lru.forget(|va| lo <= va && va < hi);
         mgr.evicted_len.store(lru.evicted.len(), Ordering::Relaxed);
     }
-    let mut freed_decoded = Vec::new();
-    {
-        let mut ibs = mgr.decoded_ibs.write().unwrap_or_else(|e| e.into_inner());
-        ibs.retain(|&(ib_va, ..), entry| {
-            if lo <= ib_va && ib_va < hi {
-                freed_decoded.push(entry.clone());
-                false
-            } else {
-                true
+    if any_ib {
+        let mut freed_decoded = Vec::new();
+        {
+            let mut ibs = mgr.decoded_ibs.write().unwrap_or_else(|e| e.into_inner());
+            let keys: Vec<_> = ibs
+                .range((lo, 0, 0, false)..(hi, 0, 0, false))
+                .map(|(&k, _)| k)
+                .collect();
+            for k in keys {
+                if let Some(entry) = ibs.remove(&k) {
+                    freed_decoded.push(entry);
+                }
             }
-        });
+        }
+        drop(freed_decoded);
     }
-    drop(freed_decoded);
-    let freed_clamped = mgr
-        .clamped_ibs
-        .write()
-        .unwrap_or_else(|e| e.into_inner())
-        .invalidate_range(lo, hi);
-    drop(freed_clamped);
-    {
+    if any_clamped {
+        let freed_clamped = mgr
+            .clamped_ibs
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .invalidate_range(lo, hi);
+        drop(freed_clamped);
+    }
+    if any_vib {
         let mut vibs = mgr.validated_ibs.write().unwrap_or_else(|e| e.into_inner());
-        vibs.retain(|&(ib_va, ..), _| !(lo <= ib_va && ib_va < hi));
+        let keys: Vec<_> = vibs
+            .range((lo, 0, i32::MIN)..(hi, 0, i32::MIN))
+            .map(|(&k, _)| k)
+            .collect();
+        for k in keys {
+            vibs.remove(&k);
+        }
     }
     if removed > 0 {
         mgr.as_map_version.fetch_add(1, Ordering::Release);

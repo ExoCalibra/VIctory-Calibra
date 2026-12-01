@@ -4087,6 +4087,8 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
     crate::texback::remapped(at, len);
+    #[cfg(windows)]
+    crate::gpu_owned::release_range(at, len);
     crate::resource::remapped(at as u64, len as u64);
     open(&mut title_memory_changed(at, len), at, at.saturating_add(len));
 }
@@ -4110,6 +4112,8 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
     crate::texback::remapped(at, len);
     #[cfg(windows)]
     crate::hwrt::title_memory_freed(at, len);
+    #[cfg(windows)]
+    crate::gpu_owned::release_range(at, len);
     crate::resource::unmapped(at as u64, len as u64);
     let mut g = title_memory_changed(at, len);
     if CHANGING.get().0 && len != 0 {
@@ -4134,6 +4138,8 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    #[cfg(windows)]
+    crate::gpu_owned::release_range(at, len);
     crate::shadow::write_combined_freed(at, len);
     crate::shadow::gpu_readonly_freed(at, len);
     let mut g = guards();
@@ -4364,6 +4370,17 @@ pub(crate) fn install() {
                 Some(soft) => (soft.fault)(r.ExceptionInformation[1], r.ExceptionAddress as usize),
                 None => materialize(r.ExceptionInformation[1], 1),
             }
+        {
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+        // Lazy GPU-owned memory (`VICTORY_GPU_OWNED=1`): pull the faulted
+        // 64 KiB block on demand for either reads or writes.
+        if r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION as NTSTATUS
+            && r.NumberParameters >= 2
+            && crate::gpu_owned::fault(
+                r.ExceptionInformation[1],
+                r.ExceptionInformation[0] == WRITE,
+            )
         {
             return EXCEPTION_CONTINUE_EXECUTION;
         }

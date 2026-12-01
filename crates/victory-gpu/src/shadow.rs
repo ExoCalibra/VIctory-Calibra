@@ -4567,6 +4567,53 @@ impl Shadow {
         *self.width.get_or_init(|| unsafe { self.buffer.GetDesc() }.Width)
     }
 
+    #[cfg(test)]
+    pub(crate) fn for_gpu_owned_test(
+        device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+        start: u64,
+        len: u64,
+    ) -> Option<Arc<Shadow>> {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT,
+            D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
+            D3D12_RESOURCE_STATE_COMMON, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: len,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_UNKNOWN,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut buffer: Option<ID3D12Resource> = None;
+        // SAFETY: valid D3D12 DEFAULT-heap VRAM buffer for tests.
+        unsafe {
+            device
+                .CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut buffer,
+                )
+                .ok()?;
+        }
+        let buffer = buffer?;
+        // SAFETY: valid live buffer.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        Some(Arc::new(Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len)))
+    }
+
     fn new(buffer: ID3D12Resource, data: *mut u8, gpu: u64, start: u64, len: u64) -> Shadow {
         let pages = (start + len).div_ceil(PAGE as u64) - start / PAGE as u64;
         LIVE[0].fetch_add(1, Ordering::Relaxed);
@@ -4680,6 +4727,29 @@ impl Shadow {
         }
         self.written.store(true, Ordering::Relaxed);
         let len = len.min(self.left(address));
+        self.defer_write_range(list, address, len);
+    }
+
+    /// Defers a GPU write range, routing full interior 64 KiB blocks on carded
+    /// shadows to [`crate::gpu_owned`] when `VICTORY_GPU_OWNED=1` is active.
+    fn defer_write_range(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        if crate::gpu_owned::on() && self.card.is_some() && self.len >= crate::gpu_owned::min_bytes() {
+            let addr = address as usize;
+            let len_usize = len as usize;
+            let (first, end) = crate::gpu_owned::interior_blocks(self.start, self.len, addr, len_usize);
+            if first < end {
+                let lo = first * crate::gpu_owned::BLOCK;
+                let hi = end * crate::gpu_owned::BLOCK;
+                list.defer_gpu_owned(self, lo, hi - lo);
+                if addr < lo {
+                    list.defer_gpu_write(self, addr, lo - addr);
+                }
+                if hi < addr + len_usize {
+                    list.defer_gpu_write(self, hi, addr + len_usize - hi);
+                }
+                return;
+            }
+        }
         list.defer_gpu_write(self, address as usize, len as usize);
     }
 
@@ -4747,7 +4817,7 @@ impl Shadow {
                 for (a, b) in ranges {
                     #[cfg(feature = "diagnostics")]
                     crate::host::wide_write(a, b - a, pipeline);
-                    list.defer_gpu_write(self, a as usize, (b - a) as usize);
+                    self.defer_write_range(list, a, b - a);
                 }
             }
             return;
@@ -4755,7 +4825,7 @@ impl Shadow {
         self.written.store(true, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         crate::host::wide_write(address, len, pipeline);
-        list.defer_gpu_write(self, address as usize, len as usize);
+        self.defer_write_range(list, address, len);
     }
 
     /// Whether all of the copy's title memory was asked for write-combined
@@ -5944,7 +6014,31 @@ impl Shadow {
     /// [`Shadow::take`] of `runs` (from, to, known), on several threads if
     /// they are long: the big heap's copy has some 4 MB of them in each of
     /// 14 refreshes a frame, on one thread while the others had nothing.
-    fn take_all(&self, runs: Vec<(usize, usize, bool)>) -> usize {
+    fn take_all(&self, mut runs: Vec<(usize, usize, bool)>) -> usize {
+        if crate::gpu_owned::active() && self.card.is_some() {
+            let self_ptr = std::ptr::from_ref(self) as usize;
+            let block_sz = crate::gpu_owned::BLOCK;
+            let mut filtered: Vec<(usize, usize, bool)> = Vec::with_capacity(runs.len());
+            for (from, to, known) in runs {
+                let mut at = from;
+                while at < to {
+                    let b = at / block_sz;
+                    let next = ((b + 1) * block_sz).min(to);
+                    if !crate::gpu_owned::owns_block_for(b, self_ptr) {
+                        if let Some(last) = filtered.last_mut()
+                            && last.1 == at
+                            && last.2 == known
+                        {
+                            last.1 = next;
+                        } else {
+                            filtered.push((at, next, known));
+                        }
+                    }
+                    at = next;
+                }
+            }
+            runs = filtered;
+        }
         const LONG: usize = 1 << 20;
         const PART: usize = 256 << 10;
         let bytes = runs.iter().map(|r| r.1 - r.0).sum();

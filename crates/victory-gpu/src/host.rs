@@ -73,6 +73,14 @@ unsafe impl Send for Host {}
 // SAFETY: as above.
 unsafe impl Sync for Host {}
 
+impl Host {
+    /// Returns the host's main command queue and submission fence for
+    /// [`crate::gpu_owned`] on-demand block pulls.
+    pub(crate) fn main_queue_and_fence(&self) -> (&ID3D12CommandQueue, &ID3D12Fence) {
+        (&self.queue, &self.fence)
+    }
+}
+
 /// Host objects the title let go of while a submission may still use them
 /// (a texture its descriptors name, a descriptor slot's old resource), by
 /// the submission count they wait for. The title's descriptor writes and
@@ -3893,6 +3901,9 @@ struct Deferred {
     /// memory (host copy, address, bytes): declaring them again would
     /// change nothing.
     gpu_written: std::collections::HashSet<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
+    /// Interior 64 KiB ranges kept GPU-owned (`VICTORY_GPU_OWNED=1`) instead
+    /// of eagerly hashed/fetched after submission.
+    gpu_owned: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
     /// Scratch memory [`HostList::fill_scratch`] fills since the list last
     /// wrote title memory (source, bytes): its host address.
     filled: std::collections::HashMap<(usize, usize), u64, std::hash::BuildHasherDefault<AddressHash>>,
@@ -3964,6 +3975,7 @@ impl Deferred {
         self.bound.clear();
         self.refreshed.clear();
         self.gpu_written.clear();
+        self.gpu_owned.clear();
         self.filled.clear();
         self.textures.clear();
         self.writes.clear();
@@ -8450,6 +8462,15 @@ impl Host {
         }
         #[cfg(feature = "diagnostics")]
         let sending = crate::timeline::ticks();
+        let gpu_owned_guard = if crate::gpu_owned::on() {
+            let mut owned = Vec::new();
+            for list in runs {
+                owned.extend(list.deferred().gpu_owned.iter().cloned());
+            }
+            (!owned.is_empty()).then(|| crate::gpu_owned::reserve(&owned))
+        } else {
+            None
+        };
         if late {
             *submitted += 1;
             #[cfg(feature = "diagnostics")]
@@ -8475,6 +8496,9 @@ impl Host {
             stage.next("submit: noting what is in the air");
             if let Err(e) = signalled {
                 fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
+            }
+            if let Some(guard) = gpu_owned_guard {
+                guard.publish(*submitted);
             }
             split.part(5);
             let back = crate::picked::with(declared, &picked.written);
@@ -8563,6 +8587,9 @@ impl Host {
                 }
             }
             let _ = (i, started);
+        }
+        if let Some(guard) = gpu_owned_guard {
+            guard.publish(*submitted);
         }
         let _ = &firsts;
         FINISHED.store(this_submission, Ordering::Release);
@@ -10098,6 +10125,7 @@ impl HostList {
         {
             let deferred = self.deferred();
             if !(deferred.copies.is_empty()
+                && deferred.gpu_owned.is_empty()
                 && deferred.uploads.is_empty()
                 && deferred.kept.is_empty()
                 && deferred.textures.is_empty()
@@ -10244,6 +10272,21 @@ impl HostList {
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
         if deferred.gpu_written.insert(key) || !declare_once() {
             deferred.copies.push(Step::GpuWrite(shadow.clone(), address, len));
+        }
+    }
+
+    /// Shaders of the list write `[address, address + len)` of a carded copy
+    /// kept GPU-owned (`VICTORY_GPU_OWNED=1`).
+    pub(crate) fn defer_gpu_owned(
+        &self,
+        shadow: &std::sync::Arc<crate::shadow::Shadow>,
+        address: usize,
+        len: usize,
+    ) {
+        let mut deferred = self.deferred();
+        let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
+        if deferred.gpu_written.insert(key) || !declare_once() {
+            deferred.gpu_owned.push((shadow.clone(), address, len));
         }
     }
 
@@ -13355,6 +13398,16 @@ impl Meter {
                          copies): {}",
                         line as f64 * 100.0 / budget.max(1) as f64,
                         if weighed < effective { "room" } else { "no room, new textures wait" }
+                    );
+                }
+                if crate::gpu_owned::on() {
+                    let [claimed, reclaims, pulls, pull_us, saved] =
+                        crate::gpu_owned::STATS.each_ref().map(|c| c.load(Ordering::Relaxed));
+                    tracing::info!(
+                        "GPU-owned memory (VICTORY_GPU_OWNED=1), since the start: {claimed} claimed blocks, \
+                         {reclaims} zero-syscall reclaims, {pulls} on-demand pulls ({:.1} ms), {} MB readback skipped",
+                        pull_us as f64 / 1e3,
+                        saved >> 20
                     );
                 }
                 let first_full = crate::draw::HEAP_TEXTURES_FIRST_FULL.swap(0, Ordering::Relaxed);
