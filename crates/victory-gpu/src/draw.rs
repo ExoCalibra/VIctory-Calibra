@@ -672,6 +672,15 @@ pub(crate) struct State {
     host_roots: [usize; 2],
     host_heaps: [usize; 2],
     host_heaps_set: bool,
+    /// Cached `(console_va, host_gpu_va)` per `SLOT_TLAS_BASE..=SLOT_TLAS_MAX` (`t230..t241`)
+    /// so consecutive RT dispatches on the same `(HostList, epoch)` at the same
+    /// `tlas_version` skip `as_map.read()` and duplicate `list.keep` clones (PR #4144).
+    #[cfg(windows)]
+    last_tlas: [(u64, u64); 12],
+    #[cfg(windows)]
+    last_tlas_version: u64,
+    #[cfg(windows)]
+    last_tlas_list: (usize, u64),
     /// The host list's [`HostList::rests`] when this state last bound: a
     /// rest pipeline since replaced the pipeline and graphics root
     /// signature it bound (`crate::mesh_rest`).
@@ -1761,6 +1770,41 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     found
 }
 
+/// Resolves `console_va -> host_gpu_va` for TLAS root slot `slot_idx`, caching
+/// `(console_va, host_gpu_va)` while `list_id` (`(ptr, epoch)`) and `cur_ver`
+/// (`tlas_version`) match so consecutive RT dispatches skip `as_map.read()` and
+/// duplicate `list.keep` clones (PR #4144).
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+fn resolve_cached_tlas(
+    slots: &mut [(u64, u64); 12],
+    last_ver: &mut u64,
+    last_list: &mut (usize, u64),
+    slot_idx: usize,
+    cur_ver: u64,
+    list_id: (usize, u64),
+    console_va: u64,
+    fetch: impl FnOnce(u64) -> u64,
+) -> u64 {
+    if *last_ver != cur_ver || *last_list != list_id {
+        *slots = [(0, 0); 12];
+        *last_ver = cur_ver;
+        *last_list = list_id;
+    }
+    match slots.get(slot_idx).copied() {
+        Some((c_va, g_va)) if g_va != 0 && c_va == console_va => g_va,
+        _ => {
+            let g_va = fetch(console_va);
+            if g_va != 0
+                && let Some(entry) = slots.get_mut(slot_idx)
+            {
+                *entry = (console_va, g_va);
+            }
+            g_va
+        }
+    }
+}
+
 impl State {
     pub(crate) fn reset(&mut self, pipeline: This) {
         crate::descriptor::release_dynamic_many(&self.dynamic, true);
@@ -1797,6 +1841,12 @@ impl State {
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
         self.host_heaps_set = false;
+        #[cfg(windows)]
+        {
+            self.last_tlas = [(0, 0); 12];
+            self.last_tlas_version = 0;
+            self.last_tlas_list = (0, 0);
+        }
         self.fresh_tables.clear();
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
@@ -2111,6 +2161,12 @@ impl State {
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
         self.host_heaps_set = false;
+        #[cfg(windows)]
+        {
+            self.last_tlas = [(0, 0); 12];
+            self.last_tlas_version = 0;
+            self.last_tlas_list = (0, 0);
+        }
         if self.topology_set {
             self.set_topology(list, self.topology);
         }
@@ -2668,7 +2724,19 @@ impl State {
                             .iter()
                             .find(|&&(s, _, _)| s == slot)
                             .map_or(0, |&(_, table, dword)| self.view_address(compute, table, dword));
-                        let gpu = crate::hwrt::tlas_gpu_va(list, console_va);
+                        let slot_idx = usize::from(slot - victory_shader::emit::SLOT_TLAS_BASE);
+                        let cur_ver = crate::hwrt::tlas_version();
+                        let list_id = (std::ptr::from_ref(list) as usize, list.epoch());
+                        let gpu = resolve_cached_tlas(
+                            &mut self.last_tlas,
+                            &mut self.last_tlas_version,
+                            &mut self.last_tlas_list,
+                            slot_idx,
+                            cur_ver,
+                            list_id,
+                            console_va,
+                            |va| crate::hwrt::tlas_gpu_va(list, va),
+                        );
                         if gpu == 0 {
                             once!(slot, "a ray query without hardware ray tracing on: the dispatch is dropped");
                             return false;
@@ -7628,5 +7696,107 @@ mod zero_alloc_tests {
             fast_ns / DRAWS as f64,
             base_ns / fast_ns
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cached_tlas_slot_skips_redundant_lookups_and_invalidates_on_epoch_or_version() {
+        let mut s = super::State::default();
+        let mut lookups = 0u32;
+
+        let va0 = super::resolve_cached_tlas(
+            &mut s.last_tlas,
+            &mut s.last_tlas_version,
+            &mut s.last_tlas_list,
+            0,
+            7,
+            (0x1000, 1),
+            0xDEAD_0000,
+            |_| {
+                lookups += 1;
+                0xBEEF_0000
+            },
+        );
+        assert_eq!((va0, lookups), (0xBEEF_0000, 1));
+
+        let va1 = super::resolve_cached_tlas(
+            &mut s.last_tlas,
+            &mut s.last_tlas_version,
+            &mut s.last_tlas_list,
+            0,
+            7,
+            (0x1000, 1),
+            0xDEAD_0000,
+            |_| {
+                lookups += 1;
+                0xFFFF_FFFF
+            },
+        );
+        assert_eq!((va1, lookups), (0xBEEF_0000, 1));
+
+        let va_zero = super::resolve_cached_tlas(
+            &mut s.last_tlas,
+            &mut s.last_tlas_version,
+            &mut s.last_tlas_list,
+            1,
+            7,
+            (0x1000, 1),
+            0,
+            |_| {
+                lookups += 1;
+                0xE000_0000
+            },
+        );
+        assert_eq!((va_zero, lookups), (0xE000_0000, 2));
+        let va_zero_hit = super::resolve_cached_tlas(
+            &mut s.last_tlas,
+            &mut s.last_tlas_version,
+            &mut s.last_tlas_list,
+            1,
+            7,
+            (0x1000, 1),
+            0,
+            |_| {
+                lookups += 1;
+                0xFFFF_FFFF
+            },
+        );
+        assert_eq!((va_zero_hit, lookups), (0xE000_0000, 2));
+
+        let va_new_epoch = super::resolve_cached_tlas(
+            &mut s.last_tlas,
+            &mut s.last_tlas_version,
+            &mut s.last_tlas_list,
+            0,
+            7,
+            (0x1000, 2),
+            0xDEAD_0000,
+            |_| {
+                lookups += 1;
+                0xBEEF_0000
+            },
+        );
+        assert_eq!((va_new_epoch, lookups), (0xBEEF_0000, 3));
+        assert_eq!(s.last_tlas[1], (0, 0), "slot 1 must be cleared on epoch change");
+
+        let va_new_ver = super::resolve_cached_tlas(
+            &mut s.last_tlas,
+            &mut s.last_tlas_version,
+            &mut s.last_tlas_list,
+            0,
+            8,
+            (0x1000, 2),
+            0xDEAD_0000,
+            |_| {
+                lookups += 1;
+                0xBEEF_1000
+            },
+        );
+        assert_eq!((va_new_ver, lookups), (0xBEEF_1000, 4));
+
+        s.reset(std::ptr::null());
+        assert_eq!(s.last_tlas, [(0, 0); 12]);
+        assert_eq!(s.last_tlas_version, 0);
+        assert_eq!(s.last_tlas_list, (0, 0));
     }
 }

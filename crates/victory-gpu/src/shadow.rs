@@ -1006,6 +1006,13 @@ pub(crate) fn send_copied(dst: usize, len: usize) {
     }
 }
 
+/// Whether `buffer` is a window's that a longer window took the place of
+/// (always `false` on trees without in-place window replacement).
+#[inline]
+pub(crate) fn taken_over(_buffer: &ID3D12Resource) -> bool {
+    false
+}
+
 /// The copies in the card's memory (diagnostics: `crate::host::upcheck`).
 pub(crate) fn carded_copies() -> Vec<Arc<Shadow>> {
     CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(|(_, _, w)| w.upgrade()).collect()
@@ -3080,7 +3087,78 @@ fn writable_subranges(start: u64, len: u64) -> Option<Vec<(u64, u64)>> {
 ///   see what shaders wrote through title memory.
 fn wc_no_back() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WC_NO_BACK").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| {
+        hwrt_wc_no_back_allowed(
+            crate::hwrt::requested(),
+            hwrt_wc_mode(),
+            std::env::var_os("VICTORY_WC_NO_BACK").is_some_and(|v| v == "1"),
+        )
+    })
+}
+
+/// Under `VICTORY_HW_RT=1`, whether `VICTORY_WC_NO_BACK=1` leaves `>= min`
+/// write-combined shader writes on the card (`VICTORY_HWRT_WC_NO_BACK`:
+/// `1` default: leaves them unless a smaller sub-buffer copy overlaps the
+/// range; `2`: leaves all `>= min` WC shader writes; `0`: copies all back).
+/// PR #4759.
+fn hwrt_wc_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        std::env::var("VICTORY_HWRT_WC_NO_BACK")
+            .ok()
+            .and_then(|v| v.trim().parse::<u8>().ok())
+            .unwrap_or(1)
+    })
+}
+
+fn hwrt_wc_no_back_allowed(hwrt_requested: bool, hwrt_mode: u8, wc_asked: bool) -> bool {
+    wc_asked && (!hwrt_requested || hwrt_mode >= 1)
+}
+
+/// Maximum size of any registered title buffer in [`BUFFERS`], used to bound
+/// backward overlap scans in [`has_smaller_overlap`].
+static MAX_BUFFER_SIZE: AtomicU64 = AtomicU64::new(0);
+
+/// Zero-allocation check whether any registered title buffer (even before its
+/// `Shadow` is lazily created) or loose window strictly smaller than
+/// `owner_len` overlaps `[address, address + len)`.
+fn has_smaller_overlap(owner_start: u64, owner_len: u64, address: u64, len: u64) -> bool {
+    let Some(end) = address.checked_add(len.max(1)) else {
+        return false;
+    };
+    let owner_end = owner_start.saturating_add(owner_len);
+    {
+        let map = buffers_read();
+        for (&(start, _), entry) in map.range((address, 0)..(end, 0)) {
+            let sub_len = entry.end.saturating_sub(start);
+            if !(start == owner_start && entry.end == owner_end) && sub_len > 0 && sub_len < owner_len {
+                return true;
+            }
+        }
+        let lowest = address.saturating_sub(MAX_BUFFER_SIZE.load(Ordering::Relaxed));
+        for (&(start, _), entry) in map.range((lowest, 0)..(address, 0)).rev() {
+            if entry.end > address {
+                let sub_len = entry.end.saturating_sub(start);
+                if !(start == owner_start && entry.end == owner_end) && sub_len < owner_len {
+                    return true;
+                }
+            }
+        }
+    }
+    {
+        let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        for (&(_, bytes), _) in map.range((address, 0)..(end, 0)) {
+            if bytes < owner_len {
+                return true;
+            }
+        }
+        for (&(start, bytes), _) in map.range(..(address, 0)).rev().take(32) {
+            if start.saturating_add(bytes) > address && bytes < owner_len {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// The smallest copy whose shader writes [`wc_no_back`] leaves on the card,
@@ -4395,6 +4473,20 @@ impl Shadow {
         list.defer_gpu_write(self, address as usize, len as usize);
     }
 
+    /// Host-emitted GPU write (such as DXR postbuild size queries) that the
+    /// title's CPU explicitly expects to read back from title memory, even if
+    /// the destination resides inside a large write-combined buffer pool (PR #4759).
+    pub(crate) fn gpu_writes_back(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        if self.place.is_some() {
+            return;
+        }
+        self.written.store(true, Ordering::Relaxed);
+        let len = len.min(self.left(address));
+        if len > 0 {
+            list.defer_gpu_write(self, address as usize, len as usize);
+        }
+    }
+
     /// Shaders of `list` may write `[address, address + len)` through an
     /// unordered-access view. Unlike [`Shadow::gpu_writes`] (which also serves
     /// explicit host-recorded `CopyBufferRegion` destinations), this subtracts
@@ -4405,17 +4497,21 @@ impl Shadow {
         if self.place.is_some() {
             return;
         }
+        let clamped = len.min(self.left(address));
+        if clamped == 0 {
+            return;
+        }
         if (self.card.is_some() && wc_no_back() && self.len >= wc_no_back_min() || self.mapped && !self.window)
             && self.write_combined()
+            && !(crate::hwrt::requested()
+                && hwrt_wc_mode() == 1
+                && has_smaller_overlap(self.start, self.len, address, clamped))
         {
             self.written.store(true, Ordering::Relaxed);
-            WC_LEFT.fetch_add(len.min(self.left(address)), Ordering::Relaxed);
+            WC_LEFT.fetch_add(clamped, Ordering::Relaxed);
             return;
         }
-        let len = len.min(self.left(address));
-        if len == 0 {
-            return;
-        }
+        let len = clamped;
         if gpu_ro_skip()
             && let Some(ranges) = writable_subranges(address, len)
         {
@@ -6688,6 +6784,7 @@ fn buffers_read() -> std::sync::RwLockReadGuard<'static, BTreeMap<(u64, usize), 
 
 /// A title buffer exists at `start` (`len` bytes).
 pub(crate) fn register(resource: usize, start: u64, len: u64) {
+    MAX_BUFFER_SIZE.fetch_max(len, Ordering::Relaxed);
     buffers().insert(
         (start, resource),
         Entry {
@@ -8482,5 +8579,31 @@ mod arena_card_tests {
         assert_eq!(arenas.load(Ordering::Relaxed), 3 << 30);
         assert!(take_under(&arenas, 1 << 30, 4 << 30), "exactly the most fits");
         assert!(!take_under(&windows, 1, 1 << 30));
+    }
+
+    #[test]
+    fn hwrt_wc_mode_and_smaller_overlap_detect_inner_subbuffers() {
+        use super::{has_smaller_overlap, hwrt_wc_no_back_allowed, register, unregister};
+
+        assert!(!hwrt_wc_no_back_allowed(false, 1, false));
+        assert!(hwrt_wc_no_back_allowed(false, 0, true));
+        assert!(!hwrt_wc_no_back_allowed(true, 0, true));
+        assert!(hwrt_wc_no_back_allowed(true, 1, true));
+        assert!(hwrt_wc_no_back_allowed(true, 2, true));
+
+        let base = (1u64 << 46) - (16 << 20);
+        let outer_len = 2 << 20;
+        let inner_start = base + (512 << 10);
+        let inner_len = 64 << 10;
+        register(0x9001, base, outer_len);
+        register(0x9002, inner_start, inner_len);
+
+        assert!(has_smaller_overlap(base, outer_len, base, outer_len));
+        assert!(has_smaller_overlap(base, outer_len, inner_start + 4096, 4096));
+        assert!(!has_smaller_overlap(base, outer_len, base, 256 << 10));
+        assert!(!has_smaller_overlap(inner_start, inner_len, inner_start, inner_len));
+
+        unregister(0x9001, base);
+        unregister(0x9002, inner_start);
     }
 }

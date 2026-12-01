@@ -34,7 +34,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -195,7 +195,7 @@ const _: () = assert!(size_of::<XboxPrebuildInfo>() == 0x18);
 // Owned recording ops (safe across `VICTORY_THIN=1` worker threads)
 // ---------------------------------------------------------------------------
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 pub(crate) enum OwnedGeometry {
     Triangles {
         flags: u32,
@@ -492,17 +492,50 @@ fn decode_title_meshlet_ib(
         return None;
     }
     let vi_addr = ib.checked_add(vertex_indices_off)?;
-    // A triangle reaches at most `base_vi` (17 bits) + a 7-bit local index:
-    // no further than that is asked about (and made a mapping of the host's).
-    let max_vi_u16s = readable_len(vi_addr, (0x1_FFFF + 0x7F + 1) * 2) / 2;
-    if max_vi_u16s == 0 {
-        return None;
+    let base_ptr = ib as *const u8;
+    let packed_ptr = (ib + packed_tris_off) as *const u32;
+
+    // Decode reachable meshlet `base_vi` headers (`meshlet_id` is 11 bits) and
+    // compute the exact max `(base_vi + i_loc)` referenced by `tris` before calling
+    // `readable_len(vi_addr, ...)`, avoiding an unbounded 256 KiB `VirtualQuery` walk.
+    let reachable_meshlets = num_meshlets.min(2048) as usize;
+    let mut meshlet_base_vi = Vec::with_capacity(reachable_meshlets);
+    for m in 0..reachable_meshlets {
+        let m_off = 12usize + m * 16;
+        // SAFETY: `m < num_meshlets` is inside `[12, packed_tris_off)` verified by `title_readable`.
+        let (m0, m1) = unsafe {
+            let mp = base_ptr.add(m_off).cast::<u32>();
+            (mp.read_unaligned(), mp.add(1).read_unaligned())
+        };
+        meshlet_base_vi.push(((m0 << 2) & 0x1_0000) | (m1 & 0xFFFF));
     }
+
+    let mut needed_vi_u16s = 0u64;
+    for t in 0..tris as usize {
+        // SAFETY: `title_readable(ib, vertex_indices_off)` covers all packed tris.
+        let packed = unsafe { packed_ptr.add(t).read_unaligned() };
+        let meshlet_id = (packed >> 21) & 0x7FF;
+        if let Some(&base_vi) = meshlet_base_vi.get(meshlet_id as usize) {
+            let i0_loc = packed & 0x7F;
+            let i1_loc = (packed >> 7) & 0x7F;
+            let i2_loc = (packed >> 14) & 0x7F;
+            let max_loc = i0_loc.max(i1_loc).max(i2_loc);
+            needed_vi_u16s = needed_vi_u16s.max(u64::from(base_vi + max_loc) + 1);
+        }
+    }
+
+    let max_vi_u16s = if needed_vi_u16s > 0 {
+        let got = readable_len(vi_addr, needed_vi_u16s * 2) / 2;
+        if got == 0 {
+            return None;
+        }
+        got
+    } else {
+        0
+    };
 
     let stage_off = align_stage(stage);
     stage.reserve((tris as usize) * 6);
-    let base_ptr = ib as *const u8;
-    let packed_ptr = (ib + packed_tris_off) as *const u32;
     let vi_ptr = vi_addr as *const u16;
     let mut bad_tris = 0u32;
 
@@ -513,18 +546,11 @@ fn decode_title_meshlet_ib(
         let i1_loc = (packed >> 7) & 0x7F;
         let i2_loc = (packed >> 14) & 0x7F;
         let meshlet_id = (packed >> 21) & 0x7FF;
-        if meshlet_id >= num_meshlets {
+        let Some(&base_vi) = meshlet_base_vi.get(meshlet_id as usize) else {
             bad_tris += 1;
             stage.extend_from_slice(&[0u8; 6]);
             continue;
-        }
-        let m_off = 12usize + (meshlet_id as usize) * 16;
-        // SAFETY: `meshlet_id < num_meshlets` is inside `[12, packed_tris_off)`.
-        let (m0, m1) = unsafe {
-            let mp = base_ptr.add(m_off).cast::<u32>();
-            (mp.read_unaligned(), mp.add(1).read_unaligned())
         };
-        let base_vi = ((m0 << 2) & 0x1_0000) | (m1 & 0xFFFF);
         let max_loc = i0_loc.max(i1_loc).max(i2_loc);
         if u64::from(base_vi + max_loc) >= max_vi_u16s {
             bad_tris += 1;
@@ -583,13 +609,14 @@ fn decode_title_quant24_vb(
     stage: &mut Vec<u8>,
 ) -> Option<(u64, [f32; 3], [f32; 3], u32, [f32; 3])> {
     let actual_stride = (stride & 0x7FFF).max(8);
-    if vb_va < 0x20 || vcount == 0 || !title_readable(vb_va - 0x20, 0x20) {
+    if vb_va < 0x20 || vcount == 0 {
         return None;
     }
     let vbytes = u64::from(vcount.saturating_sub(1))
         .checked_mul(actual_stride)?
         .checked_add(8)?;
-    if !title_readable(vb_va, vbytes) {
+    let total = vbytes.checked_add(0x20)?;
+    if !title_readable(vb_va - 0x20, total) {
         return None;
     }
     // SAFETY: `title_readable(vb_va - 0x20, 0x20)` verified.
@@ -929,6 +956,7 @@ struct BlasLru {
     stamp: u32,
     /// Evicted BLASes an instance named: to build again.
     wanted: Vec<u64>,
+    wanted_set: std::collections::HashSet<u64>,
     /// Queued to be built again; counted when given.
     rebuilding: std::collections::HashSet<u64>,
 }
@@ -943,6 +971,7 @@ impl BlasLru {
             in_flight: std::collections::BTreeMap::new(),
             stamp: 0,
             wanted: Vec::new(),
+            wanted_set: std::collections::HashSet::new(),
             rebuilding: std::collections::HashSet::new(),
         }
     }
@@ -953,8 +982,21 @@ impl BlasLru {
         let key = b.dest_va;
         self.last.insert(key, frame);
         self.evicted.remove(&key);
+        let update_flag = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE.0 as u32;
+        if (b.flags & update_flag) != 0
+            && let Some(existing) = self.recipes.get_mut(&key)
+            && existing.geometries.len() == b.geometries.len()
+        {
+            existing.is_tlas = b.is_tlas;
+            existing.is_rehydrate = b.is_rehydrate;
+            existing.flags = b.flags & !update_flag;
+            existing.num_descs = b.num_descs;
+            existing.instance_descs_va = b.instance_descs_va;
+            existing.geometries.copy_from_slice(&b.geometries);
+            return;
+        }
         let mut recipe = b.clone();
-        recipe.flags &= !(D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE.0 as u32);
+        recipe.flags &= !update_flag;
         recipe.source_va = 0;
         recipe.postbuild = Vec::new();
         self.recipes.insert(key, recipe);
@@ -983,6 +1025,7 @@ impl BlasLru {
         self.evicted.retain(|&k, _| !gone(k));
         self.rebuilding.retain(|&k| !gone(k));
         self.wanted.retain(|&k| !gone(k));
+        self.wanted_set.retain(|&k| !gone(k));
     }
 
     /// A TLAS built at `frame` whose marks will come back: its stamp
@@ -1007,7 +1050,10 @@ impl BlasLru {
             }
             let last = self.last.entry(key).or_insert(frame);
             *last = (*last).max(frame);
-            if self.evicted.contains_key(&key) && !self.rebuilding.contains(&key) && !self.wanted.contains(&key) {
+            if self.evicted.contains_key(&key)
+                && !self.rebuilding.contains(&key)
+                && self.wanted_set.insert(key)
+            {
                 self.wanted.push(key);
             }
         }
@@ -1058,6 +1104,7 @@ impl BlasLru {
     /// The evicted BLASes named since, with what to build them from.
     fn take_wanted(&mut self) -> Vec<(u64, OwnedBuild)> {
         let wanted = std::mem::take(&mut self.wanted);
+        self.wanted_set.clear();
         let mut out = Vec::with_capacity(wanted.len());
         for key in wanted {
             if let Some(recipe) = self.evicted.remove(&key) {
@@ -1123,13 +1170,38 @@ impl Drop for Feedback {
         } else {
             LRU[6].fetch_add(1, Ordering::Relaxed);
         }
-        mgr.lru.lock().unwrap_or_else(|e| e.into_inner()).complete(self.stamp, used);
+        {
+            let mut lru = mgr.lru.lock().unwrap_or_else(|e| e.into_inner());
+            lru.complete(self.stamp, used);
+            mgr.evicted_len.store(lru.evicted.len(), Ordering::Relaxed);
+        }
         drop(table);
         if let Some(rb) = self.readback.take()
             && let Some(over) = mgr.readbacks.lock().unwrap_or_else(|e| e.into_inner()).give(self.bucket, rb)
         {
             retire_resource(over);
         }
+    }
+}
+
+/// Currently bound sanitize compute PSO across a `blas_work` batch so
+/// `SetComputeRootSignature` and `SetPipelineState` are not redundantly re-issued.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+enum SanitizePso {
+    #[default]
+    None,
+    ClampIb,
+    CopyVb,
+}
+
+impl SanitizePso {
+    /// Transitions to `want`, returning `(bind_root_sig, bind_pso)`.
+    fn transition(&mut self, want: SanitizePso) -> (bool, bool) {
+        debug_assert_ne!(want, SanitizePso::None);
+        let bind_root = *self == SanitizePso::None;
+        let bind_pso = *self != want;
+        *self = want;
+        (bind_root, bind_pso)
     }
 }
 
@@ -1144,6 +1216,13 @@ struct Work {
     /// (`NON_PIXEL_SHADER_RESOURCE`) before them, unordered access again
     /// after.
     touched: Vec<ID3D12Resource>,
+    /// Newly populated persistent static-IB buffers written in `UNORDERED_ACCESS`
+    /// during this batch: transitioned once to `NON_PIXEL_SHADER_RESOURCE` at flush
+    /// and kept there permanently for future refits.
+    newly_cached: Vec<ID3D12Resource>,
+    /// Intra-batch deduplication of `(ib_va, icount, ifmt, eff_vc) -> dst_gpu_va`
+    /// before persistent `ClampedIb::ready` flips past its fence.
+    batch_ibs: HashMap<(u64, u32, i32, u32), u64>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1243,18 +1322,24 @@ struct Waiting<T> {
     item: T,
     job: BlasJob,
     bytes: u64,
+    seq: u64,
 }
 
 /// Requests waiting for a later frame, by destination, in order of first
 /// request.
 struct Backlog<T> {
-    order: std::collections::VecDeque<u64>,
+    order: std::collections::VecDeque<(u64, u64)>,
     items: HashMap<u64, Waiting<T>>,
+    next_seq: u64,
 }
 
 impl<T> Backlog<T> {
     fn new() -> Self {
-        Backlog { order: std::collections::VecDeque::new(), items: HashMap::new() }
+        Backlog {
+            order: std::collections::VecDeque::new(),
+            items: HashMap::new(),
+            next_seq: 0,
+        }
     }
 
     fn len(&self) -> usize {
@@ -1270,24 +1355,36 @@ impl<T> Backlog<T> {
     }
 
     fn keys(&self) -> impl Iterator<Item = u64> + '_ {
-        self.order.iter().copied()
+        self.order.iter().filter_map(|&(k, s)| {
+            self.items
+                .get(&k)
+                .is_some_and(|w| w.seq == s)
+                .then_some(k)
+        })
     }
 
     /// `item` waits; a newer request for the same destination replaces what
     /// waits there, at its first place. Whether it is new.
     fn push(&mut self, key: u64, item: T, job: BlasJob, bytes: u64) -> bool {
         if let Some(w) = self.items.get_mut(&key) {
-            *w = Waiting { item, job, bytes };
+            *w = Waiting { item, job, bytes, seq: w.seq };
             return false;
         }
-        self.order.push_back(key);
-        self.items.insert(key, Waiting { item, job, bytes });
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        if self.order.len() > self.items.len().saturating_mul(2) + 64 {
+            let items = &self.items;
+            self.order.retain(|&(k, s)| items.get(&k).is_some_and(|w| w.seq == s));
+        }
+        self.order.push_back((key, seq));
+        self.items.insert(key, Waiting { item, job, bytes, seq });
         true
     }
 
+    /// Lazy O(1) removal: stale `(key, seq)` entries in `self.order` are skipped
+    /// on `take` / `keys` without linear `VecDeque::retain` scans.
     fn remove(&mut self, key: u64) -> Option<(T, BlasJob, u64)> {
         let w = self.items.remove(&key)?;
-        self.order.retain(|&k| k != key);
         Some((w.item, w.job, w.bytes))
     }
 
@@ -1296,16 +1393,16 @@ impl<T> Backlog<T> {
     fn take(&mut self, budget: &mut Budget) -> Vec<(u64, T, BlasJob)> {
         let mut out = Vec::new();
         let (mut builds_stopped, mut refits_stopped) = (false, false);
-        let mut kept = std::collections::VecDeque::with_capacity(self.order.len());
-        while let Some(key) = self.order.pop_front() {
+        let mut kept = std::collections::VecDeque::with_capacity(self.items.len());
+        while let Some((key, seq)) = self.order.pop_front() {
+            let (job, bytes) = match self.items.get(&key) {
+                Some(w) if w.seq == seq => (w.job, w.bytes),
+                _ => continue,
+            };
             if builds_stopped && refits_stopped {
-                kept.push_back(key);
+                kept.push_back((key, seq));
                 continue;
             }
-            let (job, bytes) = match self.items.get(&key) {
-                Some(w) => (w.job, w.bytes),
-                None => continue,
-            };
             let stopped = if job == BlasJob::Refit { &mut refits_stopped } else { &mut builds_stopped };
             if !*stopped && budget.admit(job, bytes) {
                 if let Some(w) = self.items.remove(&key) {
@@ -1313,7 +1410,7 @@ impl<T> Backlog<T> {
                 }
             } else {
                 *stopped = true;
-                kept.push_back(key);
+                kept.push_back((key, seq));
             }
         }
         self.order = kept;
@@ -1325,7 +1422,7 @@ impl<T> Backlog<T> {
         let before = self.items.len();
         self.items.retain(|&k, _| keep(k));
         let items = &self.items;
-        self.order.retain(|k| items.contains_key(k));
+        self.order.retain(|&(k, s)| items.get(&k).is_some_and(|w| w.seq == s));
         before - self.items.len()
     }
 }
@@ -1719,6 +1816,41 @@ struct ScratchPool {
 // free-threaded; accessed under `Mutex`.
 unsafe impl Send for ScratchPool {}
 
+type GivenTable = Arc<Mutex<Option<Arc<BlasRefs>>>>;
+
+struct SharedTableTargets {
+    done: bool,
+    targets: Vec<(u64, GivenTable)>,
+}
+
+struct PendingTableUpload {
+    list_id: (usize, u64),
+    frame: u64,
+    record_ver: u64,
+    cap: u32,
+    buffer: ID3D12Resource,
+    gpu_va: u64,
+    shared: Arc<Mutex<SharedTableTargets>>,
+}
+
+// SAFETY: D3D12 resources are free-threaded; accessed under `blas_table` mutex.
+unsafe impl Send for PendingTableUpload {}
+
+struct ClearPendingTable {
+    list_id: (usize, u64),
+}
+
+impl Drop for ClearPendingTable {
+    fn drop(&mut self) {
+        if let Some(mgr) = manager() {
+            let mut cached = mgr.blas_table.lock().unwrap_or_else(|e| e.into_inner());
+            if cached.pending.as_ref().is_some_and(|p| p.list_id == self.list_id) {
+                cached.pending = None;
+            }
+        }
+    }
+}
+
 /// CPU-cached linear-probing BLAS remap hash table (`console_va -> host_va`).
 /// Rebuilt in cached RAM only when `as_map_version` changes, then copied
 /// sequentially (write-only) into each TLAS upload buffer with zero WC reads.
@@ -1729,6 +1861,138 @@ struct CachedBlasTable {
     entries: Vec<[u64; 2]>,
     /// The buffers of the BLASes in `entries`.
     refs: Option<Arc<BlasRefs>>,
+    /// Active `plane_upload` shared by consecutive TLAS builds on the same
+    /// command list at the same `as_map_version`.
+    pending: Option<PendingTableUpload>,
+}
+
+/// Maximum VRAM kept for cached clamped static `R32_UINT` index buffers.
+const CLAMPED_IB_BUDGET: u64 = 64 << 20;
+const CLAMPED_IB_MAX_ENTRIES: usize = 4096;
+
+type ClampedIbKey = (u64, u32, i32, u32);
+
+struct ClampedIbBuf(ID3D12Resource);
+
+// SAFETY: D3D12 resources are free-threaded.
+unsafe impl Send for ClampedIbBuf {}
+// SAFETY: as above.
+unsafe impl Sync for ClampedIbBuf {}
+
+impl Drop for ClampedIbBuf {
+    fn drop(&mut self) {
+        retire_resource(self.0.clone());
+    }
+}
+
+struct ClampedIb<B = ClampedIbBuf> {
+    buffer: B,
+    gpu_va: u64,
+    bytes: u64,
+    shadow: std::sync::Weak<crate::shadow::Shadow>,
+    /// Set once the command list that populated and transitioned `buffer` to
+    /// `NON_PIXEL_SHADER_RESOURCE` has retired past its GPU fence.
+    ready: AtomicBool,
+    last_frame: AtomicU64,
+}
+
+struct ClampedIbReady<B = ClampedIbBuf>(Arc<ClampedIb<B>>);
+
+impl<B> Drop for ClampedIbReady<B> {
+    fn drop(&mut self) {
+        self.0.ready.store(true, Ordering::Release);
+    }
+}
+
+struct ClampedIbCache<B = ClampedIbBuf> {
+    map: HashMap<ClampedIbKey, Arc<ClampedIb<B>>>,
+    total_bytes: u64,
+}
+
+impl<B> Default for ClampedIbCache<B> {
+    fn default() -> Self {
+        Self {
+            map: HashMap::new(),
+            total_bytes: 0,
+        }
+    }
+}
+
+impl<B> ClampedIbCache<B> {
+    /// Inserts `entry` for `key` and trims least-recently-used entries down to
+    /// the 75% watermark when `total_bytes > budget` or `map.len() > max_entries`.
+    /// Returns evicted entries so the caller can drop them outside the write lock.
+    fn insert(
+        &mut self,
+        key: ClampedIbKey,
+        entry: Arc<ClampedIb<B>>,
+        budget: u64,
+        max_entries: usize,
+    ) -> Vec<Arc<ClampedIb<B>>> {
+        let mut trimmed = Vec::new();
+        let alloc_bytes = entry.bytes;
+        if let Some(old) = self.map.insert(key, entry) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
+            trimmed.push(old);
+        }
+        self.total_bytes = self.total_bytes.saturating_add(alloc_bytes);
+        if self.total_bytes > budget || self.map.len() > max_entries {
+            let target_bytes = (budget * 3) / 4;
+            let target_len = (max_entries * 3) / 4;
+            let mut order: Vec<(u64, ClampedIbKey)> = self
+                .map
+                .iter()
+                .map(|(&k, v)| (v.last_frame.load(Ordering::Relaxed), k))
+                .collect();
+            order.sort_unstable();
+            for (_, k) in order {
+                if self.total_bytes <= target_bytes && self.map.len() <= target_len {
+                    break;
+                }
+                if k == key {
+                    continue;
+                }
+                if let Some(gone) = self.map.remove(&k) {
+                    self.total_bytes = self.total_bytes.saturating_sub(gone.bytes);
+                    trimmed.push(gone);
+                }
+            }
+        }
+        trimmed
+    }
+
+    /// Removes `key` only if it still points to `expected`, avoiding clobbering
+    /// a fresh entry inserted concurrently between read and write locks.
+    fn remove_if_same(
+        &mut self,
+        key: &ClampedIbKey,
+        expected: &Arc<ClampedIb<B>>,
+    ) -> Option<Arc<ClampedIb<B>>> {
+        let same = self.map.get(key).is_some_and(|cur| Arc::ptr_eq(cur, expected));
+        if !same {
+            return None;
+        }
+        let old = self.map.remove(key)?;
+        self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
+        Some(old)
+    }
+
+    /// Removes all entries whose guest index buffer address falls in `[lo, hi)`.
+    fn invalidate_range(&mut self, lo: u64, hi: u64) -> Vec<Arc<ClampedIb<B>>> {
+        let mut freed = Vec::new();
+        let mut removed_bytes = 0u64;
+        self.map.retain(|&(ib_va, ..), entry| {
+            if lo <= ib_va && ib_va < hi {
+                removed_bytes = removed_bytes.saturating_add(entry.bytes);
+                freed.push(entry.clone());
+                false
+            } else {
+                true
+            }
+        });
+        self.total_bytes = self.total_bytes.saturating_sub(removed_bytes);
+        freed
+    }
 }
 
 struct DecodedIb {
@@ -1763,13 +2027,20 @@ struct HwRtManager {
     leases: Mutex<LeasePool<ID3D12Resource>>,
     empty_tlas: Arc<HostAs>,
     as_map: RwLock<HashMap<u64, Arc<HostAs>>>,
+    as_map_len: AtomicUsize,
     /// Monotonically incremented whenever a BLAS `console_va -> host_va`
     /// mapping is inserted, replaced with a new GPU VA, copied, or evicted.
     as_map_version: AtomicU64,
+    /// Monotonically incremented whenever a TLAS is built, copied, or freed so
+    /// `draw.rs` can cache `(console_va, host_gpu_va)` per root slot lock-free.
+    tlas_version: AtomicU64,
     blas_table: Mutex<CachedBlasTable>,
     /// Cache of decoded title meshlet index buffers (`(ib_va, icount, vcount, flip)` -> UPLOAD buffer).
     /// Skinned dynamic BLAS updates reuse the same immutable meshlet IB every frame.
     decoded_ibs: RwLock<HashMap<(u64, u32, u32, bool), Arc<DecodedIb>>>,
+    /// Cache of clamped static `R32_UINT` GPU index buffers (`(ib_va, icount, ifmt, eff_vc)` -> DEFAULT buffer)
+    /// across `PERFORM_UPDATE` refits when `!sh.written()`.
+    clamped_ibs: RwLock<ClampedIbCache>,
     /// Cache of scanned `max_idx` for standard (non-meshlet) index buffers so
     /// per-frame dynamic BLAS updates skip `VirtualQuery` + linear CPU scans.
     /// Only a hint for widening `VertexCount`: every build's indices are
@@ -1779,9 +2050,11 @@ struct HwRtManager {
     /// BLAS requests past the frame's budget (#3706). Lock order:
     /// `blas_table`, this, `as_map`.
     queue: Mutex<BlasQueue>,
+    waiting_len: AtomicUsize,
     /// The BLAS budget's LRU (#3706). Lock order: `blas_table`, `queue`,
     /// this, `as_map`.
     lru: Mutex<BlasLru>,
+    evicted_len: AtomicUsize,
     /// Readback buffers for the TLASes' marks ([`Feedback`]).
     readbacks: Mutex<LeasePool<ID3D12Resource>>,
     /// The BLAS budget in bytes and the frame it was looked at.
@@ -2140,9 +2413,12 @@ impl HwRtManager {
             leases: Mutex::new(LeasePool::new()),
             empty_tlas,
             as_map: RwLock::new(HashMap::new()),
+            as_map_len: AtomicUsize::new(0),
             as_map_version: AtomicU64::new(1),
+            tlas_version: AtomicU64::new(1),
             blas_table: Mutex::new(CachedBlasTable::default()),
             decoded_ibs: RwLock::new(HashMap::new()),
+            clamped_ibs: RwLock::new(ClampedIbCache::default()),
             validated_ibs: RwLock::new(HashMap::new()),
             pool: Mutex::new(ScratchPool {
                 postbuild,
@@ -2150,7 +2426,9 @@ impl HwRtManager {
                 stats_rb,
             }),
             queue: Mutex::new(BlasQueue { budget: Budget::new(CAPS), waiting: Backlog::new() }),
+            waiting_len: AtomicUsize::new(0),
             lru: Mutex::new(BlasLru::new(BLAS_KEEP_FRAMES)),
+            evicted_len: AtomicUsize::new(0),
             readbacks: Mutex::new(LeasePool::new()),
             blas_budget: Mutex::new((BLAS_BUDGET_LEAST, u64::MAX)),
         })
@@ -2357,6 +2635,8 @@ impl HwRtManager {
             }
             LRU[1].fetch_add(bytes, Ordering::Relaxed);
         }
+        self.as_map_len.store(map.len(), Ordering::Relaxed);
+        self.evicted_len.store(lru.evicted.len(), Ordering::Relaxed);
         drop(map);
         drop(lru);
         self.as_map_version.fetch_add(1, Ordering::Release);
@@ -2386,11 +2666,14 @@ impl HwRtManager {
         Some(va)
     }
     /// One of `SANITIZE_HLSL`'s copies: `count` threads from `src` (any
-    /// 4-byte aligned card address) to `dst` (16-byte aligned).
+    /// 4-byte aligned card address) to `dst` (16-byte aligned). Deduplicates
+    /// `SetComputeRootSignature` and `SetPipelineState` across a `blas_work` batch.
     #[allow(clippy::too_many_arguments)]
     fn sanitize(
         &self,
         list4: &ID3D12GraphicsCommandList4,
+        cur_pso: &mut SanitizePso,
+        want: SanitizePso,
         pso: &ID3D12PipelineState,
         src: u64,
         dst: u64,
@@ -2399,12 +2682,17 @@ impl HwRtManager {
         mode: u32,
     ) {
         let params: [u32; 4] = [count, limit, (src & 15) as u32, mode];
+        let (bind_root, bind_pso) = cur_pso.transition(want);
         // SAFETY: open list; the source is a shadow kept on the list, the
-        // destination a lease it holds; the title's binding is set again
+        // destination a lease/buffer it holds; the title's binding is set again
         // after it (`bound`).
         unsafe {
-            list4.SetComputeRootSignature(&self.sanitize_root);
-            list4.SetPipelineState(pso);
+            if bind_root {
+                list4.SetComputeRootSignature(&self.sanitize_root);
+            }
+            if bind_pso {
+                list4.SetPipelineState(pso);
+            }
             list4.SetComputeRoot32BitConstants(0, 4, params.as_ptr().cast(), 0);
             list4.SetComputeRootShaderResourceView(1, src & !15);
             list4.SetComputeRootUnorderedAccessView(2, dst);
@@ -2514,13 +2802,109 @@ impl HwRtManager {
         {
             let mut map = self.as_map.write().unwrap_or_else(|e| e.into_inner());
             map.insert(console_va, entry.clone());
+            self.as_map_len.store(map.len(), Ordering::Relaxed);
         }
         if kind == AsKind::Blas {
             self.as_map_version.fetch_add(1, Ordering::Release);
         } else {
+            self.tlas_version.fetch_add(1, Ordering::Release);
             crate::descriptor::refresh_tlas_views(console_va, entry.gpu_va, &entry.buffer);
         }
         Some(entry)
+    }
+
+    /// Acquires a BLAS remap table upload buffer for `list`, reusing the active
+    /// `plane_upload` across consecutive TLAS builds on the same command list
+    /// when `as_map_version` has not changed.
+    fn acquire_blas_table(
+        &self,
+        list: &HostList,
+        min_cap: u32,
+        tlas_va: u64,
+        given: GivenTable,
+    ) -> Option<(ID3D12Resource, u64, u32)> {
+        let list_id = (std::ptr::from_ref(list) as usize, list.epoch());
+        let frame = crate::frame::current();
+        let record_ver = self.as_map_version.load(Ordering::Acquire);
+        {
+            let cached = self.blas_table.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(p) = &cached.pending
+                && p.list_id == list_id
+                && p.frame == frame
+                && p.record_ver == record_ver
+                && p.cap >= min_cap
+            {
+                let mut sh = p.shared.lock().unwrap_or_else(|e| e.into_inner());
+                if !sh.done {
+                    sh.targets.push((tlas_va, given));
+                    return Some((p.buffer.clone(), p.gpu_va, p.cap));
+                }
+            }
+        }
+        let cap = min_cap;
+        let table_bytes = u64::from(cap) * 16;
+        let shared = Arc::new(Mutex::new(SharedTableTargets {
+            done: false,
+            targets: vec![(tlas_va, given)],
+        }));
+        let shared_cb = shared.clone();
+        let table_buf = list.plane_upload(table_bytes, (0, 0), move |dst_ptr| {
+            let Some(mgr) = manager() else { return };
+            let t0 = std::time::Instant::now();
+            let targets = {
+                let mut sh = shared_cb.lock().unwrap_or_else(|e| e.into_inner());
+                sh.done = true;
+                sh.targets.clone()
+            };
+            {
+                let mut cached = mgr.blas_table.lock().unwrap_or_else(|e| e.into_inner());
+                if cached
+                    .pending
+                    .as_ref()
+                    .is_some_and(|p| p.list_id == list_id && p.record_ver == record_ver)
+                {
+                    cached.pending = None;
+                }
+            }
+            let refs = mgr.fill_blas_table(cap, dst_ptr as *mut [u64; 2]);
+            for (_, g) in &targets {
+                *g.lock().unwrap_or_else(|e| e.into_inner()) = Some(refs.clone());
+            }
+            // Each TLAS keeps the BLASes the table names until its next build.
+            let mut retired = Vec::new();
+            {
+                let map = mgr.as_map.read().unwrap_or_else(|e| e.into_inner());
+                for &(va, _) in &targets {
+                    let old = match map.get(&va).filter(|e| e.kind == AsKind::Tlas) {
+                        Some(tlas) => tlas.refs.lock().unwrap_or_else(|e| e.into_inner()).replace(refs.clone()),
+                        None => Some(refs.clone()),
+                    };
+                    if let Some(old) = old {
+                        retired.push(old);
+                    }
+                }
+            }
+            for old in retired {
+                retire(old);
+            }
+            STATS[13].fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+        })?;
+        // SAFETY: live upload buffer kept on `list`.
+        let gpu_va = unsafe { table_buf.GetGPUVirtualAddress() };
+        {
+            let mut cached = self.blas_table.lock().unwrap_or_else(|e| e.into_inner());
+            cached.pending = Some(PendingTableUpload {
+                list_id,
+                frame,
+                record_ver,
+                cap,
+                buffer: table_buf.clone(),
+                gpu_va,
+                shared,
+            });
+        }
+        list.hold(Box::new(ClearPendingTable { list_id }));
+        Some((table_buf, gpu_va, cap))
     }
 
     /// Populates `dst_ptr` (write-combined `UPLOAD` buffer of `cap` `[u64; 2]`
@@ -2745,9 +3129,13 @@ impl HwRtManager {
         // The sanitised copies, written by `SANITIZE_HLSL` in unordered
         // access, are read by the builds as their inputs: readable for them
         // (the transition waits for the writes), unordered access again after.
+        // Persistent `newly_cached` static IBs stay in `NON_PIXEL_SHADER_RESOURCE`.
         let touched = std::mem::take(&mut work.touched);
+        let newly_cached = std::mem::take(&mut work.newly_cached);
+        work.batch_ibs.clear();
         let to_read: Vec<D3D12_RESOURCE_BARRIER> = touched
             .iter()
+            .chain(newly_cached.iter())
             .map(|b| {
                 crate::host::transition(
                     b,
@@ -3042,7 +3430,12 @@ impl HwRtManager {
                 // Once a frame (#3706): the evicted BLASes an instance named
                 // wait for their build again, behind those waiting; then,
                 // past the BLAS budget, the least recently named go.
-                let wanted = self.lru.lock().unwrap_or_else(|e| e.into_inner()).take_wanted();
+                let wanted = {
+                    let mut lru = self.lru.lock().unwrap_or_else(|e| e.into_inner());
+                    let w = lru.take_wanted();
+                    self.evicted_len.store(lru.evicted.len(), Ordering::Relaxed);
+                    w
+                };
                 for (key, recipe) in wanted {
                     LRU[3].fetch_add(1, Ordering::Relaxed);
                     let (job, bytes) = (self.job_of(&recipe), input_bytes(&recipe));
@@ -3063,6 +3456,7 @@ impl HwRtManager {
                 for b in new.iter().filter(|b| b.dest_va != 0 && !b.is_tlas) {
                     lru.asked(b, frame);
                 }
+                self.evicted_len.store(lru.evicted.len(), Ordering::Relaxed);
             }
             for b in new {
                 if b.dest_va == 0 || b.is_tlas {
@@ -3101,7 +3495,9 @@ impl HwRtManager {
                     moved |= waiting.push(key, b, job, bytes);
                 }
             }
-            BUDGET[8].fetch_max(waiting.len() as u64, Ordering::Relaxed);
+            let wait_now = waiting.len();
+            self.waiting_len.store(wait_now, Ordering::Relaxed);
+            BUDGET[8].fetch_max(wait_now as u64, Ordering::Relaxed);
             {
                 let mut lru = self.lru.lock().unwrap_or_else(|e| e.into_inner());
                 if !lru.rebuilding.is_empty() {
@@ -3125,6 +3521,7 @@ impl HwRtManager {
         let parts = chunks(&bytes, CHUNK_BUILDS, CHUNK_BYTES);
         let count = parts.len();
         let mut go = go.into_iter();
+        let mut cur_pso = SanitizePso::None;
         for (k, r) in parts.into_iter().enumerate() {
             let chunk: Vec<(OwnedBuild, BlasJob, u64)> = go.by_ref().take(r.len()).collect();
             BUDGET[4].fetch_add(1, Ordering::Relaxed);
@@ -3147,7 +3544,7 @@ impl HwRtManager {
             #[cfg(not(feature = "diagnostics"))]
             let _ = (k, count);
             let builds: Vec<OwnedBuild> = chunk.into_iter().map(|c| c.0).collect();
-            self.execute_blas_batch(list, bound, &builds);
+            self.execute_blas_batch(list, bound, &mut cur_pso, &builds);
         }
     }
 
@@ -3162,7 +3559,9 @@ impl HwRtManager {
                 q.budget.force(*job, *bytes);
                 BUDGET[5].fetch_add(1, Ordering::Relaxed);
             }
-            (from, q.waiting.remove(dest).is_some())
+            let dropped = q.waiting.remove(dest).is_some();
+            self.waiting_len.store(q.waiting.len(), Ordering::Relaxed);
+            (from, dropped)
         };
         if from.is_some() || dropped {
             self.as_map_version.fetch_add(1, Ordering::Release);
@@ -3171,13 +3570,20 @@ impl HwRtManager {
             BUDGET[4].fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             list.note_op(|| format!("hardware RT: BLAS chunk for a copy: 1 waiting build {src:#x} (to {dest:#x})"));
-            self.execute_blas_batch(list, bound, std::slice::from_ref(&b));
+            let mut cur_pso = SanitizePso::None;
+            self.execute_blas_batch(list, bound, &mut cur_pso, std::slice::from_ref(&b));
         }
     }
 
     /// `bound`: set when it bound a pipeline of its own (the sanitising
     /// copies; the title's is set again before its next dispatch).
-    fn execute_blas_batch(&self, list: &HostList, bound: &mut bool, builds: &[OwnedBuild]) {
+    fn execute_blas_batch(
+        &self,
+        list: &HostList,
+        bound: &mut bool,
+        cur_pso: &mut SanitizePso,
+        builds: &[OwnedBuild],
+    ) {
         let _span = crate::timeline::span("hwrt: BLAS batch");
         let Some(list4) = list.list4() else {
             return;
@@ -3199,6 +3605,9 @@ impl HwRtManager {
             // Clear PERFORM_UPDATE during geometry preparation; `flush_blas_batch`
             // re-enables it only when DXR 1.1 flag/topology parity is verified.
             flags.0 &= !D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE.0;
+            let cache_static_ib = was_update_req
+                || (flags.0 & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0)
+                    != 0;
 
             let mut host_geoms: Vec<D3D12_RAYTRACING_GEOMETRY_DESC> =
                 Vec::with_capacity(b.geometries.len());
@@ -3211,7 +3620,17 @@ impl HwRtManager {
                 let gi = host_geoms.len();
                 match *g {
                     OwnedGeometry::Triangles { flags: gflags, index_buffer, .. } => {
-                        match self.prepare_triangles(list, &list4, bound, b, g, &mut stage, &mut work, was_update_req) {
+                        match self.prepare_triangles(
+                            list,
+                            &list4,
+                            bound,
+                            cur_pso,
+                            b,
+                            g,
+                            &mut stage,
+                            &mut work,
+                            cache_static_ib,
+                        ) {
                             Some((desc, staged)) => {
                                 for (bit, kind) in [(1u8, 1u8), (2, 2), (4, 3)] {
                                     if staged & bit != 0 {
@@ -3309,11 +3728,12 @@ impl HwRtManager {
         list: &HostList,
         list4: &ID3D12GraphicsCommandList4,
         bound: &mut bool,
+        cur_pso: &mut SanitizePso,
         b: &OwnedBuild,
         g: &OwnedGeometry,
         stage: &mut Vec<u8>,
         work: &mut Work,
-        was_update_req: bool,
+        cache_static_ib: bool,
     ) -> Option<(D3D12_RAYTRACING_GEOMETRY_DESC, u8)> {
         let OwnedGeometry::Triangles {
             flags: gflags,
@@ -3340,6 +3760,7 @@ impl HwRtManager {
 
         // Where the vertices come from: decoded into `stage` (sane already),
         // or the title's buffer on the card.
+        let mut vb_shadow: Option<Arc<crate::shadow::Shadow>> = None;
         let (mut vfmt, mut host_vb, mut vstride, vb_staged) = if vertex_format == TITLE_QUANT24_VFMT {
             let Some((vb_off, bias, scale, swizzle, first_pos)) =
                 decode_title_quant24_vb(vertex_buffer, vertex_count, actual_stride, stage)
@@ -3401,6 +3822,7 @@ impl HwRtManager {
             if host_vb == 0 || !host_vb.is_multiple_of(valign) || !vstride.is_multiple_of(valign) {
                 return None;
             }
+            vb_shadow = Some(sh);
             (vfmt, host_vb, vstride, false)
         };
 
@@ -3451,99 +3873,225 @@ impl HwRtManager {
                     return None;
                 }
                 let icount = (index_count / 3) * 3;
-                let isize = if ifmt == DXGI_FORMAT_R16_UINT { 2u64 } else { 4u64 };
-                let ibytes = u64::from(icount).saturating_mul(isize).max(4);
-                let sh = crate::shadow::find(index_buffer, ibytes)?;
-                sh.refresh(list, index_buffer, ibytes);
-                list.keep(&sh.buffer);
-                let host_ib = sh.gpu(index_buffer);
-                if host_ib == 0 || !host_ib.is_multiple_of(isize) {
-                    return None;
-                }
-                let mut eff_vc = vertex_count;
-                // Shared terrain/patch pools sometimes pass a sub-patch
-                // `vertex_count` smaller than `max_idx + 1`: widen the vertex
-                // count when the same shadow buffer covers it. What the CPU
-                // reads is a hint only (a buffer it cannot read, or one the
-                // card writes, may hold other indices): the indices the build
-                // reads are clamped on the card against the count given.
-                let ib_key = (index_buffer, icount, ifmt.0);
-                let cached_max = if was_update_req {
-                    self.validated_ibs.read().unwrap_or_else(|e| e.into_inner()).get(&ib_key).copied()
-                } else {
-                    None
-                };
-                let scanned_max = if let Some(m) = cached_max {
-                    Some(m)
-                } else if title_readable(index_buffer, ibytes) {
-                    let m: u32 = if ifmt == DXGI_FORMAT_R16_UINT {
-                        // SAFETY: `title_readable` verified `ibytes`.
-                        unsafe { std::slice::from_raw_parts(index_buffer as *const u16, icount as usize) }
-                            .iter()
-                            .copied()
-                            .max()
-                            .map_or(0, u32::from)
-                    } else {
-                        // SAFETY: `title_readable` verified `ibytes`.
-                        unsafe { std::slice::from_raw_parts(index_buffer as *const u32, icount as usize) }
-                            .iter()
-                            .copied()
-                            .max()
-                            .unwrap_or(0)
-                    };
-                    if !b.is_rehydrate {
-                        self.validated_ibs.write().unwrap_or_else(|e| e.into_inner()).insert(ib_key, m);
-                    }
-                    Some(m)
-                } else {
-                    None
-                };
-                if let Some(max_idx) = scanned_max
-                    && max_idx >= vertex_count
-                {
-                    let exp_vc = max_idx.saturating_add(1);
-                    let exp_bytes = u64::from(max_idx)
-                        .saturating_mul(vstride)
-                        .saturating_add(format_bytes(vfmt).max(vstride));
-                    if !vb_staged
-                        && let Some(sh_exp) = crate::shadow::find(vertex_buffer, exp_bytes)
-                        && sh_exp.gpu(vertex_buffer) == host_vb
-                    {
-                        sh_exp.refresh(list, vertex_buffer, exp_bytes);
-                        list.keep(&sh_exp.buffer);
-                        eff_vc = exp_vc;
-                    } else {
-                        // Before, the whole geometry was left out (and those
-                        // after it took its `GeometryIndex`): now only its
-                        // triangles past the vertex count degenerate.
-                        SANITY[3].fetch_add(1, Ordering::Relaxed);
-                        static OOB_IB: AtomicU64 = AtomicU64::new(0);
-                        if OOB_IB.fetch_add(1, Ordering::Relaxed) < 16 {
-                            tracing::warn!(
-                                rehydrate = b.is_rehydrate,
-                                dest = format_args!("{:#x}", b.dest_va),
-                                console_ifmt = index_format,
-                                vertex_count,
-                                icount,
-                                max_idx,
-                                "hwrt: BLAS index past the vertex count; those triangles degenerate"
-                            );
-                        }
-                    }
-                }
-                // The build's indices: the title's copied on the card, each
-                // triangle naming a vertex at or past `eff_vc` made `0,0,0`.
                 let tris = icount / 3;
                 if tris > SANITIZE_MOST {
                     return None;
                 }
-                let dst = self.work(list, work, u64::from(tris) * 12)?;
-                #[cfg(feature = "diagnostics")]
-                list.note_op(|| format!("hardware RT: index clamp, {tris} triangles, {eff_vc} vertices"));
-                self.sanitize(list4, &self.clamp_ib_pso, host_ib, dst, tris, eff_vc, u32::from(isize == 4));
-                *bound = true;
-                SANITY[0].fetch_add(1, Ordering::Relaxed);
-                (dst, icount, DXGI_FORMAT_R32_UINT, eff_vc)
+                let isize = if ifmt == DXGI_FORMAT_R16_UINT { 2u64 } else { 4u64 };
+                let ibytes = u64::from(icount).saturating_mul(isize).max(4);
+                let ib_key = (index_buffer, icount, ifmt.0);
+                let cached_max = self
+                    .validated_ibs
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&ib_key)
+                    .copied();
+
+                // Resolve effective vertex count (`eff_vc`) using `vb_shadow` when
+                // `cached_max` is already known so static-IB cache hits skip `shadow::find`
+                // on `index_buffer`, `tris * 12` lease allocation, and `clamp_ib_pso`.
+                let resolve_eff_vc = |max_opt: Option<u32>| -> u32 {
+                    let Some(max_idx) = max_opt.filter(|&m| m >= vertex_count) else {
+                        return vertex_count;
+                    };
+                    let exp_vc = max_idx.saturating_add(1);
+                    let exp_bytes = u64::from(max_idx)
+                        .saturating_mul(vstride)
+                        .saturating_add(format_bytes(vfmt).max(vstride));
+                    if !vb_staged {
+                        if let Some(sh_vb) = &vb_shadow
+                            && sh_vb.left(vertex_buffer) >= exp_bytes
+                        {
+                            sh_vb.refresh(list, vertex_buffer, exp_bytes);
+                            return exp_vc;
+                        }
+                        if let Some(sh_exp) = crate::shadow::find(vertex_buffer, exp_bytes)
+                            && sh_exp.gpu(vertex_buffer) == host_vb
+                        {
+                            sh_exp.refresh(list, vertex_buffer, exp_bytes);
+                            list.keep(&sh_exp.buffer);
+                            return exp_vc;
+                        }
+                    }
+                    SANITY[3].fetch_add(1, Ordering::Relaxed);
+                    static OOB_IB: AtomicU64 = AtomicU64::new(0);
+                    if OOB_IB.fetch_add(1, Ordering::Relaxed) < 16 {
+                        tracing::warn!(
+                            rehydrate = b.is_rehydrate,
+                            dest = format_args!("{:#x}", b.dest_va),
+                            console_ifmt = index_format,
+                            vertex_count,
+                            icount,
+                            max_idx,
+                            "hwrt: BLAS index past the vertex count; those triangles degenerate"
+                        );
+                    }
+                    vertex_count
+                };
+
+                // Fast path: static-IB cache hit (`ready` past its initial fence and `!sh.written()`).
+                let fast_hit = if cache_static_ib && cached_max.is_some() {
+                    let eff_vc = resolve_eff_vc(cached_max);
+                    let ckey = (index_buffer, icount, ifmt.0, eff_vc);
+                    if let Some(&dst) = work.batch_ibs.get(&ckey) {
+                        Some((dst, icount, DXGI_FORMAT_R32_UINT, eff_vc))
+                    } else {
+                        let (hit, stale) = {
+                            let cache = self.clamped_ibs.read().unwrap_or_else(|e| e.into_inner());
+                            match cache.map.get(&ckey) {
+                                Some(entry) => match entry.shadow.upgrade() {
+                                    Some(sh)
+                                        if !sh.written()
+                                            && !crate::shadow::taken_over(&sh.buffer) =>
+                                    {
+                                        if entry.ready.load(Ordering::Acquire) {
+                                            entry
+                                                .last_frame
+                                                .store(crate::frame::current(), Ordering::Relaxed);
+                                            list.keep(&entry.buffer.0);
+                                            (Some((entry.gpu_va, icount, DXGI_FORMAT_R32_UINT, eff_vc)), None)
+                                        } else {
+                                            (None, None)
+                                        }
+                                    }
+                                    _ => (None, Some(entry.clone())),
+                                },
+                                None => (None, None),
+                            }
+                        };
+                        if let Some(stale_entry) = stale {
+                            let evicted = self
+                                .clamped_ibs
+                                .write()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .remove_if_same(&ckey, &stale_entry);
+                            drop(evicted);
+                        }
+                        hit
+                    }
+                } else {
+                    None
+                };
+
+                if let Some(hit) = fast_hit {
+                    hit
+                } else {
+                    let sh = crate::shadow::find(index_buffer, ibytes)?;
+                    sh.refresh(list, index_buffer, ibytes);
+                    list.keep(&sh.buffer);
+                    let host_ib = sh.gpu(index_buffer);
+                    if host_ib == 0 || !host_ib.is_multiple_of(isize) {
+                        return None;
+                    }
+                    let sh_written = sh.written();
+                    let scanned_max = if !sh_written && let Some(m) = cached_max {
+                        Some(m)
+                    } else if title_readable(index_buffer, ibytes) {
+                        let m: u32 = if ifmt == DXGI_FORMAT_R16_UINT {
+                            // SAFETY: `title_readable` verified `ibytes`.
+                            unsafe { std::slice::from_raw_parts(index_buffer as *const u16, icount as usize) }
+                                .iter()
+                                .copied()
+                                .max()
+                                .map_or(0, u32::from)
+                        } else {
+                            // SAFETY: `title_readable` verified `ibytes`.
+                            unsafe { std::slice::from_raw_parts(index_buffer as *const u32, icount as usize) }
+                                .iter()
+                                .copied()
+                                .max()
+                                .unwrap_or(0)
+                        };
+                        if !sh_written {
+                            let mut vibs = self.validated_ibs.write().unwrap_or_else(|e| e.into_inner());
+                            if vibs.len() >= 65_536 {
+                                vibs.clear();
+                            }
+                            vibs.insert(ib_key, m);
+                        }
+                        Some(m)
+                    } else {
+                        None
+                    };
+                    let eff_vc = resolve_eff_vc(scanned_max);
+                    let ckey = (index_buffer, icount, ifmt.0, eff_vc);
+                    if !sh_written && let Some(&dst) = work.batch_ibs.get(&ckey) {
+                        (dst, icount, DXGI_FORMAT_R32_UINT, eff_vc)
+                    } else {
+                        let need_bytes = u64::from(tris) * 12;
+                        let has_live_entry = cache_static_ib && {
+                            let cache = self.clamped_ibs.read().unwrap_or_else(|e| e.into_inner());
+                            cache.map.get(&ckey).is_some_and(|e| {
+                                e.shadow.upgrade().is_some_and(|s| {
+                                    Arc::ptr_eq(&s, &sh)
+                                        && !s.written()
+                                        && !crate::shadow::taken_over(&s.buffer)
+                                })
+                            })
+                        };
+                        let can_populate_cache = cache_static_ib
+                            && !sh_written
+                            && !crate::shadow::taken_over(&sh.buffer)
+                            && need_bytes <= (CLAMPED_IB_BUDGET / 4)
+                            && !has_live_entry;
+
+                        let dst_opt = if can_populate_cache
+                            && let Ok(buf) = create_default_buffer(
+                                &self.device,
+                                need_bytes,
+                                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                            )
+                        {
+                            // SAFETY: live resource.
+                            let dst_va = unsafe { buf.GetGPUVirtualAddress() };
+                            let alloc_bytes = need_bytes.max(256).next_multiple_of(256);
+                            let entry = Arc::new(ClampedIb {
+                                buffer: ClampedIbBuf(buf.clone()),
+                                gpu_va: dst_va,
+                                bytes: alloc_bytes,
+                                shadow: Arc::downgrade(&sh),
+                                ready: AtomicBool::new(false),
+                                last_frame: AtomicU64::new(crate::frame::current()),
+                            });
+                            list.keep(&buf);
+                            list.hold(Box::new(ClampedIbReady(entry.clone())));
+                            work.newly_cached.push(buf);
+                            work.batch_ibs.insert(ckey, dst_va);
+                            let trimmed = self
+                                .clamped_ibs
+                                .write()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .insert(ckey, entry, CLAMPED_IB_BUDGET, CLAMPED_IB_MAX_ENTRIES);
+                            drop(trimmed);
+                            Some(dst_va)
+                        } else {
+                            let d = self.work(list, work, need_bytes);
+                            if !sh_written && let Some(va) = d {
+                                work.batch_ibs.insert(ckey, va);
+                            }
+                            d
+                        };
+
+                        let dst = dst_opt?;
+                        #[cfg(feature = "diagnostics")]
+                        list.note_op(|| format!("hardware RT: index clamp, {tris} triangles, {eff_vc} vertices"));
+                        self.sanitize(
+                            list4,
+                            cur_pso,
+                            SanitizePso::ClampIb,
+                            &self.clamp_ib_pso,
+                            host_ib,
+                            dst,
+                            tris,
+                            eff_vc,
+                            u32::from(isize == 4),
+                        );
+                        *bound = true;
+                        SANITY[0].fetch_add(1, Ordering::Relaxed);
+                        (dst, icount, DXGI_FORMAT_R32_UINT, eff_vc)
+                    }
+                }
             } else {
                 let vc = (vertex_count / 3) * 3;
                 if vc < 3 {
@@ -3564,7 +4112,17 @@ impl HwRtManager {
             let components = if vfmt == DXGI_FORMAT_R32G32B32_FLOAT { 3 } else { 2 };
             #[cfg(feature = "diagnostics")]
             list.note_op(|| format!("hardware RT: vertex copy, {vcount_eff} vertices"));
-            self.sanitize(list4, &self.copy_vb_pso, host_vb, dst, vcount_eff, vstride as u32, components);
+            self.sanitize(
+                list4,
+                cur_pso,
+                SanitizePso::CopyVb,
+                &self.copy_vb_pso,
+                host_vb,
+                dst,
+                vcount_eff,
+                vstride as u32,
+                components,
+            );
             *bound = true;
             SANITY[1].fetch_add(1, Ordering::Relaxed);
             (vfmt, host_vb, vstride) = (DXGI_FORMAT_R32G32B32_FLOAT, dst, 12);
@@ -3621,7 +4179,8 @@ impl HwRtManager {
     /// again before its next dispatch, `crate::list::external`).
     fn execute_build(&self, list: &HostList, bound: &mut bool, b: &OwnedBuild) {
         if !b.is_tlas {
-            self.execute_blas_batch(list, bound, std::slice::from_ref(b));
+            let mut cur_pso = SanitizePso::None;
+            self.execute_blas_batch(list, bound, &mut cur_pso, std::slice::from_ref(b));
             return;
         }
         let _span = crate::timeline::span("hwrt: TLAS build");
@@ -3670,47 +4229,26 @@ impl HwRtManager {
                 let Some((dst_inst_buf, _)) = self.lease(list, ibytes) else {
                     return;
                 };
-                // Snapshot-at-submit hash table of all currently live BLAS mappings!
-                // Rebuilt in cached CPU RAM only when `as_map_version` changes and
-                // sequentially copied into the upload chunk (zero WC memory reads).
-                let approx_blas = self.queue.lock().unwrap_or_else(|e| e.into_inner()).waiting.len()
-                    + self.lru.lock().unwrap_or_else(|e| e.into_inner()).evicted.len()
-                    + self.as_map.read().unwrap_or_else(|e| e.into_inner()).len();
-                let cap = ((approx_blas + 1024) * 2).next_power_of_two().max(4096) as u32;
-                let table_bytes = u64::from(cap) * 16;
+                // Snapshot-at-submit hash table of all currently live BLAS mappings.
+                // Reused across consecutive TLAS builds on the same command list when
+                // `as_map_version` has not changed; atomic counts avoid locking 3 maps.
+                let approx_blas = self.waiting_len.load(Ordering::Relaxed)
+                    + self.evicted_len.load(Ordering::Relaxed)
+                    + self.as_map_len.load(Ordering::Relaxed);
+                let min_cap = ((approx_blas + 1024) * 2).next_power_of_two().max(4096) as u32;
                 let tlas_va = b.dest_va;
+                let given: GivenTable = Arc::new(Mutex::new(None));
+                let Some((table_buf, table_gpu_va, cap)) =
+                    self.acquire_blas_table(list, min_cap, tlas_va, given.clone())
+                else {
+                    return;
+                };
                 // The marks of the BLASes its instances name (#3706): a
                 // word per slot, copied back, read when the list is reset.
                 let Some((used_buf, used_va)) = self.lease(list, u64::from(cap) * 4) else {
                     return;
                 };
                 let Some((readback, rb_bucket)) = self.readback(u64::from(cap) * 4) else {
-                    return;
-                };
-                let given: Arc<Mutex<Option<Arc<BlasRefs>>>> = Arc::new(Mutex::new(None));
-                let given_fill = given.clone();
-                let Some(table_buf) = list.plane_upload(table_bytes, (0, 0), move |dst_ptr| {
-                    let Some(mgr) = manager() else { return };
-                    let t0 = std::time::Instant::now();
-                    let refs = mgr.fill_blas_table(cap, dst_ptr as *mut [u64; 2]);
-                    *given_fill.lock().unwrap_or_else(|e| e.into_inner()) = Some(refs.clone());
-                    // The TLAS keeps the BLASes the table names until its
-                    // next build (those its builds in flight name are
-                    // retired, past them).
-                    let tlas = {
-                        let map = mgr.as_map.read().unwrap_or_else(|e| e.into_inner());
-                        map.get(&tlas_va).filter(|e| e.kind == AsKind::Tlas).cloned()
-                    };
-                    let old = match &tlas {
-                        Some(tlas) => tlas.refs.lock().unwrap_or_else(|e| e.into_inner()).replace(refs),
-                        None => Some(refs),
-                    };
-                    drop(tlas);
-                    if let Some(old) = old {
-                        retire(old);
-                    }
-                    STATS[13].fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
-                }) else {
                     return;
                 };
                 list.keep(&table_buf);
@@ -3747,7 +4285,7 @@ impl HwRtManager {
                     list4.SetPipelineState(&self.remap_pso);
                     list4.SetComputeRoot32BitConstants(0, 4, params.as_ptr().cast(), 0);
                     list4.SetComputeRootShaderResourceView(1, src_aligned);
-                    list4.SetComputeRootShaderResourceView(2, table_buf.GetGPUVirtualAddress());
+                    list4.SetComputeRootShaderResourceView(2, table_gpu_va);
                     list4.SetComputeRootUnorderedAccessView(3, dst_inst_buf.GetGPUVirtualAddress());
                     list4.SetComputeRootUnorderedAccessView(4, stats_buf.GetGPUVirtualAddress());
                     list4.SetComputeRootUnorderedAccessView(5, used_va);
@@ -3834,6 +4372,7 @@ impl HwRtManager {
                 }
             }
             self.emit_postbuild(list, &list4, dest_as.gpu_va, info.ResultDataMaxSizeInBytes, &b.postbuild);
+            self.tlas_version.fetch_add(1, Ordering::Release);
             STATS[13].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
             let tlas_n = STATS[2].fetch_add(1, Ordering::Relaxed) + 1;
             // The card's counts are copied back at every TLAS build (32
@@ -3894,7 +4433,7 @@ impl HwRtManager {
                 if !(tlas_n <= 5 || tlas_n.is_multiple_of(600)) {
                     return;
                 }
-                let live = self.as_map.read().unwrap_or_else(|e| e.into_inner()).len();
+                let live = self.as_map_len.load(Ordering::Relaxed);
                 tracing::info!(
                     tlas_builds = tlas_n,
                     blas_builds = STATS[0].load(Ordering::Relaxed),
@@ -3949,7 +4488,7 @@ impl HwRtManager {
                         continue;
                     };
                     sh.refresh(list, dest_va, 8);
-                    sh.gpu_writes(list, dest_va, 8);
+                    sh.gpu_writes_back(list, dest_va, 8);
                     list.keep(&sh.buffer);
                     // SAFETY: live buffer.
                     let at = unsafe { sh.buffer.GetGPUVirtualAddress() } + sh.offset(dest_va);
@@ -3969,7 +4508,7 @@ impl HwRtManager {
                 continue;
             };
             sh.refresh(list, dest_va, bytes);
-            sh.gpu_writes(list, dest_va, bytes);
+            sh.gpu_writes_back(list, dest_va, bytes);
             list.keep(&sh.buffer);
             let pb_desc = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
                 // SAFETY: live resource.
@@ -4014,23 +4553,28 @@ impl HwRtManager {
         if dest == 0 || src == 0 || dest == src {
             return;
         }
+        let mut copied = false;
         let mut is_blas = false;
         {
             let mut map = self.as_map.write().unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = map.get(&src).cloned() {
+                copied = true;
                 is_blas = existing.kind == AsKind::Blas;
                 // Zero-overhead Arc copy; `alloc_or_reuse_as` checks `Arc::strong_count`
                 // so a future build/update at `src` allocates a fresh buffer without
                 // mutating `dest`!
                 map.insert(dest, existing);
+                self.as_map_len.store(map.len(), Ordering::Relaxed);
                 STATS[4].fetch_add(1, Ordering::Relaxed);
             }
         }
         if is_blas {
             self.as_map_version.fetch_add(1, Ordering::Release);
-        }
-        if is_blas {
-            self.lru.lock().unwrap_or_else(|e| e.into_inner()).copied(dest, src, crate::frame::current());
+            let mut lru = self.lru.lock().unwrap_or_else(|e| e.into_inner());
+            lru.copied(dest, src, crate::frame::current());
+            self.evicted_len.store(lru.evicted.len(), Ordering::Relaxed);
+        } else if copied {
+            self.tlas_version.fetch_add(1, Ordering::Release);
         }
     }
 }
@@ -4380,6 +4924,11 @@ pub(crate) fn execute_op(list: &HostList, op: HwRtOp) -> bool {
     bound
 }
 
+/// Current TLAS generation counter for lock-free root SRV binding caching in `draw.rs`.
+pub(crate) fn tlas_version() -> u64 {
+    manager().map_or(0, |mgr| mgr.tlas_version.load(Ordering::Acquire))
+}
+
 /// Returns the host DXR TLAS GPU VA for `console_tlas_va` (keeping its buffer
 /// alive on `list`), or the valid empty dummy TLAS if not built yet.
 pub(crate) fn tlas_gpu_va(list: &HostList, console_tlas_va: u64) -> u64 {
@@ -4424,25 +4973,59 @@ pub(crate) fn title_memory_freed(at: usize, len: usize) {
     let Some(mgr) = manager() else { return };
     let lo = at as u64;
     let hi = lo.saturating_add(len as u64);
+    let mut removed_as = Vec::new();
     let mut map = mgr.as_map.write().unwrap_or_else(|e| e.into_inner());
     let before = map.len();
-    map.retain(|&va, _| !(lo <= va && va < hi));
+    map.retain(|&va, entry| {
+        if lo <= va && va < hi {
+            removed_as.push(entry.clone());
+            false
+        } else {
+            true
+        }
+    });
     let mut removed = before - map.len();
+    mgr.as_map_len.store(map.len(), Ordering::Relaxed);
     drop(map);
+    drop(removed_as);
     // Requests waiting for a structure there go with it.
-    removed += mgr.queue.lock().unwrap_or_else(|e| e.into_inner()).waiting.retain(|va| !(lo <= va && va < hi));
+    {
+        let mut q = mgr.queue.lock().unwrap_or_else(|e| e.into_inner());
+        removed += q.waiting.retain(|va| !(lo <= va && va < hi));
+        mgr.waiting_len.store(q.waiting.len(), Ordering::Relaxed);
+    }
     // Nor are those evicted built again.
-    mgr.lru.lock().unwrap_or_else(|e| e.into_inner()).forget(|va| lo <= va && va < hi);
+    {
+        let mut lru = mgr.lru.lock().unwrap_or_else(|e| e.into_inner());
+        lru.forget(|va| lo <= va && va < hi);
+        mgr.evicted_len.store(lru.evicted.len(), Ordering::Relaxed);
+    }
+    let mut freed_decoded = Vec::new();
     {
         let mut ibs = mgr.decoded_ibs.write().unwrap_or_else(|e| e.into_inner());
-        ibs.retain(|&(ib_va, ..), _| !(lo <= ib_va && ib_va < hi));
+        ibs.retain(|&(ib_va, ..), entry| {
+            if lo <= ib_va && ib_va < hi {
+                freed_decoded.push(entry.clone());
+                false
+            } else {
+                true
+            }
+        });
     }
+    drop(freed_decoded);
+    let freed_clamped = mgr
+        .clamped_ibs
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .invalidate_range(lo, hi);
+    drop(freed_clamped);
     {
         let mut vibs = mgr.validated_ibs.write().unwrap_or_else(|e| e.into_inner());
         vibs.retain(|&(ib_va, ..), _| !(lo <= ib_va && ib_va < hi));
     }
     if removed > 0 {
         mgr.as_map_version.fetch_add(1, Ordering::Release);
+        mgr.tlas_version.fetch_add(1, Ordering::Release);
         STATS[5].fetch_add(removed as u64, Ordering::Relaxed);
     }
 }
@@ -4814,5 +5397,349 @@ mod tests {
         let wanted = lru.take_wanted();
         assert_eq!(wanted.len(), 1);
         assert_eq!(wanted[0].1.dest_va, 0xC);
+    }
+
+    #[test]
+    fn refit_updates_recipe_in_place_without_reallocating_and_wanted_set_deduplicates() {
+        let allow_update =
+            super::D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32;
+        let perform_update =
+            super::D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE.0 as u32;
+        let fast_trace =
+            super::D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
+        let allow_compaction =
+            super::D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION.0 as u32;
+
+        let tri_geom = |vb: u64, ib: u64, xform: u64| OwnedGeometry::Triangles {
+            flags: 1,
+            transform3x4: xform,
+            index_format: 42,
+            vertex_format: 6,
+            index_count: 36,
+            vertex_count: 24,
+            index_buffer: ib,
+            vertex_buffer: vb,
+            vertex_stride: 12,
+        };
+
+        let mut lru = BlasLru::new(10);
+        let mut initial = blas(0xA000, allow_update | fast_trace);
+        initial.num_descs = 2;
+        initial.geometries = vec![
+            tri_geom(0x10_0000, 0x20_0000, 0),
+            tri_geom(0x11_0000, 0x21_0000, 0x30_0000),
+        ];
+        lru.asked(&initial, 10);
+        let ptr_before = lru.recipes[&0xA000].geometries.as_ptr();
+
+        // Matching-count refit updates scalar fields and geometry buffers in-place
+        // without reallocating `geometries`, stripping `PERFORM_UPDATE` while keeping
+        // non-update flags, `source_va == 0`, and `postbuild.is_empty()`.
+        let mut refit = blas(0xA000, perform_update | allow_update | allow_compaction);
+        refit.source_va = 0xA000;
+        refit.num_descs = 2;
+        refit.geometries = vec![
+            tri_geom(0x12_0000, 0x20_0000, 0),
+            tri_geom(0x13_0000, 0x21_0000, 0x31_0000),
+        ];
+        refit.postbuild = vec![(0x90_0000, 0)];
+        lru.asked(&refit, 11);
+
+        let updated = &lru.recipes[&0xA000];
+        assert_eq!(updated.geometries.as_ptr(), ptr_before, "in-place update must not reallocate");
+        assert_eq!(updated.flags, allow_update | allow_compaction);
+        assert_eq!(updated.source_va, 0);
+        assert!(updated.postbuild.is_empty());
+        assert_eq!(lru.last[&0xA000], 11);
+        match updated.geometries[1] {
+            OwnedGeometry::Triangles { vertex_buffer, transform3x4, .. } => {
+                assert_eq!((vertex_buffer, transform3x4), (0x13_0000, 0x31_0000));
+            }
+            _ => panic!("expected triangle geometry"),
+        }
+
+        // Changing geometry count falls back cleanly to replacing the geometry slice.
+        let mut count_changed = blas(0xA000, perform_update | allow_update);
+        count_changed.num_descs = 1;
+        count_changed.geometries = vec![tri_geom(0x14_0000, 0x20_0000, 0)];
+        lru.asked(&count_changed, 12);
+        assert_eq!(lru.recipes[&0xA000].geometries.len(), 1);
+
+        // `wanted_set` deduplicates across repeated marks, `forget`, and `take_wanted`.
+        for k in [0xB000, 0xC000] {
+            lru.asked(&blas(k, 0), 12);
+        }
+        for k in [0xA000, 0xB000, 0xC000] {
+            lru.evict(k);
+        }
+        let s1 = lru.submit(20);
+        let s2 = lru.submit(21);
+        lru.complete(s1, [0xA000, 0xB000, 0xA000]);
+        lru.complete(s2, [0xB000, 0xC000, 0xA000]);
+        assert_eq!(lru.wanted, vec![0xA000, 0xB000, 0xC000]);
+        assert_eq!(lru.wanted_set.len(), 3);
+
+        // Forgetting a freed range drops it from both `wanted` and `wanted_set`.
+        lru.forget(|k| k == 0xB000);
+        assert_eq!(lru.wanted, vec![0xA000, 0xC000]);
+        assert!(!lru.wanted_set.contains(&0xB000));
+
+        let taken = lru.take_wanted();
+        assert_eq!(
+            taken.iter().map(|(k, _)| *k).collect::<Vec<_>>(),
+            vec![0xA000, 0xC000]
+        );
+        assert!(lru.wanted.is_empty() && lru.wanted_set.is_empty());
+
+        // While `rebuilding`, marks do not re-queue; once built and evicted again, they do.
+        let s3 = lru.submit(22);
+        lru.complete(s3, [0xA000]);
+        assert!(lru.wanted.is_empty() && lru.wanted_set.is_empty());
+        lru.rebuilding.remove(&0xA000);
+        lru.evict(0xA000);
+        let s4 = lru.submit(23);
+        lru.complete(s4, [0xA000, 0xA000]);
+        assert_eq!(lru.wanted, vec![0xA000]);
+        assert_eq!(lru.wanted_set.len(), 1);
+    }
+
+    #[test]
+    fn backlog_lazy_remove_reinsertion_and_compaction_preserve_fifo_order() {
+        let mut q: Backlog<u64> = Backlog::new();
+        for k in 1..=4 {
+            assert!(q.push(k, k * 10, BlasJob::Build, 10));
+        }
+
+        // Lazy removal drops `2` in O(1); re-inserting `2` gets a fresh sequence
+        // number at the back rather than reviving its stale front slot.
+        assert_eq!(q.remove(2), Some((20, BlasJob::Build, 10)));
+        assert!(!q.contains(2));
+        assert_eq!(q.len(), 3);
+        assert!(q.push(2, 200, BlasJob::Build, 10));
+
+        // Replacing an already-waiting key keeps its original FIFO slot and `seq`.
+        assert!(!q.push(3, 300, BlasJob::Rehydrate, 10));
+        assert_eq!(q.keys().collect::<Vec<_>>(), vec![1, 3, 4, 2]);
+
+        // Churning transient keys triggers periodic `order` compaction while
+        // preserving exact FIFO order for the surviving items.
+        for transient in 1000..1200 {
+            assert!(q.push(transient, transient, BlasJob::Build, 10));
+            assert_eq!(q.remove(transient), Some((transient, BlasJob::Build, 10)));
+        }
+        assert!(
+            q.order.len() <= q.len() * 2 + 65,
+            "stale entries must be compacted: order={} live={}",
+            q.order.len(),
+            q.len()
+        );
+        assert_eq!(q.keys().collect::<Vec<_>>(), vec![1, 3, 4, 2]);
+
+        let mut budget = Budget::new(Caps { builds: 8, bytes: 1000, refits: 8 });
+        budget.roll(1);
+        let drained: Vec<(u64, u64, BlasJob)> = q.take(&mut budget);
+        assert_eq!(
+            drained,
+            vec![
+                (1, 10, BlasJob::Build),
+                (3, 300, BlasJob::Rehydrate),
+                (4, 40, BlasJob::Build),
+                (2, 200, BlasJob::Build),
+            ]
+        );
+        assert!(q.is_empty() && q.order.is_empty());
+    }
+
+    #[test]
+    fn clamped_ib_cache_evicts_least_recently_used_and_invalidates_ranges() {
+        use super::{ClampedIb, ClampedIbCache, ClampedIbKey, ClampedIbReady, Ordering};
+        use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
+        use std::sync::{Arc, Weak};
+
+        struct CountedBuf(Arc<AtomicUsize>);
+        impl Drop for CountedBuf {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let make_entry = |gpu_va: u64, bytes: u64, frame: u64| {
+            Arc::new(ClampedIb {
+                buffer: CountedBuf(dropped.clone()),
+                gpu_va,
+                bytes,
+                shadow: Weak::new(),
+                ready: AtomicBool::new(false),
+                last_frame: AtomicU64::new(frame),
+            })
+        };
+
+        // `ClampedIbReady` flips `ready` once its command-list holder drops.
+        let probe = make_entry(0x5000, 256, 1);
+        assert!(!probe.ready.load(Ordering::Acquire));
+        drop(ClampedIbReady(probe.clone()));
+        assert!(probe.ready.load(Ordering::Acquire));
+        drop(probe);
+        assert_eq!(dropped.load(Ordering::Relaxed), 1);
+
+        // Byte-budget trim: budget = 1024 (75% target = 768), max_entries = 16.
+        let mut cache: ClampedIbCache<CountedBuf> = ClampedIbCache::default();
+        let k = |va: u64| -> ClampedIbKey { (va, 36, 42, 24) };
+        for (va, frame) in [(0x1000, 10), (0x2000, 30), (0x3000, 20), (0x4000, 40)] {
+            assert!(cache.insert(k(va), make_entry(va, 256, frame), 1024, 16).is_empty());
+        }
+        assert_eq!(cache.total_bytes, 1024);
+
+        // Replacing an existing key updates `total_bytes` without double counting.
+        let replaced = cache.insert(k(0x2000), make_entry(0x2000, 256, 35), 1024, 16);
+        assert_eq!(replaced.len(), 1);
+        assert_eq!(cache.total_bytes, 1024);
+        drop(replaced);
+        assert_eq!(dropped.load(Ordering::Relaxed), 2);
+
+        // Inserting a 5th 256-byte entry pushes `total_bytes` to 1280 > 1024,
+        // evicting oldest frames (`0x1000` at 10, then `0x3000` at 20) to reach 768.
+        let trimmed = cache.insert(k(0x5000), make_entry(0x5000, 256, 1), 1024, 16);
+        assert_eq!(trimmed.len(), 2);
+        assert_eq!(cache.total_bytes, 768);
+        assert!(!cache.map.contains_key(&k(0x1000)));
+        assert!(!cache.map.contains_key(&k(0x3000)));
+        assert!(cache.map.contains_key(&k(0x5000)), "newly inserted entry stays");
+        drop(trimmed);
+        assert_eq!(dropped.load(Ordering::Relaxed), 4);
+
+        // `remove_if_same` ignores a stale `Arc` if a newer entry replaced it.
+        let stale_ref = make_entry(0x2000, 256, 1);
+        assert!(cache.remove_if_same(&k(0x2000), &stale_ref).is_none());
+        let live_ref = cache.map[&k(0x2000)].clone();
+        let gone = cache.remove_if_same(&k(0x2000), &live_ref);
+        assert!(gone.is_some());
+        assert_eq!(cache.total_bytes, 512);
+        drop(stale_ref);
+        drop(live_ref);
+        drop(gone);
+
+        // Entry-count cap: `max_entries = 4` (75% target = 3).
+        for (va, frame) in [(0x6000, 50), (0x7000, 60), (0x8000, 70)] {
+            let _ = cache.insert(k(va), make_entry(va, 64, frame), 64 << 20, 4);
+        }
+        assert_eq!(cache.map.len(), 3);
+        assert!(!cache.map.contains_key(&k(0x5000)), "oldest frame (1) evicted at entry cap");
+        assert!(!cache.map.contains_key(&k(0x4000)), "second-oldest frame (40) evicted at entry cap");
+
+        // Range invalidation evicts `[0x6000, 0x7800)` and preserves `0x8000`.
+        let freed = cache.invalidate_range(0x6000, 0x7800);
+        assert_eq!(freed.len(), 2);
+        assert_eq!(cache.map.len(), 1);
+        assert_eq!(cache.total_bytes, 64);
+        assert!(cache.map.contains_key(&k(0x8000)));
+    }
+
+    #[test]
+    fn sanitize_pso_suppresses_redundant_root_signature_and_pso_binds() {
+        use super::SanitizePso;
+
+        let mut state = SanitizePso::default();
+        assert_eq!(state, SanitizePso::None);
+
+        // First dispatch in a batch binds both the shared root signature and `ClampIb`.
+        assert_eq!(state.transition(SanitizePso::ClampIb), (true, true));
+        // Consecutive `ClampIb` dispatches bind neither.
+        assert_eq!(state.transition(SanitizePso::ClampIb), (false, false));
+        // Switching to `CopyVb` keeps the root signature and binds only the new PSO.
+        assert_eq!(state.transition(SanitizePso::CopyVb), (false, true));
+        // Consecutive `CopyVb` dispatches bind neither.
+        assert_eq!(state.transition(SanitizePso::CopyVb), (false, false));
+        // Switching back to `ClampIb` binds only `ClampIb`.
+        assert_eq!(state.transition(SanitizePso::ClampIb), (false, true));
+
+        // A new batch starts from `None` and binds both again.
+        let mut next_batch = SanitizePso::default();
+        assert_eq!(next_batch.transition(SanitizePso::CopyVb), (true, true));
+    }
+
+    #[test]
+    fn meshlet_decode_bounds_vertex_index_reach_before_querying_memory() {
+        const MEM_COMMIT: u32 = 0x1000;
+        const MEM_RESERVE: u32 = 0x2000;
+        const MEM_RELEASE: u32 = 0x8000;
+        const PAGE_NOACCESS: u32 = 0x01;
+        const PAGE_READWRITE: u32 = 0x04;
+        unsafe extern "system" {
+            fn VirtualAlloc(addr: *mut std::ffi::c_void, size: usize, alloc_type: u32, protect: u32) -> *mut u8;
+            fn VirtualFree(addr: *mut std::ffi::c_void, size: usize, free_type: u32) -> i32;
+        }
+
+        // Reserve 64 KiB, commit only the first 4 KiB page, and place a synthetic
+        // 1-meshlet, 2-triangle buffer 48 bytes before the uncommitted boundary.
+        // SAFETY: isolated process virtual allocation freed below.
+        let base = unsafe { VirtualAlloc(std::ptr::null_mut(), 64 * 1024, MEM_RESERVE, PAGE_NOACCESS) };
+        assert!(!base.is_null());
+        // SAFETY: committing the first 4 KiB page of `base`.
+        let page = unsafe { VirtualAlloc(base.cast(), 4096, MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!page.is_null());
+
+        // Layout (46 bytes total, placed at offset 4096 - 48 = 4048):
+        //   [0..12]  header: num_meshlets = 1, num_packed_tris = 2, pad = 0
+        //   [12..28] meshlet 0 header: m0 = 0, m1 = 1 (`base_vi = 1`), m2 = 0, m3 = 0
+        //   [28..36] 2 packed triangles:
+        //              tri 0: locs (0, 1, 2) in meshlet 0 -> vi[1..=3] = (10, 20, 30)
+        //              tri 1: locs (1, 2, 3) in meshlet 0 -> vi[2..=4] = (20, 30, 40)
+        //   [36..46] 5 u16 vertex indices `[99, 10, 20, 30, 40]` (2 bytes before uncommitted page)
+        let ib_off = 4096 - 48;
+        let pack_tri = |i0: u32, i1: u32, i2: u32, m: u32| i0 | (i1 << 7) | (i2 << 14) | (m << 21);
+        // SAFETY: `ib_off..ib_off + 46` lies inside the committed 4 KiB page.
+        unsafe {
+            let p = page.add(ib_off);
+            let words: [u32; 9] = [
+                1,
+                2,
+                0,
+                0,
+                1,
+                0,
+                0,
+                pack_tri(0, 1, 2, 0),
+                pack_tri(1, 2, 3, 0),
+            ];
+            std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), p, 36);
+            let vis: [u16; 5] = [99, 10, 20, 30, 40];
+            std::ptr::copy_nonoverlapping(vis.as_ptr().cast::<u8>(), p.add(36), 10);
+        }
+
+        let ib_va = (page as u64) + (ib_off as u64);
+        let mut stage = Vec::new();
+        let (off, out_icount) =
+            super::decode_title_meshlet_ib(ib_va, 6, 64, false, &mut stage).expect("meshlet decode");
+        assert_eq!((off, out_icount), (0, 6));
+        let decoded: Vec<u16> = stage
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        assert_eq!(decoded, vec![10, 20, 30, 20, 30, 40]);
+
+        // If a triangle reaches into the uncommitted page (`loc = 20`), only that
+        // triangle degenerates to `(0, 0, 0)` while valid triangles still decode.
+        // SAFETY: `ib_off + 32..ib_off + 36` lies inside the committed 4 KiB page.
+        unsafe {
+            page.add(ib_off + 32)
+                .cast::<u32>()
+                .write_unaligned(pack_tri(1, 2, 20, 0));
+        }
+        stage.clear();
+        let (_, out_icount_oob) =
+            super::decode_title_meshlet_ib(ib_va, 6, 64, true, &mut stage).expect("partial meshlet decode");
+        assert_eq!(out_icount_oob, 6);
+        let decoded_oob: Vec<u16> = stage
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        assert_eq!(decoded_oob, vec![30, 20, 10, 0, 0, 0]);
+
+        // SAFETY: `base` was reserved by `VirtualAlloc`.
+        unsafe {
+            VirtualFree(base.cast(), 0, MEM_RELEASE);
+        }
     }
 }
