@@ -989,6 +989,11 @@ fn wait(p: &Pending, frame: u64) {
     }
     let left = {
         let mut spent = spent_of.lock().unwrap_or_else(|e| e.into_inner());
+        // A thread carrying a stale frame number must not reset the newer
+        // frame's shared compile wait budget back to zero (VIctory-xmem #98).
+        if spent.0 != u64::MAX && frame < spent.0 {
+            return;
+        }
         if spent.0 != frame {
             *spent = (frame, Duration::ZERO);
         }

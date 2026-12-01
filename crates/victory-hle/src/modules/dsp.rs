@@ -85,6 +85,10 @@ pub struct Stream {
     channels: u32,
     status: Box<Status>,
     /// Set for a stream whose convolution is computed.
+    /// Short convolution streams whose IR isn't handled by `convolver` (e.g.
+    /// 512-frame phone-call speakers or stereo submix convolutions) pass their
+    /// dry input through instead of silencing callers (`VIctory-xmem b69806a3`).
+    pass_dry: bool,
     convolver: Option<convolve::Convolver>,
 }
 
@@ -179,6 +183,11 @@ pub extern "system" fn XDspActivate(
     } else {
         None
     };
+    // Short/non-mono convolution streams (such as phone speakers) are mixed in
+    // place; silencing them drops caller voices completely, so pass dry input
+    // through with the command's gain when `convolver` does not handle them.
+    const PASS_DRY_IR_FLOATS: u32 = 0x1_0000;
+    let pass_dry = convolve_on() && kind == CONVOLUTION && convolver.is_none() && ir_floats <= PASS_DRY_IR_FLOATS;
     tracing::debug!(
         kind,
         options,
@@ -186,6 +195,7 @@ pub extern "system" fn XDspActivate(
         channels,
         ir_floats,
         computed = convolver.is_some(),
+        pass_dry,
         "audio DSP stream activated"
     );
     {
@@ -207,6 +217,7 @@ pub extern "system" fn XDspActivate(
             reserved: 0,
             result: S_OK,
         }),
+        pass_dry,
         convolver,
     });
     // SAFETY: checked non-null.
@@ -248,6 +259,16 @@ pub extern "system" fn XDspSubmitCommand(
             (std::slice::from_raw_parts(command.input, samples), std::slice::from_raw_parts_mut(command.output, samples))
         };
         convolver.process(input, output, command.gains[0] * gain());
+    } else if !command.output.is_null() && !command.input.is_null() && stream.pass_dry {
+        // SAFETY: `input` and `output` each hold `samples` floats and may alias;
+        // `std::ptr::copy` handles overlap cleanly before scaling in place.
+        let scale = command.gains[0];
+        unsafe {
+            std::ptr::copy(command.input, command.output, samples);
+            for sample in std::slice::from_raw_parts_mut(command.output, samples) {
+                *sample = (*sample * scale).clamp(-1.0, 1.0);
+            }
+        }
     } else if !command.output.is_null() {
         // SAFETY: the title's output buffer holds one block of the stream.
         unsafe { std::ptr::write_bytes(command.output, 0, samples) };
@@ -325,7 +346,43 @@ mod tests {
         // SAFETY: the stream's status block.
         let (completed, result) = unsafe { ((*status).completed, (*status).result) };
         assert_eq!((completed, result), (ticket, S_OK));
-        assert!(output.iter().all(|&s| s == 0.0));
+        // Short stereo convolution passes dry input through scaled by command gain.
+        assert!(output.iter().all(|&s| (s - 0.5).abs() < 1e-6));
+        assert_eq!(XDspDeactivate(stream), S_OK);
+
+        // Long (> 0x10000 floats) non-mono convolution stays silent.
+        let long_ir = vec![0f32; 0x1_0004];
+        let long_desc = StreamDesc {
+            ir_floats: long_ir.len() as u32,
+            ir: long_ir.as_ptr(),
+            ..desc
+        };
+        assert_eq!(XDspActivate(dsp, &long_desc, &mut status, &mut stream), S_OK);
+        let mut silent = vec![1f32; 0x800];
+        let silent_cmd = Command { output: silent.as_mut_ptr(), ..command };
+        assert_eq!(XDspSubmitCommand(stream, &silent_cmd, &mut ticket), S_OK);
+        assert!(silent.iter().all(|&s| s == 0.0));
+        assert_eq!(XDspDeactivate(stream), S_OK);
+
+        // Short 512-frame mono convolution (phone callers) passes dry input in-place safely.
+        let phone_desc = StreamDesc {
+            kind: CONVOLUTION,
+            options: 0,
+            frames: 0x200,
+            channels: 1,
+            ir_floats: 0x800,
+            ir: ir.as_ptr(),
+        };
+        assert_eq!(XDspActivate(dsp, &phone_desc, &mut status, &mut stream), S_OK);
+        let mut phone_buf = vec![0.4f32; 0x200];
+        let phone_cmd = Command {
+            gains: [2.0, 2.0],
+            input: phone_buf.as_ptr(),
+            output: phone_buf.as_mut_ptr(),
+            reserved: 0,
+        };
+        assert_eq!(XDspSubmitCommand(stream, &phone_cmd, &mut ticket), S_OK);
+        assert!(phone_buf.iter().all(|&s| (s - 0.8).abs() < 1e-6));
         assert_eq!(XDspDeactivate(stream), S_OK);
 
         // Mono streams refuse stereo options; transforms are mono only.

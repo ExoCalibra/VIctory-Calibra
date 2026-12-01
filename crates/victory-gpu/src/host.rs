@@ -1213,6 +1213,64 @@ fn vram_budget_cap() -> Option<u64> {
     })
 }
 
+/// Whether this process reserves the local VRAM Windows offers
+/// (`VICTORY_VRAM_RESERVE`, on by default; `0`: off). Calling
+/// `IDXGIAdapter3::SetVideoMemoryReservation` tells WDDM VidMM our minimum
+/// working set so background apps demote out of VRAM first (ReVIctory 30f351de).
+fn vram_reserve_on() -> bool {
+    crate::toggled!("VICTORY_VRAM_RESERVE")
+}
+
+/// Target local VRAM reservation in bytes, or `None` when the current
+/// reservation is already within 64 MiB of `available` and does not exceed it.
+fn reservation_target(available: u64, current: u64) -> Option<u64> {
+    if available == 0 {
+        return None;
+    }
+    if current == 0 || current > available || available.abs_diff(current) >= (64 << 20) {
+        Some(available)
+    } else {
+        None
+    }
+}
+
+/// Reserves up to `AvailableForReservation` on the local VRAM segment
+/// (`VICTORY_VRAM_RESERVE`, on by default). Safe at startup and on budget shifts.
+fn reserve_local_vram(adapter: &IDXGIAdapter3) -> Option<u64> {
+    if !vram_reserve_on() {
+        return None;
+    }
+    static RESERVED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+    // SAFETY: plain query on a live adapter.
+    unsafe { adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info) }.ok()?;
+    let want = match reservation_target(info.AvailableForReservation, info.CurrentReservation) {
+        Some(w) => w,
+        None => return Some(info.CurrentReservation),
+    };
+    // SAFETY: `want <= info.AvailableForReservation` on a live adapter.
+    match unsafe { adapter.SetVideoMemoryReservation(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, want) } {
+        Ok(()) => {
+            let prev = RESERVED.swap(want, Ordering::Relaxed);
+            if prev == 0 || prev.abs_diff(want) >= (256 << 20) {
+                tracing::info!(
+                    reserved_mb = want >> 20,
+                    budget_mb = info.Budget >> 20,
+                    "reserved local video memory (VICTORY_VRAM_RESERVE)"
+                );
+            }
+            Some(want)
+        }
+        Err(e) => {
+            static WARNED: OnceLock<()> = OnceLock::new();
+            WARNED.get_or_init(|| {
+                tracing::warn!(error = %e, want_mb = want >> 20, "could not reserve local video memory (VICTORY_VRAM_RESERVE)");
+            });
+            None
+        }
+    }
+}
+
 /// The host if it has been made (never makes it).
 pub(crate) fn host_made() -> Option<&'static Host> {
     HOST.get().and_then(|h| h.as_ref())
@@ -1404,6 +1462,9 @@ fn create() -> anyhow::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
+        if let Some(adapter) = &adapter {
+            reserve_local_vram(adapter);
+        }
         let rtv_start = rtvs.GetCPUDescriptorHandleForHeapStart().ptr;
         let dsv_start = dsvs.GetCPUDescriptorHandleForHeapStart().ptr;
         tracing::info!("host D3D12 device ready");
@@ -14452,6 +14513,7 @@ impl Host {
                 last[1] >> 20,
                 last[2] >> 20
             );
+            reserve_local_vram(adapter);
             self.log_video_memory("right after that change");
         }
         // (`VICTORY_VRAM_BUDGET_MB`: no more than that is taken as the budget)
@@ -14462,7 +14524,7 @@ impl Host {
     /// Both of the system's memory groups for this process, in bytes: for
     /// the card's own memory and then for the PC's memory shared with the
     /// card, the budget, the use, what could still be reserved and what
-    /// is reserved (the layer reserves none).
+    /// is reserved.
     pub(crate) fn video_memory_groups(&self) -> Option<[[u64; 4]; 2]> {
         let adapter = self.adapter.as_ref()?;
         let mut own = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
@@ -14488,7 +14550,7 @@ impl Host {
             return;
         };
         tracing::info!(
-            "video memory as the system counts it, {}: the card's own: budget {} MB, in use {} MB, {} MB could still be reserved, {} MB reserved; the PC's shared with the card: budget {} MB, in use {} MB, {} MB could still be reserved, {} MB reserved (the layer reserves none)",
+            "video memory as the system counts it, {}: the card's own: budget {} MB, in use {} MB, {} MB available to reserve, {} MB reserved; the PC's shared with the card: budget {} MB, in use {} MB, {} MB available to reserve, {} MB reserved",
             when,
             own[0] >> 20,
             own[1] >> 20,
@@ -15539,6 +15601,19 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert_eq!(ram_idle_ms(Some(0)), 2_000);
         // Missing falls back to normal
         assert_eq!(ram_idle_ms(None), 10_000);
+    }
+
+    #[test]
+    fn reservation_target_updates_when_needed() {
+        const MB: u64 = 1 << 20;
+        assert_eq!(super::reservation_target(0, 0), None);
+        assert_eq!(super::reservation_target(8000 * MB, 0), Some(8000 * MB));
+        // Within 64 MiB and not exceeding available: no redundant call.
+        assert_eq!(super::reservation_target(8000 * MB, 7960 * MB), None);
+        // Exceeds available: shrink down to available.
+        assert_eq!(super::reservation_target(7500 * MB, 8000 * MB), Some(7500 * MB));
+        // Grew by >= 64 MiB: update reservation.
+        assert_eq!(super::reservation_target(8100 * MB, 8000 * MB), Some(8100 * MB));
     }
 }
 
