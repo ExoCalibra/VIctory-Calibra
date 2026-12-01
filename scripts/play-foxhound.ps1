@@ -92,6 +92,8 @@ $settings = @{
     # and below-normal priority so it never pushes 12 GB VRAM into !room or competes with frame threads.
     # VICTORY_PRESENT_PACE stays off by default to avoid 26-38 ms present holds at 15-20 fps (-More opts in).
     VICTORY_COPIES_FILLS_FAST = '1'; VICTORY_WATCH_FAST_JOURNAL = '1'
+    VICTORY_FLUSH_FAST_NOOP = '1'; VICTORY_FLUSH_FAST_NOOP_V2 = '1'
+    VICTORY_DSTORAGE_STAGING_NEXT = '1'
     VICTORY_AHEAD_CARD_PCT = '70'; VICTORY_BUFFERS_KEPT = '1024'; VICTORY_AHEAD_NORMAL = '0'
     VICTORY_PRESENT_PACE = '0'
     # Driving CPU/submit stack: skip identical tables, quiet/shared waits, UAV barrier folding,
@@ -144,8 +146,9 @@ $settings = @{
     VICTORY_PIPELINE_WORKERS = if ($preload) { '12' } else { '6' }
     VICTORY_PIPELINE_WAIT_ONCE_MS = '50'
     VICTORY_PIPELINE_COMPUTE_WAIT_MS = '100'; VICTORY_PIPELINE_COMPUTE_WAIT_ONCE_MS = '100'
-    # Memory stack (skornuta): unused texture slots given back off-thread, old allocators taken anew, small buffers packed
-    VICTORY_SLOT_EVICT = '1'; VICTORY_SLOT_EVICT_ASIDE = '1'
+    # Memory stack (skornuta): unused texture slots given back off-thread, old allocators taken anew, small buffers packed.
+    # VICTORY_SAMPLED_EVICT=pressure activates safely only if VICTORY_SAMPLED_MARKS=1 is opted into (does not alter shader cache).
+    VICTORY_SLOT_EVICT = '1'; VICTORY_SLOT_EVICT_ASIDE = '1'; VICTORY_SAMPLED_EVICT = 'pressure'
     VICTORY_ALLOCATOR_TRIM = '1'
     VICTORY_BUDGET_PACK = '1'
 }

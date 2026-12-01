@@ -143,6 +143,7 @@ const SETTINGS: &[(&str, &str)] = &[
     // are taken anew, small buffers share card memory
     ("VICTORY_SLOT_EVICT", "1"),
     ("VICTORY_SLOT_EVICT_ASIDE", "1"),
+    ("VICTORY_SAMPLED_EVICT", "pressure"),
     ("VICTORY_ALLOCATOR_TRIM", "1"),
     ("VICTORY_BUDGET_PACK", "1"),
     // Driving CPU/submit & VRAM pacing stack
@@ -154,6 +155,9 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_LAZY_NARROW", "1"),
     ("VICTORY_MAP_ONCE", "1"),
     ("VICTORY_DEFER_LIST_RECYCLE", "1"),
+    ("VICTORY_FLUSH_FAST_NOOP", "1"),
+    ("VICTORY_FLUSH_FAST_NOOP_V2", "1"),
+    ("VICTORY_DSTORAGE_STAGING_NEXT", "1"),
     ("VICTORY_TEXTURE_SOFT_MB", "4096"),
     ("VICTORY_TEXTURE_KEEP_FREE_MB", "512"),
     ("VICTORY_SWEEP_PRESSED_MS", "3000"),
