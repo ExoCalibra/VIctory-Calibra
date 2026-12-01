@@ -59,11 +59,16 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_RELAY", "2"),
     ("VICTORY_RELAY_COPY", "1"),
     ("VICTORY_WIDE_BACK", "1"),
-    ("VICTORY_LAND_CAPTURE", "1"),
-    ("VICTORY_LAND_CAPTURE_MB", "128"),
+    // VICTORY_LAND_CAPTURE stays off by default with VICTORY_RELAY_COPY=1 (async DMA copy queue is faster)
     ("VICTORY_CARD_REHASH_RUNS", "1"),
     ("VICTORY_JOIN_COPIES", "1"),
     ("VICTORY_CARD_STEPS", "2"),
+    ("VICTORY_COPIES_FILLS_FAST", "1"),
+    ("VICTORY_WATCH_FAST_JOURNAL", "1"),
+    ("VICTORY_AHEAD_CARD_PCT", "85"),
+    ("VICTORY_BUFFERS_KEPT", "1536"),
+    ("VICTORY_AHEAD_NORMAL", "1"),
+    ("VICTORY_WAIT_RESIDENT", "textures"),
     // Not VICTORY_CARD_AWAKE (a compute job kept running between the submissions): measured in
     // the game it was slower, 17.4 frames a second against 19.0 on an RTX 4070 Ti SUPER, and it
     // held a menu back (#771). `--set VICTORY_CARD_AWAKE=1` turns it on.
@@ -131,8 +136,8 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_PIPELINE_BOOK", "1"),
     ("VICTORY_PIPELINE_NOW_FIRST", "1"),
     ("VICTORY_PIPELINE_WAIT_ONCE_MS", "50"),
-    ("VICTORY_PIPELINE_COMPUTE_WAIT_MS", "200"),
-    ("VICTORY_PIPELINE_COMPUTE_WAIT_ONCE_MS", "200"),
+    ("VICTORY_PIPELINE_COMPUTE_WAIT_MS", "100"),
+    ("VICTORY_PIPELINE_COMPUTE_WAIT_ONCE_MS", "100"),
     // Memory stack (skornuta): texture slots left unused are given back off-thread, old command allocators
     // are taken anew, small buffers share card memory
     ("VICTORY_SLOT_EVICT", "1"),
@@ -148,11 +153,12 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_LAZY_NARROW", "1"),
     ("VICTORY_MAP_ONCE", "1"),
     ("VICTORY_DEFER_LIST_RECYCLE", "1"),
-    ("VICTORY_TEXTURE_SOFT_MB", "3000"),
+    ("VICTORY_TEXTURE_SOFT_MB", "4096"),
     ("VICTORY_TEXTURE_KEEP_FREE_MB", "512"),
     ("VICTORY_SWEEP_PRESSED_MS", "3000"),
     ("VICTORY_TEXTURE_HASH_EVERY", "64"),
     ("VICTORY_TEXTURE_TURN_SPREAD", "1"),
+    ("VICTORY_TEXTURE_FAST_QUEUE", "1"),
 ];
 
 /// Path settings a start keeps from its surroundings; every other
