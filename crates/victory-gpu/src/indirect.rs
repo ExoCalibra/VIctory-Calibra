@@ -145,77 +145,121 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         cost = g.x * g.y * g.z * 128u;
         groups = g;
     }
-    costs[gi] = cost;
-    GroupMemoryBarrierWithGroupSync();
-    if (active && kind > 2) {
-        // Diagnostics, in the budget buffer's next words (below): the
-        // largest group count a mesh record asked for, and the groups
-        // asked in all.
-        uint was;
-        InterlockedMax(largest_asked, asked, was);
-        InterlockedAdd(all_asked, min(asked, 1u << 24), was);
-    }
-    // The group's own records: none for a group past a count buffer's
-    // count (an execution may ask for thousands and count a few), which
-    // touches the budget not at all, as its threads did not before.
-    uint first = id.x - gi;
-    uint n = eff_count > first ? min(64u, eff_count - first) : 0u;
-    if (gi == 0 && n > 0) {
-        // What the records charge, from `before` on, in lane order: a
-        // record that does not fit whole runs empty and takes the rest
-        // (`rest`).
-        // Only the group's own records are walked (one, clamped alone).
-        uint before;
-        budget.InterlockedOr(0, 0, before);
-        [allow_uav_condition]
-        while (before < BUDGET) {
-            uint next = before;
-            for (uint j = 0; j < n; j++) {
-                uint c = costs[j];
-                if (c > 0 && next < BUDGET) {
-                    next = (BUDGET - next < c) ? (REST ? BUDGET : next) : (next + c);
+    bool over = false;
+    if (eff_count == 1u) {
+        // Single-record fast path (Marvisak/VIctory#3913): only lane 0 runs
+        // and charges the budget directly, avoiding both group barriers and
+        // groupshared traffic.
+        if (!active) {
+            return;
+        }
+        if (cost > 0) {
+            uint before;
+            budget.InterlockedOr(0, 0, before);
+            uint fit = 0;
+            [allow_uav_condition]
+            while (before < BUDGET) {
+                bool can = BUDGET - before >= cost;
+                uint next = can ? (before + cost) : (REST ? BUDGET : before);
+                if (next == before) {
+                    fit = 0;
+                    break;
                 }
+                uint prev;
+                budget.InterlockedCompareExchange(0, before, next, prev);
+                if (prev == before) {
+                    fit = can ? 1u : 0u;
+                    break;
+                }
+                before = prev;
             }
-            if (next == before) break;
-            uint prev;
-            budget.InterlockedCompareExchange(0, before, next, prev);
-            if (prev == before) break;
-            before = prev;
-        }
-        uint at = before;
-        uint refused = 0;
-        uint biggest = 0;
-        for (uint k = 0; k < n; k++) {
-            uint c = costs[k];
-            uint fit = 1;
-            if (c > 0) {
-                fit = (at < BUDGET && BUDGET - at >= c) ? 1u : 0u;
-                at = (at >= BUDGET || BUDGET - at < c) ? (REST ? BUDGET : at) : (at + c);
-                refused += 1 - fit;
-                biggest = max(biggest, c);
+            over = fit == 0;
+            uint told;
+            if (over) {
+                budget.InterlockedAdd(12, 1u, told);
             }
-            fits[k] = fit;
+            if (cost >= (1u << 22)) {
+                budget.InterlockedMax(16, cost, told);
+            }
         }
-        // Diagnostics: the records that run empty for want of budget, and
-        // the largest cost there was (small ones are not told).
-        uint told;
-        if (refused > 0) {
-            budget.InterlockedAdd(12, refused, told);
+        if (kind > 2) {
+            uint was;
+            budget.InterlockedMax(4, asked, was);
+            budget.InterlockedAdd(8, min(asked, 1u << 24), was);
         }
-        if (biggest >= (1u << 22)) {
-            budget.InterlockedMax(16, biggest, told);
+    } else {
+        costs[gi] = cost;
+        GroupMemoryBarrierWithGroupSync();
+        if (active && kind > 2) {
+            // Diagnostics, in the budget buffer's next words (below): the
+            // largest group count a mesh record asked for, and the groups
+            // asked in all.
+            uint was;
+            InterlockedMax(largest_asked, asked, was);
+            InterlockedAdd(all_asked, min(asked, 1u << 24), was);
         }
+        // The group's own records: none for a group past a count buffer's
+        // count (an execution may ask for thousands and count a few), which
+        // touches the budget not at all, as its threads did not before.
+        uint first = id.x - gi;
+        uint n = eff_count > first ? min(64u, eff_count - first) : 0u;
+        if (gi == 0 && n > 0) {
+            // What the records charge, from `before` on, in lane order: a
+            // record that does not fit whole runs empty and takes the rest
+            // (`rest`).
+            // Only the group's own records are walked (one, clamped alone).
+            uint before;
+            budget.InterlockedOr(0, 0, before);
+            [allow_uav_condition]
+            while (before < BUDGET) {
+                uint next = before;
+                for (uint j = 0; j < n; j++) {
+                    uint c = costs[j];
+                    if (c > 0 && next < BUDGET) {
+                        next = (BUDGET - next < c) ? (REST ? BUDGET : next) : (next + c);
+                    }
+                }
+                if (next == before) break;
+                uint prev;
+                budget.InterlockedCompareExchange(0, before, next, prev);
+                if (prev == before) break;
+                before = prev;
+            }
+            uint at = before;
+            uint refused = 0;
+            uint biggest = 0;
+            for (uint k = 0; k < n; k++) {
+                uint c = costs[k];
+                uint fit = 1;
+                if (c > 0) {
+                    fit = (at < BUDGET && BUDGET - at >= c) ? 1u : 0u;
+                    at = (at >= BUDGET || BUDGET - at < c) ? (REST ? BUDGET : at) : (at + c);
+                    refused += 1 - fit;
+                    biggest = max(biggest, c);
+                }
+                fits[k] = fit;
+            }
+            // Diagnostics: the records that run empty for want of budget, and
+            // the largest cost there was (small ones are not told).
+            uint told;
+            if (refused > 0) {
+                budget.InterlockedAdd(12, refused, told);
+            }
+            if (biggest >= (1u << 22)) {
+                budget.InterlockedMax(16, biggest, told);
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+        if (gi == 0 && kind > 2 && n > 0) {
+            uint was;
+            budget.InterlockedMax(4, largest_asked, was);
+            budget.InterlockedAdd(8, all_asked, was);
+        }
+        if (!active) {
+            return;
+        }
+        over = fits[gi] == 0;
     }
-    GroupMemoryBarrierWithGroupSync();
-    if (gi == 0 && kind > 2 && n > 0) {
-        uint was;
-        budget.InterlockedMax(4, largest_asked, was);
-        budget.InterlockedAdd(8, all_asked, was);
-    }
-    if (!active) {
-        return;
-    }
-    bool over = fits[gi] == 0;
     if (kind <= 1) {
         if (over) {
             draw_counts = uint2(0, 0);
@@ -832,6 +876,43 @@ void main() {
                         D3D12_HEAP_FLAG_NONE,
                         &desc,
                         D3D12_RESOURCE_STATE_COMMON,
+                        None,
+                        &mut buffer,
+                    )
+                    .unwrap();
+                let buffer = buffer.unwrap();
+                buffer.Map(0, None, Some(&mut data)).unwrap();
+                let gpu = buffer.GetGPUVirtualAddress();
+                (buffer, data.cast(), gpu)
+            }
+        }
+
+        /// Upload-heap (`GENERIC_READ`) buffer matching production upload rings.
+        pub(crate) fn upload_buffer(&self, size: u64) -> (ID3D12Resource, *mut u8, u64) {
+            let heap = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_UPLOAD,
+                ..Default::default()
+            };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: size.max(4),
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let mut buffer: Option<ID3D12Resource> = None;
+            let mut data = std::ptr::null_mut();
+            // SAFETY: plain upload buffer creation and persistent CPU mapping.
+            unsafe {
+                self.device
+                    .CreateCommittedResource(
+                        &heap,
+                        D3D12_HEAP_FLAG_NONE,
+                        &desc,
+                        D3D12_RESOURCE_STATE_GENERIC_READ,
                         None,
                         &mut buffer,
                     )
@@ -3751,6 +3832,92 @@ void main() {
         };
         assert_eq!(total_hits, 7, "both GPU-written indirect records (3 + 4) must run");
         assert_eq!(spent, 7 * 64, "both back-to-back clamps must charge the shared budget");
+    }
+
+    /// [`crate::host::CARD_COMPARE_BATCH`] produces bit-exact identical
+    /// `differs` dwords (hash + flag) and stored `hashes` to
+    /// [`crate::host::CARD_COMPARE`] across modes 0/1/2, non-zero `skew`,
+    /// scattered non-contiguous pieces, and non-zero `job_base`.
+    #[test]
+    fn warp_card_compare_batch_matches_single_pass() {
+        let Some(mut warp) = WarpHarness::new() else {
+            return;
+        };
+        let single = compile_cs(&warp.device, crate::host::CARD_COMPARE).expect("CARD_COMPARE must compile");
+        let batch = compile_cs(&warp.device, crate::host::CARD_COMPARE_BATCH).expect("CARD_COMPARE_BATCH must compile");
+        const PIECE: usize = 64 << 10;
+        const PIECES: u32 = 6;
+        const SKEW: u32 = 4096;
+        let size = PIECE * (PIECES as usize - 1);
+        let (_now, now_ptr, now_gpu) = warp.shared_buffer(size as u64);
+        let (_h_single, h_single_ptr, h_single_gpu) = warp.shared_buffer(16 * u64::from(PIECES));
+        let (_h_batch, h_batch_ptr, h_batch_gpu) = warp.shared_buffer(16 * u64::from(PIECES));
+        let (_d_single, d_single_ptr, d_single_gpu) = warp.shared_buffer(256);
+        let (_d_batch, d_batch_ptr, d_batch_gpu) = warp.shared_buffer(256);
+        let (_jobs, jobs_ptr, jobs_gpu) = warp.upload_buffer(256);
+        let content: Vec<u8> = (0..size).map(|i| ((i * 53) ^ (i >> 7) ^ 0xA5) as u8).collect();
+        // SAFETY: mappings hold the respective byte sizes.
+        unsafe { std::ptr::copy_nonoverlapping(content.as_ptr(), now_ptr, size) };
+        let scattered: &[(u32, u32)] = &[(0, 2), (2, 0), (4, 5), (5, 3), (1, 1)];
+        let dup_mode0: &[(u32, u32)] = &[(0, 0), (2, 1), (2, 2), (5, 3)];
+        let job_base_entries = 3u32;
+        let run_both = |warp: &mut WarpHarness, pairs: &[(u32, u32)], mode: u32| {
+            // SAFETY: open list, live buffers, exact root signatures.
+            unsafe {
+                for slot in 0..8usize {
+                    d_single_ptr.cast::<u32>().add(slot).write_volatile(0xDEAD_BEEF);
+                    d_batch_ptr.cast::<u32>().add(slot).write_volatile(0xDEAD_BEEF);
+                }
+                warp.list.SetComputeRootSignature(&single.root);
+                warp.list.SetPipelineState(&single.pso);
+                warp.list.SetComputeRootShaderResourceView(1, now_gpu);
+                warp.list.SetComputeRootUnorderedAccessView(2, h_single_gpu);
+                warp.list.SetComputeRootUnorderedAccessView(3, d_single_gpu);
+                warp.list.SetComputeRootUnorderedAccessView(4, d_single_gpu);
+                warp.list.SetComputeRootUnorderedAccessView(5, d_single_gpu);
+                for &(piece, out_slot) in pairs {
+                    let constants = [piece, SKEW, size as u32, 1u32, out_slot * 4, mode, 0, 0, 0];
+                    warp.list.SetComputeRoot32BitConstants(0, 9, constants.as_ptr().cast(), 0);
+                    warp.list.Dispatch(1, 1, 1);
+                }
+                for (i, &(piece, out_slot)) in pairs.iter().enumerate() {
+                    jobs_ptr
+                        .cast::<[u32; 2]>()
+                        .add(job_base_entries as usize + i)
+                        .write_volatile([piece, out_slot * 4]);
+                }
+                warp.list.SetComputeRootSignature(&batch.root);
+                warp.list.SetPipelineState(&batch.pso);
+                warp.list.SetComputeRootShaderResourceView(1, now_gpu);
+                warp.list.SetComputeRootShaderResourceView(2, jobs_gpu);
+                warp.list.SetComputeRootUnorderedAccessView(3, h_batch_gpu);
+                warp.list.SetComputeRootUnorderedAccessView(4, d_batch_gpu);
+                let constants = [SKEW, size as u32, job_base_entries * 8, mode];
+                warp.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+                warp.list.Dispatch(pairs.len() as u32, 1, 1);
+            }
+            warp.submit_and_wait();
+            // SAFETY: GPU completed both dispatches.
+            unsafe {
+                let d_s = std::slice::from_raw_parts(d_single_ptr.cast::<u32>().cast_const(), 8);
+                let d_b = std::slice::from_raw_parts(d_batch_ptr.cast::<u32>().cast_const(), 8);
+                assert_eq!(d_s, d_b, "differs mismatch for mode {mode}");
+                let h_s = std::slice::from_raw_parts(h_single_ptr.cast_const(), 16 * PIECES as usize);
+                let h_b = std::slice::from_raw_parts(h_batch_ptr.cast_const(), 16 * PIECES as usize);
+                assert_eq!(h_s, h_b, "hashes mismatch for mode {mode}");
+            }
+        };
+        run_both(&mut warp, dup_mode0, 0);
+        run_both(&mut warp, scattered, 0);
+        run_both(&mut warp, scattered, 1);
+        // SAFETY: inside `now_ptr`.
+        unsafe {
+            now_ptr.add(2 * PIECE - SKEW as usize + 77).write_volatile(0x33);
+            now_ptr.add(size - 17).write_volatile(0x77);
+        }
+        run_both(&mut warp, scattered, 1);
+        run_both(&mut warp, scattered, 2);
+        run_both(&mut warp, scattered, 2);
     }
 }
 
