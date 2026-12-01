@@ -2323,8 +2323,22 @@ pub(crate) fn nothing_put(block: usize) -> bool {
     count.load(Relaxed) < crate::titlewrite::MOST && count.fetch_add(1, Relaxed) < crate::titlewrite::MOST
 }
 
-/// The title is about to write block by block around `at`: as by a fault.
+/// The title is about to write block by block around `at`: as by a fault,
+/// and as a fault does, without the guards' lock ([`open_unlocked`];
+/// `VICTORY_COPY_OPEN_UNLOCKED=0`: under it, as before). PR #4027.
 pub(crate) fn opened_for_writing(at: usize) {
+    let block = at / BLOCK;
+    if crate::toggled!("VICTORY_COPY_OPEN_UNLOCKED") && unlocked() {
+        // Not guarded now, or another thread is opening it, or it is to be
+        // opened with every view of its page: the copy's write is left to
+        // fault, and the handler does what it does for any write (waits for
+        // the other opening, or opens it under the lock). Nothing is lost:
+        // this only spares the lock where it can.
+        if PROTECTED.any(block, block + 1) {
+            open_unlocked(block);
+        }
+        return;
+    }
     let mut g = guards();
     if open(&mut g, at, at + 1) != 0 {
         g.opened(at / BLOCK);

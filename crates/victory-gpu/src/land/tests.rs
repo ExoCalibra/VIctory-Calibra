@@ -127,6 +127,15 @@ fn ordered_pieces_hold_the_same_bytes() {
     }
 }
 
+#[test]
+fn ordering_keeps_the_first_tied_index_and_mixed_copy_order() {
+    let pieces = [
+        (9, BLOCK + 12, 4), (3, 24, 8), (9, BLOCK + 4, 4),
+        (3, 16, 8), (3, 16, 20), (7, BLOCK, 4),
+    ];
+    assert_eq!(ordered(&pieces), [(3, 16, 20), (0, BLOCK + 12, 4), (2, BLOCK + 4, 4), (5, BLOCK, 4)]);
+}
+
 /// A piece is left out only if a fetch behind its own flight, or behind a
 /// later one, brought all of it, and is forgotten when that flight is done.
 #[test]

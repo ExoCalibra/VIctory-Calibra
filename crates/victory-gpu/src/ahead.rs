@@ -22,8 +22,19 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 /// The size of the buffers made ahead: what a title buffer of up to 64 KiB is rounded to.
 pub(crate) const SIZE: u64 = 1 << 16;
 
-/// Kept in store once the first lot is made.
-const KEPT: usize = 1024;
+/// Kept in store once the first lot is made (`VICTORY_BUFFERS_KEPT=<n>`;
+/// 1024 by default, at most 16384). PR #4644.
+fn kept() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("VICTORY_BUFFERS_KEPT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1024).min(16384))
+}
+
+/// The share of the card's budget (hundredths) under which the store goes on
+/// making buffers on the card (`VICTORY_AHEAD_CARD_PCT`; 70 by default).
+fn card_pct() -> u64 {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("VICTORY_AHEAD_CARD_PCT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(70).clamp(10, 97))
+}
 
 /// A buffer the CPU maps, and where.
 struct Shared(ID3D12Resource, usize);
@@ -102,11 +113,19 @@ pub(crate) fn card() -> Option<ID3D12Resource> {
 }
 
 fn fill() {
+    crate::cores::keep_off_the_frames_cores("victory-ahead");
     #[cfg(windows)]
     {
-        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL};
+        // Below normal by default; `VICTORY_AHEAD_NORMAL=1`: normal, so a
+        // busy frame's threads do not starve the refill while a scene streams.
+        let priority = if std::env::var_os("VICTORY_AHEAD_NORMAL").is_some_and(|v| v == "1") {
+            THREAD_PRIORITY_NORMAL
+        } else {
+            THREAD_PRIORITY_BELOW_NORMAL
+        };
         // SAFETY: this thread's own priority.
-        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+        unsafe { SetThreadPriority(GetCurrentThread(), priority) };
     }
     // (The first buffer may be asked for while the host is still being set up.)
     let mut waited = 0;
@@ -130,7 +149,7 @@ fn fill() {
         // On the card only while it has room to spare: a store there must not take what
         // textures need (seven tenths of the budget; the title's own copies stop at eight).
         let card_room = card_wanted
-            && host.video_memory().is_none_or(|[budget, used, ..]| used + SIZE <= budget / 100 * 70);
+            && host.video_memory().is_none_or(|[budget, used, ..]| used + SIZE <= budget / 100 * card_pct());
         let (more_shared, more_card) = (shared < want, card < want && card_room);
         if !more_shared && !more_card {
             if !said && shared >= want && (card >= want || !card_room) && card_wanted {
@@ -144,9 +163,9 @@ fn fill() {
                     began.elapsed().as_secs_f64(),
                     TAKEN[0].load(Ordering::Relaxed),
                     TAKEN[1].load(Ordering::Relaxed),
-                    first().min(KEPT)
+                    first().min(kept())
                 );
-                want = first().min(KEPT);
+                want = first().min(kept());
             }
             std::thread::sleep(std::time::Duration::from_millis(if said { 20 } else { 50 }));
             continue;

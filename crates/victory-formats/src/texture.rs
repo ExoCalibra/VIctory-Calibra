@@ -1158,29 +1158,75 @@ impl Layout {
             body.iter()
                 .all(|&(offset, _, len)| len == size && offset.is_multiple_of(size))
         });
+        // Every (row, run) pair is copied once and no two of them overlap, so
+        // the order is free. Walk a few block columns at a time over the rows
+        // of a block: those blocks stay in cache while their rows are read,
+        // instead of being evicted by the rest of a wide texture before the
+        // next row comes back to them (PR #4545).
+        let [bw, bh, _] = self.block;
+        // The equal runs as chunk numbers: 4 bytes to read a copy instead of
+        // a 24-byte run. Runs of a size without a fixed-size copy keep the
+        // byte ranges.
+        let chunks = chunk_size
+            .filter(|size| matches!(size, 4 | 8 | 16 | 32))
+            .and_then(|size| {
+                let index = body
+                    .iter()
+                    .map(|&(offset, ..)| u32::try_from(offset / size).ok())
+                    .collect::<Option<Vec<u32>>>()?;
+                Some((size, index))
+            });
+        // About 256 KiB of the texture a pass, so small blocks don't pay the
+        // per-group cost on every row. A row of blocks that fits in cache
+        // anyway is copied a whole row at a time, as before.
+        const PASS_BYTES: u64 = 256 << 10;
+        const BAND_IN_CACHE: u64 = 512 << 10;
+        let band_bytes = u64::from(m.pitch) * u64::from(bh) * n as u64;
+        let group = match chunk_size {
+            Some(size) if band_bytes > BAND_IN_CACHE => {
+                let columns = (PASS_BYTES >> self.alignment.trailing_zeros()).max(1) as usize;
+                (columns * bw as usize * n / size).max(1)
+            }
+            _ => body.len().max(1),
+        };
         for z in 0..depth {
             let (s, inner) = self.split(first + z);
             let base = u64::from(s) * self.slice_size + m.offset;
-            for y in 0..m.height {
-                let linear_row = z as usize * depth_pitch + y as usize * row_pitch;
-                if linear {
+            let linear_slice = z as usize * depth_pitch;
+            if linear {
+                for y in 0..m.height {
+                    let linear_row = linear_slice + y as usize * row_pitch;
                     let tiled_row = base + u64::from(y) * u64::from(m.pitch) * n as u64;
                     copy_run::<DETILE>(src, dst, tiled_row as usize, linear_row, bytes);
-                } else {
-                    let tiled_row = (base + self.row(m, y, inner)) as usize;
-                    match chunk_size {
-                        Some(8) if tiled_row.is_multiple_of(8) => {
-                            copy_runs::<8, DETILE>(src, dst, body, tiled_row, linear_row)
+                }
+                continue;
+            }
+            for y0 in (0..m.height).step_by(bh as usize) {
+                let rows = y0..(y0 + bh).min(m.height);
+                for (g, runs) in body.chunks(group).enumerate() {
+                    let first_run = g * group;
+                    for y in rows.clone() {
+                        let linear_row = linear_slice + y as usize * row_pitch;
+                        let tiled_row = (base + self.row(m, y, inner)) as usize;
+                        match &chunks {
+                            Some((size, index)) if tiled_row.is_multiple_of(*size) => {
+                                let index = &index[first_run..][..runs.len()];
+                                let at = linear_row + first_run * size;
+                                match size {
+                                    4 => copy_chunks::<4, DETILE>(src, dst, index, tiled_row, at),
+                                    8 => copy_chunks::<8, DETILE>(src, dst, index, tiled_row, at),
+                                    16 => copy_chunks::<16, DETILE>(src, dst, index, tiled_row, at),
+                                    _ => copy_chunks::<32, DETILE>(src, dst, index, tiled_row, at),
+                                }
+                            }
+                            _ => copy_runs::<DETILE>(src, dst, runs, tiled_row, linear_row),
                         }
-                        Some(16) if tiled_row.is_multiple_of(16) => {
-                            copy_runs::<16, DETILE>(src, dst, body, tiled_row, linear_row)
-                        }
-                        Some(32) if tiled_row.is_multiple_of(32) => {
-                            copy_runs::<32, DETILE>(src, dst, body, tiled_row, linear_row)
-                        }
-                        _ => copy_runs::<0, DETILE>(src, dst, body, tiled_row, linear_row),
                     }
-                    copy_runs::<0, DETILE>(src, dst, last, tiled_row, linear_row);
+                }
+                for y in rows {
+                    let linear_row = linear_slice + y as usize * row_pitch;
+                    let tiled_row = (base + self.row(m, y, inner)) as usize;
+                    copy_runs::<DETILE>(src, dst, last, tiled_row, linear_row);
                 }
             }
         }
@@ -1343,31 +1389,42 @@ fn copy_run<const DETILE: bool>(
     dst[to..][..len].copy_from_slice(&src[from..][..len]);
 }
 
-/// A row of equal runs is contiguous in linear memory. Treat it as a
-/// slice of arrays so only the tiled chunk needs a bounds check per copy.
-/// Use the byte ranges for irregular runs and the last run of each row.
-fn copy_runs<const N: usize, const DETILE: bool>(
+/// Runs of any size, by their byte ranges: irregular runs and the last run
+/// of each row.
+fn copy_runs<const DETILE: bool>(
     src: &[u8],
     dst: &mut [u8],
     runs: &[(usize, usize, usize)],
     tiled_row: usize,
     linear_row: usize,
 ) {
-    if N == 0 {
-        for &(tiled, linear, len) in runs {
-            copy_run::<DETILE>(src, dst, tiled_row + tiled, linear_row + linear, len);
-        }
-    } else if DETILE {
-        let tiled = src.as_chunks::<N>().0;
-        let linear = dst[linear_row..][..runs.len() * N].as_chunks_mut::<N>().0;
-        for (out, &(offset, ..)) in linear.iter_mut().zip(runs) {
-            *out = tiled[(tiled_row + offset) / N];
+    for &(tiled, linear, len) in runs {
+        copy_run::<DETILE>(src, dst, tiled_row + tiled, linear_row + linear, len);
+    }
+}
+
+/// Equal runs of `N` bytes, contiguous in linear memory from `linear`, by
+/// their chunk number in the row. Seen as arrays, only the tiled chunk needs
+/// a bounds check per copy.
+fn copy_chunks<const N: usize, const DETILE: bool>(
+    src: &[u8],
+    dst: &mut [u8],
+    index: &[u32],
+    tiled_row: usize,
+    linear: usize,
+) {
+    let row = tiled_row / N;
+    if DETILE {
+        let tiled = &src.as_chunks::<N>().0[row..];
+        let out = dst[linear..][..index.len() * N].as_chunks_mut::<N>().0;
+        for (out, &i) in out.iter_mut().zip(index) {
+            *out = tiled[i as usize];
         }
     } else {
-        let tiled = dst.as_chunks_mut::<N>().0;
-        let linear = src[linear_row..][..runs.len() * N].as_chunks::<N>().0;
-        for (input, &(offset, ..)) in linear.iter().zip(runs) {
-            tiled[(tiled_row + offset) / N] = *input;
+        let tiled = &mut dst.as_chunks_mut::<N>().0[row..];
+        let input = src[linear..][..index.len() * N].as_chunks::<N>().0;
+        for (input, &i) in input.iter().zip(index) {
+            tiled[i as usize] = *input;
         }
     }
 }

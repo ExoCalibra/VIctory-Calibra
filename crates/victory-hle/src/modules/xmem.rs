@@ -1753,7 +1753,14 @@ fn map_pages(address: *mut c_void, n: usize, pages: *const usize, lazy: bool) ->
                 })
             })
             .count();
-        if !place(&mut physical, base + i * PAGE, run * PAGE, first, lazy.then_some(Soft::NotedPool)) {
+        let at = base + i * PAGE;
+        let len = run * PAGE;
+        // Separately unmapped views leave separate placeholders. Windows
+        // needs one placeholder covering the whole replacement view (PR #4760).
+        if run > 1 && physical.holes.get(&at).is_some_and(|&size| size < len) {
+            one_placeholder(&mut physical, at, len);
+        }
+        if !place(&mut physical, at, len, first, lazy.then_some(Soft::NotedPool)) {
             return std::ptr::null_mut();
         }
         i += run;
@@ -4279,6 +4286,39 @@ mod tests {
                 };
             }
         }
+        assert_eq!(XMemFreePhysicalPages(3, pages.as_ptr()), 1);
+    }
+
+    #[test]
+    fn separately_unmapped_pages_can_be_mapped_as_one_run() {
+        let pages = allocate(3);
+        let base = XMemVirtualAlloc(std::ptr::null_mut(), 3 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        assert!(!base.is_null());
+        let at = |i: usize| base.wrapping_byte_add(i * PAGE);
+        let markers = [0x12_u8, 0x34, 0x56];
+        for (i, page) in pages.iter().enumerate() {
+            assert_eq!(XMemMapPhysicalPages(at(i), 1, page), at(i));
+            assert_eq!(query(at(i)).host.State, MEM_COMMIT);
+            // SAFETY: this page is mapped read-write.
+            unsafe { at(i).cast::<u8>().write(markers[i]) };
+        }
+
+        for i in 0..2 {
+            assert_eq!(XMemMapPhysicalPages(at(i), 1, std::ptr::null()), at(i));
+        }
+        assert_eq!(XMemMapPhysicalPages(base, 2, pages.as_ptr()), base);
+        for (i, marker) in markers.into_iter().enumerate() {
+            assert_eq!(query(at(i)).host.State, MEM_COMMIT);
+            // SAFETY: both remapped pages and their untouched neighbour are committed.
+            assert_eq!(unsafe { at(i).cast::<u8>().read() }, marker);
+        }
+
+        assert_eq!(XMemMapPhysicalPages(base, 3, std::ptr::null()), base);
+        let mut held = physical();
+        assert!(one_placeholder(&mut held, base as usize, 3 * PAGE));
+        held.holes.remove(&(base as usize));
+        drop(held);
+        assert_ne!(title_virtual_free(base, 0, MEM_RELEASE), 0);
         assert_eq!(XMemFreePhysicalPages(3, pages.as_ptr()), 1);
     }
 

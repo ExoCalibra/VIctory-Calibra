@@ -756,12 +756,21 @@ fn scheduler() -> Option<&'static Scheduler> {
         // priority the workers take the processors nobody of the frame wants. The process
         // runs above normal (`runtime::ahead_of_other_programs`), so they still come before
         // other programs' threads.
+        //
+        // Where the process was not placed on a half (one cache for all cores: a Ryzen 7
+        // 7800X3D/9800X3D), "the processors nobody of the frame wants" are none: the workers
+        // are on the frame's own, and a quarter of them at normal priority does better
+        // ([`shared_workers`]).
         let number = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<i32>().ok());
+        let all = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let free = victory_gpu::off_the_frames_cores();
+        let shared = free >= all;
         let workers = match number("VICTORY_DSTORAGE_WORKERS") {
             Some(n) if n > 0 => n as usize,
-            _ => victory_gpu::off_the_frames_cores(),
+            _ if shared => shared_workers(all),
+            _ => free,
         };
-        let priority = number("VICTORY_DSTORAGE_PRIORITY").map_or(-1, |p| p.clamp(-2, 2));
+        let priority = number("VICTORY_DSTORAGE_PRIORITY").map_or(if shared { 0 } else { -1 }, |p| p.clamp(-2, 2));
         let started = (0..workers)
             .filter(|i| {
                 std::thread::Builder::new()
@@ -914,6 +923,12 @@ pub(crate) mod stream_log {
             result.err().unwrap_or(0)
         ));
     }
+}
+
+/// How many workers unpack where they share the frame's `processors`: a
+/// quarter of them, 2 at least and 8 at most (PR #4639).
+fn shared_workers(processors: usize) -> usize {
+    (processors / 4).clamp(2, 8)
 }
 
 /// A worker: runs the next read of the most deserving queue.
@@ -2286,6 +2301,16 @@ mod tests {
 
     use super::*;
     use crate::modules::xgameruntime::method;
+
+    #[test]
+    fn workers_that_share_the_frames_processors_are_a_quarter_of_them() {
+        // 8 cores of 2 threads: 4. Never fewer than 2, never more than 8.
+        assert_eq!(shared_workers(16), 4);
+        assert_eq!(shared_workers(12), 3);
+        assert_eq!(shared_workers(4), 2);
+        assert_eq!(shared_workers(1), 2);
+        assert_eq!(shared_workers(64), 8);
+    }
 
     fn call<F: Copy>(object: *mut c_void, slot: usize) -> F {
         // SAFETY: every object here starts with the runtime header.
