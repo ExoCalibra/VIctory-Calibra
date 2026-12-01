@@ -1608,6 +1608,7 @@ impl Due {
 
     /// [`Due::order`], and beside it what [`TextureQueue::checked`] said of
     /// each when they were taken.
+    #[cfg(test)]
     fn ordered(self, max: usize) -> (Vec<(u32, u64)>, Vec<Option<Checked>>) {
         self.ordered_with_mode(max, texture_fast_queue_on())
     }
@@ -3075,7 +3076,23 @@ impl HostHeap {
     /// [`TextureQueue::checked`] said of it then, read in the same take of
     /// the lock (the pass asked it slot by slot, under the lock each time);
     /// and the queue's counts ([`TextureQueue::census`]).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn texture_slots_due_known(&self, frame: u64, max: usize) -> (Vec<(u32, u64)>, Vec<Option<Checked>>, [u64; 6]) {
+        self.texture_slots_due_known_with_room(frame, max, true)
+    }
+
+    /// Like [`Self::texture_slots_due_known`], but only defers speculative
+    /// rechecks behind un-uploaded `fresh` slots when `room` is true: while
+    /// VRAM is above the room line (`!room`), new uploads cannot allocate anyway,
+    /// so draining already-uploaded rechecks first lets streamed-out textures
+    /// free VRAM and prevents the due queue from ballooning behind blocked fresh
+    /// slots.
+    pub(crate) fn texture_slots_due_known_with_room(
+        &self,
+        frame: u64,
+        max: usize,
+        room: bool,
+    ) -> (Vec<(u32, u64)>, Vec<Option<Checked>>, [u64; 6]) {
         if max == 0 {
             let census = self.queue(super::queue_site::DUE).census(frame);
             return (Vec::new(), Vec::new(), census);
@@ -3090,7 +3107,7 @@ impl HostHeap {
         self.due_hints[0].store(next_hint(due.again.len()), Ordering::Relaxed);
         self.due_hints[1].store(next_hint(due.fresh.len()), Ordering::Relaxed);
         self.due_hints[2].store(next_hint(due.checked.len()), Ordering::Relaxed);
-        let (order, known) = due.ordered(max);
+        let (order, known) = due.ordered_with_mode(max, texture_fast_queue_on() && room);
         (order, known, census)
     }
 
@@ -9903,5 +9920,24 @@ mod fast_queue_tests {
         let (fast_order, fast_known) = due.ordered_with_mode(4, true);
         assert_eq!(fast_order, vec![(12, 300), (20, 200), (21, 100), (10, 500)]);
         assert_eq!(fast_known, vec![None, None, None, Some(checked_a)]);
+    }
+
+    #[test]
+    fn fast_queue_drains_rechecks_first_when_no_vram_room() {
+        let mut due = Due::with_capacity(2, 4, 2);
+        let checked_a = (0x1000, 0x20000, 0x1111, 0, 1);
+        let checked_b = (0x2000, 0x20000, 0x2222, 1, 2);
+        due.checked.push(checked_a);
+        due.checked.push(checked_b);
+        due.again.push((10, 500, 0));
+        due.again.push((11, 400, 1));
+        for slot in 20..24u32 {
+            due.fresh.push((slot, 300 - u64::from(slot)));
+        }
+        // `room == false` passes `defer_rechecks = false` so already-uploaded
+        // slots are serviced instead of starving behind blocked `fresh` slots.
+        let (order, known) = due.ordered_with_mode(3, false);
+        assert_eq!(order[..2], [(10, 500), (11, 400)]);
+        assert_eq!(known[..2], [Some(checked_a), Some(checked_b)]);
     }
 }

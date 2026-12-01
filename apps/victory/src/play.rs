@@ -65,9 +65,10 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_CARD_STEPS", "2"),
     ("VICTORY_COPIES_FILLS_FAST", "1"),
     ("VICTORY_WATCH_FAST_JOURNAL", "1"),
-    ("VICTORY_AHEAD_CARD_PCT", "85"),
-    ("VICTORY_BUFFERS_KEPT", "1536"),
-    ("VICTORY_AHEAD_NORMAL", "1"),
+    ("VICTORY_AHEAD_CARD_PCT", "70"),
+    ("VICTORY_BUFFERS_KEPT", "1024"),
+    ("VICTORY_AHEAD_NORMAL", "0"),
+    ("VICTORY_PRESENT_PACE", "0"),
     ("VICTORY_WAIT_RESIDENT", "textures"),
     // Not VICTORY_CARD_AWAKE (a compute job kept running between the submissions): measured in
     // the game it was slower, 17.4 frames a second against 19.0 on an RTX 4070 Ti SUPER, and it

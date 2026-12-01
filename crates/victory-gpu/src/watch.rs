@@ -1058,15 +1058,15 @@ fn gap_pages(kb: usize) -> usize {
     kb.saturating_mul(1 << 10) / PAGE
 }
 
-/// A kept asking visits the ranges of the entire submission. On a frame
-/// with many sparse reads, joining gaps of up to 8 MiB can make Windows
-/// walk several times more pages than the submission actually reads.
-/// `VICTORY_ASK_ONCE_GAP_KB=8192` restores the previous limit (PR #4571).
+/// A kept asking visits the ranges of the entire submission. Joining gaps up
+/// to `AHEAD_GAP` (8 MiB) minimizes extra kernel calls and keeps
+/// `VICTORY_ASK_FIRST` / `sync_heaps` wait low; `VICTORY_ASK_ONCE_GAP_KB=<kb>`
+/// (e.g. `512`) overrides the gap for sparse-read testing (PR #4571).
 fn once_gap() -> usize {
     static GAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *GAP.get_or_init(|| {
         let asked = std::env::var("VICTORY_ASK_ONCE_GAP_KB").ok().and_then(|v| v.trim().parse::<usize>().ok());
-        let gap = asked.map_or(gap_pages(512), gap_pages);
+        let gap = asked.map_or(AHEAD_GAP, gap_pages);
         if asked.is_some() {
             tracing::info!(kb = gap * (PAGE >> 10), "gaps joined by a kept write-watch asking (VICTORY_ASK_ONCE_GAP_KB)");
         }

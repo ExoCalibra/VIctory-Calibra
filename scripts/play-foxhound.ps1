@@ -88,9 +88,12 @@ $settings = @{
     VICTORY_RELAY = '2'; VICTORY_RELAY_COPY = '1'; VICTORY_WIDE_BACK = '1'
     VICTORY_CARD_REHASH_RUNS = '1'; VICTORY_JOIN_COPIES = '1'; VICTORY_CARD_STEPS = '2'
     # Wave 3 submit & write-watch speedups (#4757, #4644): byte-balanced parallel fills, range-filtered CARDED,
-    # lock-free PageEpochs::swap journal, and 64 KiB buffer store refill tuned for 12 GB cards.
+    # lock-free PageEpochs::swap journal; keep ahead card-buffer refill at 70% (below the 76% texture room line)
+    # and below-normal priority so it never pushes 12 GB VRAM into !room or competes with frame threads.
+    # VICTORY_PRESENT_PACE stays off by default to avoid 26-38 ms present holds at 15-20 fps (-More opts in).
     VICTORY_COPIES_FILLS_FAST = '1'; VICTORY_WATCH_FAST_JOURNAL = '1'
-    VICTORY_AHEAD_CARD_PCT = '85'; VICTORY_BUFFERS_KEPT = '1536'; VICTORY_AHEAD_NORMAL = '1'
+    VICTORY_AHEAD_CARD_PCT = '70'; VICTORY_BUFFERS_KEPT = '1024'; VICTORY_AHEAD_NORMAL = '0'
+    VICTORY_PRESENT_PACE = '0'
     # Driving CPU/submit stack: skip identical tables, quiet/shared waits, UAV barrier folding,
     # lazy compare & narrow card_steps for large heaps, single-lock MAP_ONCE, deferred list recycle
     VICTORY_TABLE_SAME = '1'; VICTORY_QUIET_WAITS = '1'; VICTORY_WAIT_SHARE = '1'; VICTORY_UAV_FOLD = '1'

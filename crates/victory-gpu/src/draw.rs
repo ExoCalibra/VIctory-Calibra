@@ -3855,7 +3855,7 @@ impl State {
         let required = PASS_BUDGET.get().is_some_and(|(_, _, bake)| bake);
         // (And what the queue knew of each, `known`: see `Tells`.)
         let (mut due, mut known, census) =
-            before(2, || host.texture_slots_due_known(frame, if baking { 1 << 16 } else { 4096 }));
+            before(2, || host.texture_slots_due_known_with_room(frame, if baking { 1 << 16 } else { 4096 }, room));
         // (Those that are due later after all that are due.)
         let on_time = due.len();
         if baking {
@@ -3863,7 +3863,8 @@ impl State {
                 let taken: std::collections::HashSet<u32> = due.iter().map(|&(index, _)| index).collect();
                 static AHEAD: AtomicU64 = AtomicU64::new(u64::MAX);
                 let again = AHEAD.swap(frame, Ordering::Relaxed) == frame;
-                let (ahead, ahead_known, _) = host.texture_slots_due_known(frame + BAKE_AHEAD[usize::from(again)], 1 << 16);
+                let (ahead, ahead_known, _) =
+                    host.texture_slots_due_known_with_room(frame + BAKE_AHEAD[usize::from(again)], 1 << 16, room);
                 for (slot, knew) in ahead.into_iter().zip(ahead_known) {
                     if !taken.contains(&slot.0) {
                         due.push(slot);
@@ -3917,9 +3918,10 @@ impl State {
         let pressured = crate::residency::pressured();
         // With `VICTORY_TEXTURE_FAST_QUEUE=1`, allow time-cap / catch-up scaling
         // whenever VRAM has room and OS commit headroom is not critical (keeping
-        // `prefetch_limit` on `pressured` so byte/commit admission stays conservative).
+        // `prefetch_limit` on `pressured` so byte/commit admission stays conservative,
+        // and keeping `!room` tight so blocked passes do not burn extra frame time).
         let fast_queue = crate::descriptor::host::texture_fast_queue_on();
-        let cap_pressured = if fast_queue { crate::residency::critical_commit() } else { pressured };
+        let cap_pressured = if fast_queue && room { crate::residency::critical_commit() } else { pressured };
         let catchup_active = catchup && on_time >= 1024 && room && !cap_pressured;
         let (per_frame, span) = if catchup_active { (per_frame * 3, span * 3) } else { (per_frame, span) };
         // A run made early (`State::early_textures`) has a budget of its
