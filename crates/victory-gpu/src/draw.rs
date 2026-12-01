@@ -3847,7 +3847,12 @@ impl State {
         static CATCHUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let catchup = *CATCHUP.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_CATCHUP").is_none_or(|v| v != "0"));
         let pressured = crate::residency::pressured();
-        let catchup_active = catchup && on_time >= 1024 && room && !pressured;
+        // With `VICTORY_TEXTURE_FAST_QUEUE=1`, allow time-cap / catch-up scaling
+        // whenever VRAM has room and OS commit headroom is not critical (keeping
+        // `prefetch_limit` on `pressured` so byte/commit admission stays conservative).
+        let fast_queue = crate::descriptor::host::texture_fast_queue_on();
+        let cap_pressured = if fast_queue { crate::residency::critical_commit() } else { pressured };
+        let catchup_active = catchup && on_time >= 1024 && room && !cap_pressured;
         let (per_frame, span) = if catchup_active { (per_frame * 3, span * 3) } else { (per_frame, span) };
         // A run made early (`State::early_textures`) has a budget of its
         // own: its bytes on top of what the frame has spent so far.
@@ -3882,7 +3887,7 @@ impl State {
                 if PASS_FRAME.swap(frame, Ordering::Relaxed) != frame {
                     PASS_FRAME_NANOS.store(0, Ordering::Relaxed);
                 }
-                let cap = texspk_cap_ms(cap, vram_budget, room, pressured, catchup_active);
+                let cap = texspk_cap_ms(cap, vram_budget, room, cap_pressured, catchup_active);
                 pass_span_left(span, cap, PASS_FRAME_NANOS.load(Ordering::Relaxed))
             }
             _ => span,
