@@ -54,14 +54,26 @@ fn parts_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_PAGE_PARTS").is_none_or(|v| v != "0"))
 }
 
+/// Skips redundant `BTreeMap` (`Journal::written`) insertions by swapping
+/// directly in `WRITTEN_EPOCHS` (`VICTORY_WATCH_FAST_JOURNAL=1`; off by
+/// default). PR #4757.
+fn fast_journal_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_WATCH_FAST_JOURNAL"))
+}
+
 impl Journal {
     /// Page `page` was found written by asking `now`: the parts in `parts`
     /// (a bit each). The asking that found it written before (0: none).
     fn note(&mut self, page: usize, parts: u16, now: u64) -> u64 {
         self.last_note = self.last_note.max(now);
-        WRITTEN_EPOCHS.set(page, now);
         LAST_NOTE.fetch_max(now, std::sync::atomic::Ordering::Release);
-        let before = self.written.insert(page, now).unwrap_or(0);
+        let before = if fast_journal_on() && page < PageEpochs::MAX_PAGES {
+            WRITTEN_EPOCHS.swap(page, now)
+        } else {
+            WRITTEN_EPOCHS.set(page, now);
+            self.written.insert(page, now).unwrap_or(0)
+        };
         if parts == WHOLE || !parts_on() {
             self.parts.remove(&page);
             return before;
@@ -337,6 +349,94 @@ impl PageEpochs {
         // Exclusive `JOURNAL` write lock serializes writers; plain Release store avoids x86 CAS loop.
         let leaf = unsafe { &*leaf_ptr };
         leaf[page & (Self::L2_LEN - 1)].store(now, Release);
+    }
+
+    /// Exclusive-writer swap: returns the previous epoch for `page` and stores
+    /// `now` with Release ordering (no CAS needed under `JOURNAL` write lock).
+    fn swap(&self, page: usize, now: u64) -> u64 {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
+        let l0 = page >> Self::L0_SHIFT;
+        let Some(slot0) = self.0.get(l0) else {
+            return 0;
+        };
+        let mut mid_ptr = slot0.load(Acquire);
+        if mid_ptr.is_null() {
+            let fresh = Box::into_raw(Box::new(
+                [const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; Self::L1_LEN],
+            ));
+            match slot0.compare_exchange(std::ptr::null_mut(), fresh, AcqRel, Acquire) {
+                Ok(_) => mid_ptr = fresh,
+                Err(existing) => {
+                    // SAFETY: allocated just above, lost race and not shared.
+                    drop(unsafe { Box::from_raw(fresh) });
+                    mid_ptr = existing;
+                }
+            }
+        }
+        // SAFETY: `mid_ptr` is non-null and permanently allocated.
+        let mid = unsafe { &*mid_ptr };
+        let l1 = (page >> Self::L1_SHIFT) & (Self::L1_LEN - 1);
+        let slot1 = &mid[l1];
+        let mut leaf_ptr = slot1.load(Acquire);
+        if leaf_ptr.is_null() {
+            let fresh = Box::into_raw(Box::new([const { std::sync::atomic::AtomicU64::new(0) }; Self::L2_LEN]));
+            match slot1.compare_exchange(std::ptr::null_mut(), fresh, AcqRel, Acquire) {
+                Ok(_) => leaf_ptr = fresh,
+                Err(existing) => {
+                    // SAFETY: allocated just above, lost race and not shared.
+                    drop(unsafe { Box::from_raw(fresh) });
+                    leaf_ptr = existing;
+                }
+            }
+        }
+        // SAFETY: `leaf_ptr` is non-null and permanently allocated.
+        let leaf = unsafe { &*leaf_ptr };
+        let slot = &leaf[page & (Self::L2_LEN - 1)];
+        let prev = slot.load(Relaxed);
+        slot.store(now, Release);
+        prev
+    }
+
+    #[cfg(test)]
+    fn all_within_slice(&self, first: usize, last: usize, taken: &[u64], ranged: u64) -> bool {
+        use std::sync::atomic::Ordering::Acquire;
+        if first >= last {
+            return true;
+        }
+        if last > Self::MAX_PAGES {
+            return false;
+        }
+        let mut page = first;
+        while page < last {
+            let l0 = page >> Self::L0_SHIFT;
+            let mid_ptr = self.0[l0].load(Acquire);
+            if mid_ptr.is_null() {
+                page = ((l0 + 1) << Self::L0_SHIFT).min(last);
+                continue;
+            }
+            // SAFETY: non-null and permanently allocated.
+            let mid = unsafe { &*mid_ptr };
+            let l0_end = ((l0 + 1) << Self::L0_SHIFT).min(last);
+            while page < l0_end {
+                let l1 = (page >> Self::L1_SHIFT) & (Self::L1_LEN - 1);
+                let l1_end = (((page >> Self::L1_SHIFT) + 1) << Self::L1_SHIFT).min(l0_end);
+                let leaf_ptr = mid[l1].load(Acquire);
+                if leaf_ptr.is_null() {
+                    page = l1_end;
+                    continue;
+                }
+                // SAFETY: non-null and permanently allocated.
+                let leaf = unsafe { &*leaf_ptr };
+                while page < l1_end {
+                    let w = leaf[page & (Self::L2_LEN - 1)].load(Acquire);
+                    if w != 0 && w > taken[page - first].max(ranged) {
+                        return false;
+                    }
+                    page += 1;
+                }
+            }
+        }
+        true
     }
 
     fn all_within(&self, first: usize, last: usize, taken: &[std::sync::atomic::AtomicU64], ranged: u64) -> bool {
@@ -954,6 +1054,49 @@ const AHEAD_GAP: usize = (8 << 20) / PAGE;
 /// The most one asking covers (its answer needs 8 bytes per 4 KiB page).
 const AHEAD_MAX: usize = (1 << 30) / PAGE;
 
+fn gap_pages(kb: usize) -> usize {
+    kb.saturating_mul(1 << 10) / PAGE
+}
+
+/// A kept asking visits the ranges of the entire submission. On a frame
+/// with many sparse reads, joining gaps of up to 8 MiB can make Windows
+/// walk several times more pages than the submission actually reads.
+/// `VICTORY_ASK_ONCE_GAP_KB=8192` restores the previous limit (PR #4571).
+fn once_gap() -> usize {
+    static GAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *GAP.get_or_init(|| {
+        let asked = std::env::var("VICTORY_ASK_ONCE_GAP_KB").ok().and_then(|v| v.trim().parse::<usize>().ok());
+        let gap = asked.map_or(gap_pages(512), gap_pages);
+        if asked.is_some() {
+            tracing::info!(kb = gap * (PAGE >> 10), "gaps joined by a kept write-watch asking (VICTORY_ASK_ONCE_GAP_KB)");
+        }
+        gap
+    })
+}
+
+/// The runs [`ask_ahead`] / [`ask_once`] ask about: of sorted `pieces` (first
+/// page, last), those no further than `gap` pages apart, [`AHEAD_MAX`] at most
+/// together; each run its pieces `[i, k)` and its pages.
+fn ahead_runs(pieces: &[(usize, usize)], gap: usize) -> Vec<(usize, usize, usize, usize)> {
+    let mut runs = Vec::new();
+    let mut i = 0;
+    while i < pieces.len() {
+        let first = pieces[i].0;
+        let mut last = pieces[i].1;
+        let mut k = i + 1;
+        while k < pieces.len()
+            && pieces[k].0 <= last.saturating_add(gap)
+            && last.max(pieces[k].1) - first <= AHEAD_MAX
+        {
+            last = last.max(pieces[k].1);
+            k += 1;
+        }
+        runs.push((i, k, first, last));
+        i = k;
+    }
+    runs
+}
+
 fn join_page_ranges(ranges: &mut Vec<(usize, usize)>) {
     ranges.retain(|&(a, b)| a < b);
     if ranges.len() < 2 {
@@ -1029,22 +1172,7 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     }
     // The runs asked about: pieces close together, with the pages between
     // them, which the kernel's asking walks and resets too.
-    let mut runs = Vec::new();
-    let mut i = 0;
-    while i < pieces.len() {
-        let first = pieces[i].0;
-        let mut last = pieces[i].1;
-        let mut k = i + 1;
-        while k < pieces.len()
-            && pieces[k].0 <= last + AHEAD_GAP
-            && last.max(pieces[k].1) - first <= AHEAD_MAX
-        {
-            last = last.max(pieces[k].1);
-            k += 1;
-        }
-        runs.push((i, k, first, last));
-        i = k;
-    }
+    let runs = ahead_runs(&pieces, AHEAD_GAP);
     // Those pages held ([`hold_pages`]) until the answers are in the journal.
     let _held = Askings::hold_or_all(merged(runs.iter().map(|&(.., first, last)| (first, last)).collect()));
     let (mut asked, mut written) = (Vec::new(), Vec::new());
@@ -1257,22 +1385,7 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     }
     pieces.sort_unstable();
     pieces.dedup();
-    let mut runs = Vec::new();
-    let mut i = 0;
-    while i < pieces.len() {
-        let first = pieces[i].0;
-        let mut last = pieces[i].1;
-        let mut k = i + 1;
-        while k < pieces.len()
-            && pieces[k].0 <= last + AHEAD_GAP
-            && last.max(pieces[k].1) - first <= AHEAD_MAX
-        {
-            last = last.max(pieces[k].1);
-            k += 1;
-        }
-        runs.push((i, k, first, last));
-        i = k;
-    }
+    let runs = ahead_runs(&pieces, once_gap());
     let _held = Askings::hold_or_all(merged(runs.iter().map(|&(.., first, last)| (first, last)).collect()));
     let (mut asked, mut written) = (Vec::new(), Vec::new());
     for &(i, k, ..) in &runs {
@@ -1783,7 +1896,9 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
     if !known && !covered_by(&j.ahead, first, last) {
         return false;
     }
-    if last == first + 1 {
+    if fast_journal_on() {
+        WRITTEN_EPOCHS.all_within_slice(first, last, taken, ranged)
+    } else if last == first + 1 {
         let since = taken[0].max(ranged);
         j.last_note <= since || j.written.get(&first).is_none_or(|&write| write <= since)
     } else {
@@ -4502,6 +4617,26 @@ mod tests {
         }
         // SAFETY: the test's allocation, no longer used.
         unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn a_write_between_submission_ranges_is_still_seen_when_read() {
+        const SIZE: usize = 32 * PAGE;
+        // SAFETY: fresh test memory, released below.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), SIZE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) } as usize;
+        assert_ne!(at, 0);
+        let middle = at + SIZE / 2;
+        // SAFETY: inside the fresh writable allocation.
+        unsafe { (middle as *mut u8).write_volatile(1) };
+        ask_once(&[(at, at + PAGE), (at + SIZE - PAGE, at + SIZE)]);
+        if once() {
+            assert_eq!(asked(middle, middle + PAGE).is_some(), once_gap() >= SIZE / PAGE - 2);
+        }
+        let (_, dirty) = writes(middle, middle + PAGE, false).expect("write-watched memory");
+        assert!(dirty.iter().any(|&(page, _)| page == middle / PAGE));
+        ask_once_end();
+        // SAFETY: the same allocation.
+        unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
     }
 
     #[test]

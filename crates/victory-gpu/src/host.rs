@@ -1515,6 +1515,27 @@ mod retiring_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn indexed_buffer_membership_matches_linear_filter_with_duplicate_ranges() {
+        for count in [0, 1, 32, 33, 256, 2048] {
+            let declared: Vec<usize> = (0..count).map(|i| 0x10000 + (i % 701) * 64).collect();
+            for looked_count in [0, 1, 8, 9, 64, 1024, 4096] {
+                // Distinct bounds on repeated identities must survive in
+                // their original order whenever that identity is absent.
+                let looked: Vec<_> = (0..looked_count).map(|i| (0x10000 + ((i * 47) % 1103) * 64, i, i + 7)).collect();
+                let index = super::large_identity_index(declared.len(), looked.len(), declared.iter().copied());
+                assert_eq!(index.is_some(), count > 32 && looked_count > 8);
+                let expected: Vec<_> = looked.iter().filter(|(key, _, _)| !declared.contains(key)).copied().collect();
+                let actual: Vec<_> = looked
+                    .iter()
+                    .filter(|(key, _, _)| !index.as_ref().map_or_else(|| declared.contains(key), |set| set.contains(key)))
+                    .copied()
+                    .collect();
+                assert_eq!(actual, expected, "declared={count},looked={looked_count}");
+            }
+        }
+    }
+
     /// A failed call waits a second; a success clears the wait.
     #[test]
     fn swap_chain_failures_retry_once_per_second_and_success_clears_the_wait() {
@@ -6192,9 +6213,22 @@ impl Host {
         // The ranges this submission's shaders may write, per copy.
         let declared: Vec<Declared> = declared.iter().filter(|(shadow, _)| shadow.carded()).cloned().collect();
         let declared = if crate::picked::lands() { crate::picked::with(declared, &picked.written) } else { declared };
-        // (Of a copy with a declared range here, that says it.)
-        let looked: Vec<&crate::picked::Range> =
-            picked.looked.iter().filter(|l| !declared.iter().any(|(s, _)| Arc::ptr_eq(s, &l.0))).collect();
+        // (Of a copy with a declared range here, that says it. PR #4394: O(1) index on large plans.)
+        let declared_index = large_identity_index(
+            declared.len(),
+            picked.looked.len(),
+            declared.iter().map(|(s, _)| Arc::as_ptr(s) as usize),
+        );
+        let looked: Vec<&crate::picked::Range> = picked
+            .looked
+            .iter()
+            .filter(|l| {
+                !declared_index.as_ref().map_or_else(
+                    || declared.iter().any(|(s, _)| Arc::ptr_eq(s, &l.0)),
+                    |set| set.contains(&(Arc::as_ptr(&l.0) as usize)),
+                )
+            })
+            .collect();
         // With the relay: the order of the queue is held from here until
         // what is taken is on the queue, and the taking is numbered.
         let mut order = relay().then(|| QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()));
@@ -10469,6 +10503,7 @@ impl HostList {
                     crate::port::filled(src, len);
                     if wide_fills() {
                         batch.fills.push((dst, src, len));
+                        batch.fill_bytes = batch.fill_bytes.saturating_add(len);
                         bytes += len as u64;
                         continue;
                     }
@@ -10477,7 +10512,7 @@ impl HostList {
                     (started, len)
                 }
                 Step::Placed(p) => {
-                    let started = std::time::Instant::now();
+                    let mut started = std::time::Instant::now();
                     if crate::heap_marks::on() && crate::descriptor::in_shader_heap(p.dst, p.len) {
                         crate::heap_marks::prep_wrote();
                     }
@@ -10486,6 +10521,9 @@ impl HostList {
                         batch.title_written_at(p.dst, p.len);
                     } else {
                         batch.fill();
+                    }
+                    if copies_fills_fast_on() {
+                        started = std::time::Instant::now();
                     }
                     if let Some(bytes) = p.prepare(free) {
                         batch.placed.push((p.shadow.clone(), p.dst, bytes));
@@ -10850,6 +10888,14 @@ mod wide_refresh_tests {
 /// lists of a world submission sample the same textures, and a texture in
 /// physical-page memory is hashed whole each time it is checked. Checked
 /// once, it is checked again only after a step that writes title memory.
+/// Fast pointer-identity index for large card plans (PR #4394).
+type IdentityIndex = std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>;
+
+fn large_identity_index(declared: usize, looked: usize, keys: impl Iterator<Item = usize>) -> Option<IdentityIndex> {
+    (declared > 32 && looked > 8).then(|| keys.collect())
+}
+
+/// Fills not done yet (destination, source, bytes): [`wide_fills`].
 #[derive(Default)]
 struct Batch {
     refreshes: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
@@ -10868,6 +10914,8 @@ struct Batch {
     placed: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, Vec<u8>)>,
     /// Fills not done yet (destination, source, bytes): [`wide_fills`].
     fills: Vec<(usize, usize, usize)>,
+    /// Total bytes across `fills` (O(1) threshold check for `VICTORY_COPIES_FILLS_FAST=1`).
+    fill_bytes: usize,
     /// One CPU copy waiting for the next step, so adjacent copies in this
     /// and the next list can be made by one `copy_mapped` call (PR #2512).
     copy: Option<(usize, usize, usize)>,
@@ -11148,6 +11196,15 @@ mod written_spans_tests {
 /// that the card alone reads, when the lists run; they are done before the
 /// next step that writes title memory or runs code of ours, and before the
 /// submission goes on from its steps.
+/// Enables byte-balanced parallel `Batch::fill()` (>= 256 KiB or >= 96 fills,
+/// splitting large fills into 128 KiB disjoint chunks), range-filtered `CARDED`
+/// lookup in `shadow::send_copied`, and non-double-counted `Step::Placed`
+/// timing (`VICTORY_COPIES_FILLS_FAST=1`; off by default). PR #4757.
+fn copies_fills_fast_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_COPIES_FILLS_FAST"))
+}
+
 fn wide_fills() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_WIDE_FILLS").is_none_or(|v| v != "0") && wide_refresh())
@@ -11186,6 +11243,7 @@ impl Batch {
         self.due.clear();
         self.placed.clear();
         self.fills.clear();
+        self.fill_bytes = 0;
         self.guard_ranges.clear();
         self.ahead.clear();
         self.front = false;
@@ -11679,7 +11737,69 @@ impl Batch {
             return;
         }
         let started = std::time::Instant::now();
-        if self.fills.len() < FEW {
+        let total_bytes = std::mem::take(&mut self.fill_bytes);
+        if copies_fills_fast_on() && (self.fills.len() >= FEW || total_bytes >= (256 << 10)) {
+            const CHUNK_BYTES: usize = 128 << 10;
+            thread_local! {
+                static FILL_SCRATCH: std::cell::RefCell<(Vec<(usize, usize, usize)>, Vec<(usize, usize)>)> =
+                    const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+            }
+            FILL_SCRATCH.with(|cell| {
+                let mut scratch = cell.borrow_mut();
+                let (ref mut pieces, ref mut tasks) = *scratch;
+                pieces.clear();
+                tasks.clear();
+                let mut task_start = 0usize;
+                let mut task_bytes = 0usize;
+                for &(dst, src, len) in &self.fills {
+                    if len == 0 {
+                        continue;
+                    }
+                    if len > CHUNK_BYTES {
+                        if task_start < pieces.len() {
+                            tasks.push((task_start, pieces.len()));
+                            task_bytes = 0;
+                        }
+                        let mut off = 0usize;
+                        while off < len {
+                            let take = (len - off).min(CHUNK_BYTES);
+                            let idx = pieces.len();
+                            pieces.push((dst + off, src + off, take));
+                            tasks.push((idx, idx + 1));
+                            off += take;
+                        }
+                        task_start = pieces.len();
+                    } else {
+                        if task_start < pieces.len() && task_bytes + len > CHUNK_BYTES {
+                            tasks.push((task_start, pieces.len()));
+                            task_start = pieces.len();
+                            task_bytes = 0;
+                        }
+                        pieces.push((dst, src, len));
+                        task_bytes += len;
+                    }
+                }
+                if task_start < pieces.len() {
+                    tasks.push((task_start, pieces.len()));
+                }
+                let pieces = &*pieces;
+                let tasks = &*tasks;
+                if tasks.len() > 1 {
+                    crate::shadow::wide_each_scoped(tasks.len(), 1, &|lo, hi| {
+                        for &(p_lo, p_hi) in &tasks[lo..hi] {
+                            for &(dst, src, len) in &pieces[p_lo..p_hi] {
+                                copy_mapped(dst as *mut u8, src as *const u8, len, false);
+                            }
+                        }
+                    });
+                } else {
+                    for &(dst, src, len) in pieces {
+                        copy_mapped(dst as *mut u8, src as *const u8, len, false);
+                    }
+                }
+            });
+            self.fills.clear();
+        } else if self.fills.len() < FEW {
             for (dst, src, len) in self.fills.drain(..) {
                 copy_mapped(dst as *mut u8, src as *const u8, len, false);
             }
