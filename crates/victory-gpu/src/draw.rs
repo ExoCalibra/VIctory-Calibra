@@ -1220,6 +1220,13 @@ mod first_upload_window_tests {
         assert_eq!(crate::resource::placed_bytes(&buf), None);
         assert_ne!(buf[0], tex2d[0]);
     }
+
+    #[test]
+    fn full_card_hold_gives_cold_slots_a_bounded_retry_and_sampled_wake() {
+        use crate::descriptor::host::Told;
+        assert!(matches!(super::full_card_hold(500, 120, false), Told::Held { due: 740, wake_on_sample: true }));
+        assert!(matches!(super::full_card_hold(500, 120, true), Told::Held { due: 620, wake_on_sample: false }));
+    }
 }
 
 /// Looks at uploaded textures picked by index that found the memory as it
@@ -1259,6 +1266,18 @@ fn held_and_nothing_goes_up(room: bool, made: bool, reupload: bool, first_room: 
 fn full_card_pass() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_FULL_CARD_PASS").is_none_or(|v| v != "0"))
+}
+
+/// A full card's cold slots get twice the usual retry delay to limit queue
+/// churn while allowing a sampled mark to wake them early. Visible slots and
+/// slots retaining an older view keep the usual delay and do not early-wake
+/// on every pass.
+fn full_card_hold(frame: u64, most: u64, regular_retry: bool) -> crate::descriptor::host::Told {
+    let delay = if regular_retry { most } else { 2 * most };
+    crate::descriptor::host::Told::Held {
+        due: frame.saturating_add(delay),
+        wake_on_sample: !regular_retry,
+    }
 }
 
 /// Whether a texture that has its host copy is still brought up to date
@@ -1406,7 +1425,7 @@ impl Tells<'_> {
                     host.texture_slot_recheck(index, write, due, at, print, looks, uploaded);
                 }
                 Told::Later(frame, most) => host.texture_slot_later(index, write, frame, most),
-                Told::Held(due) => host.texture_slot_held(index, write, due),
+                Told::Held { due, wake_on_sample } => host.texture_slot_held(index, write, due, wake_on_sample),
             });
             return;
         }
@@ -4066,6 +4085,7 @@ impl State {
             let mut placed_len = 1u64;
             let mut is_texture = false;
             let mut first_upload = false;
+            let mut hold_revisit_placed = false;
             // The view the slot holds now, read once for the looks below.
             let (held, held_key) = rest(1, || {
                 heap.handle(index).and_then(|handle| host.prepare_texture_slot(index, handle))
@@ -4123,7 +4143,8 @@ impl State {
                     // hard 80% ceiling that keeps the target/buffer reserves.
                     let reserve = placed_len;
                     let reupload = reupload_when_full();
-                    let first_room = rest(6, || crate::resource::room_for_first_upload(memory, reserve));
+                    let visible = crate::sampled::sampled_lately(index, 120).unwrap_or(true);
+                    let first_room = visible && rest(6, || crate::resource::room_for_first_upload(memory, reserve));
                     // The window is asked only where the room says yes (its
                     // spend is the upload's bytes, and a refused upload
                     // spends none). Both checks use the bytes this upload
@@ -4134,30 +4155,39 @@ impl State {
                     let first_window = first_room && first_upload_reserve(reserve, memory, reserve);
                     first_upload = first_room && first_window;
                     if held_and_nothing_goes_up(room, made, reupload, first_room, first_window) {
-                        refused += 1;
-                        HEAP_TEXTURES_HELD_SKIP.fetch_add(1, Ordering::Relaxed);
-                        outcome(slot_outcome::HELD);
-                        if full_card_pass() {
-                            // Held back for the frames of about four seconds
-                            // (`most`), or until the card has room; the pass
-                            // goes on, within a count that bounds one pass.
-                            tells.tell(index, write, Told::Held(frame + most));
-                            if refused > held_cap() {
+                        let revisit_placed = !made
+                            && matches!(held, Some(View::Placed(false, resource, _)) if resource[0] != 1)
+                            && rest(1, || host.made(index));
+                        if revisit_placed {
+                            // A rewrite can leave the old view on screen until
+                            // the new one uploads. Still reach the away check
+                            // below so streamed-out older views free VRAM even
+                            // on a full card, then hold if still mapped.
+                            hold_revisit_placed = true;
+                        } else {
+                            refused += 1;
+                            HEAP_TEXTURES_HELD_SKIP.fetch_add(1, Ordering::Relaxed);
+                            outcome(slot_outcome::HELD);
+                            if full_card_pass() {
+                                tells.tell(index, write, full_card_hold(frame, most, visible));
+                                if refused > held_cap() {
+                                    break;
+                                }
+                            } else if refused > 256 {
                                 break;
                             }
-                        } else if refused > 256 {
-                            break;
+                            continue;
                         }
-                        continue;
-                    }
-                    let n = HEAP_TEXTURES_FIRST_FULL.fetch_add(1, Ordering::Relaxed) + 1;
-                    if n == 1 || n.is_multiple_of(250) {
-                        tracing::info!(
-                            so_far = n,
-                            slot = index,
-                            bytes = reserve,
-                            "a first host texture was admitted just over the room line (black face fix)"
-                        );
+                    } else {
+                        let n = HEAP_TEXTURES_FIRST_FULL.fetch_add(1, Ordering::Relaxed) + 1;
+                        if n == 1 || n.is_multiple_of(250) {
+                            tracing::info!(
+                                so_far = n,
+                                slot = index,
+                                bytes = reserve,
+                                "a first host texture was admitted just over the room line (black face fix)"
+                            );
+                        }
                     }
                 } else {
                     let n = HEAP_TEXTURES_REUPLOADED_FULL.fetch_add(1, Ordering::Relaxed) + 1;
@@ -4183,6 +4213,20 @@ impl State {
                     // Streamed out: what the slot showed is let go.
                     rest(0, || host.texture_slot_gone(index));
                     tells.tell(index, write, Told::Later(frame, most));
+                    continue;
+                }
+                if hold_revisit_placed {
+                    refused += 1;
+                    HEAP_TEXTURES_HELD_SKIP.fetch_add(1, Ordering::Relaxed);
+                    outcome(slot_outcome::HELD);
+                    if full_card_pass() {
+                        tells.tell(index, write, full_card_hold(frame, most, true));
+                        if refused > held_cap() {
+                            break;
+                        }
+                    } else if refused > 256 {
+                        break;
+                    }
                     continue;
                 }
                 rest(0, || host.texture_slot_here(index));

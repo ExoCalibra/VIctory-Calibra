@@ -2096,6 +2096,17 @@ pub(crate) fn evictable_slots(
     let mut other = std::collections::HashSet::new();
     let mut seen = std::collections::HashSet::new();
     let mut sampled = std::collections::HashSet::new();
+    // Whether this pass trusts the marks, and from which frame a mark keeps
+    // a texture picked by index (`crate::sampled::evict_cutoff`; with
+    // `VICTORY_SAMPLED_EVICT=pressure`, only with the card full, and a minute
+    // back).
+    let trust_cutoff = if crate::sampled::evict_on() {
+        crate::sampled::evict_cutoff(frame, cutoff, || crate::host::host().and_then(|h| h.video_memory()))
+    } else {
+        None
+    };
+    // Marked since `trust_cutoff`: kept although slot eviction would trust the marks.
+    let mut sampled_trust = std::collections::HashSet::new();
     {
         // (The heaps stay while the lock is held: `mirror`.)
         let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
@@ -2110,6 +2121,11 @@ pub(crate) fn evictable_slots(
                 }
                 if crate::sampled::sampled_since(index, cutoff).unwrap_or(true) {
                     sampled.insert(raw);
+                }
+                if let Some(trust) = trust_cutoff
+                    && crate::sampled::sampled_since(index, trust).unwrap_or(true)
+                {
+                    sampled_trust.insert(raw);
                 }
                 if ok || indexed {
                     by_texture.entry(raw).or_default().push(EvictionSlot {
@@ -2135,9 +2151,11 @@ pub(crate) fn evictable_slots(
         .filter(|raw| !sampled.contains(raw) && !seen.contains(raw))
         .filter_map(|raw| raws.get(raw).copied())
         .collect();
-    let trusted = crate::sampled::evict_on();
+    let trusted = trust_cutoff.is_some();
     by_texture.retain(|raw, _| {
-        !seen.contains(raw) && (!blocked.contains(raw) || trusted && !other.contains(raw) && !sampled.contains(raw))
+        !seen.contains(raw)
+            && (!blocked.contains(raw)
+                || trusted && !other.contains(raw) && !sampled.contains(raw) && !sampled_trust.contains(raw))
     });
     (
         by_texture.into_iter().filter_map(|(raw, slots)| Some((*raws.get(&raw)?, slots))).collect(),
@@ -2153,16 +2171,26 @@ pub(crate) fn evictable_slots(
 #[cfg(windows)]
 pub(crate) fn slots_still_evictable(raw: usize, slots: &[EvictionSlot], frame: u64, cutoff: u64) -> bool {
     let indexed = slots.iter().any(|slot| slot.indexed);
-    if indexed && !crate::sampled::evict_on() {
-        return false;
-    }
+    // As in `evictable_slots`, asked again now: with
+    // `VICTORY_SAMPLED_EVICT=pressure` the card may have room again since.
+    let trust_cutoff = if indexed {
+        let Some(trust) = crate::sampled::evict_on()
+            .then(|| crate::sampled::evict_cutoff(frame, cutoff, || crate::host::host().and_then(|h| h.video_memory())))
+            .flatten()
+        else {
+            return false;
+        };
+        trust
+    } else {
+        cutoff
+    };
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     slots.iter().all(|slot| {
         let at = slot.heap;
         if !heaps.iter().any(|&(_, _, h)| h == at) {
             return false;
         }
-        if indexed && crate::sampled::sampled_since(slot.index, cutoff).unwrap_or(true) {
+        if indexed && crate::sampled::sampled_since(slot.index, trust_cutoff).unwrap_or(true) {
             return false;
         }
         // SAFETY: a registered heap, live while the lock is held.

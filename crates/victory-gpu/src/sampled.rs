@@ -39,6 +39,9 @@ struct Marks {
     pending_frame: AtomicU64,
     /// Last frame on which a readback copy was scheduled.
     last_copy_frame: AtomicU64,
+    /// Last frame whose readback has been consumed into `seen` (`0` before the
+    /// first readback completes).
+    last_consumed_frame: AtomicU64,
 }
 
 // SAFETY: the buffers and mapping live as long as the process; `readback_ptr`
@@ -49,9 +52,18 @@ unsafe impl Sync for Marks {}
 
 static MARKS: std::sync::OnceLock<Option<Marks>> = std::sync::OnceLock::new();
 
-/// Readback cadence in frames (~0.5–1.5 s, well inside slot eviction's idle
-/// window of ~300 frames).
+/// Readback cadence in frames when no texture slots are held back
+/// (~0.5–1.5 s, well inside slot eviction's idle window of ~300 frames).
 const SWEEP_EVERY: u64 = 30;
+
+/// Faster readback cadence when texture slots are held back for VRAM room so
+/// newly visible missing textures wake and upload within a few frames instead
+/// of staying black for up to [`SWEEP_EVERY`] frames.
+const HELD_SWEEP_EVERY: u64 = 4;
+
+const fn sweep_cadence(any_held: bool) -> u64 {
+    if any_held { HELD_SWEEP_EVERY } else { SWEEP_EVERY }
+}
 
 /// Last time the 5-second telemetry summary was logged (ms).
 static LAST_LOG_MS: AtomicU64 = AtomicU64::new(0);
@@ -100,6 +112,7 @@ fn marks() -> Option<&'static Marks> {
                 pending_fence: AtomicU64::new(0),
                 pending_frame: AtomicU64::new(0),
                 last_copy_frame: AtomicU64::new(0),
+                last_consumed_frame: AtomicU64::new(0),
             })
         })
         .as_ref()
@@ -127,15 +140,80 @@ fn used_words_for(null: u32) -> usize {
     slots.div_ceil(32).next_multiple_of(4 * PARTS).min(SAMPLED_MARKS as usize)
 }
 
-/// With `VICTORY_SAMPLED_EVICT=1` (and the marks): slot eviction lets go
-/// of textures picked by index that no shader marked within its idle time
-/// (`crate::descriptor::evictable_slots`), and a slot of theirs a shader
-/// reads again is queued as a title write (see [`evicted`]).
-pub(crate) fn evict_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        victory_shader::emit::sampled_marks_on() && std::env::var_os("VICTORY_SAMPLED_EVICT").is_some_and(|v| v == "1")
+/// How slot eviction may use the marks for textures picked by index
+/// (`VICTORY_SAMPLED_EVICT`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EvictMode {
+    /// `0` or unset: never; the marks only count.
+    Off,
+    /// `1`: always, within slot eviction's own idle time.
+    Always,
+    /// `pressure`: only while the card is near or over its budget
+    /// ([`PRESSURE_PERCENT`]), and only for slots no shader marked for
+    /// [`PRESSURE_COLD_FRAMES`] frames.
+    Pressure,
+}
+
+/// The card's use over its budget, in percent, from which
+/// [`EvictMode::Pressure`] trusts the marks.
+pub(crate) const PRESSURE_PERCENT: u64 = 95;
+/// Frames without a single mark after which [`EvictMode::Pressure`] lets a
+/// texture picked by index go (about a minute at 30 frames a second).
+pub(crate) const PRESSURE_COLD_FRAMES: u64 = 1800;
+
+/// [`EvictMode`] as asked (and with the marks on; without them, off).
+pub(crate) fn evict_mode() -> EvictMode {
+    static MODE: std::sync::OnceLock<EvictMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        if !victory_shader::emit::sampled_marks_on() {
+            return EvictMode::Off;
+        }
+        parse_evict_mode(std::env::var("VICTORY_SAMPLED_EVICT").ok().as_deref())
     })
+}
+
+fn parse_evict_mode(value: Option<&str>) -> EvictMode {
+    match value.map(str::trim) {
+        Some("1") => EvictMode::Always,
+        Some(v) if v.eq_ignore_ascii_case("pressure") => EvictMode::Pressure,
+        _ => EvictMode::Off,
+    }
+}
+
+/// With `VICTORY_SAMPLED_EVICT=1` or `pressure` (and the marks): slot
+/// eviction may let go of textures picked by index that no shader marked
+/// (`crate::descriptor::evictable_slots`, see [`evict_cutoff`]), and a slot
+/// of theirs a shader reads again is queued as a title write (see
+/// [`evicted`]).
+pub(crate) fn evict_on() -> bool {
+    evict_mode() != EvictMode::Off
+}
+
+/// The frame from which a mark keeps a texture picked by index, for a pass
+/// of slot eviction at `frame` with its own `cutoff`; `None`: the marks are
+/// not trusted for this pass. [`EvictMode::Always`]: the pass's cutoff.
+/// [`EvictMode::Pressure`]: only with the card's use at [`PRESSURE_PERCENT`]
+/// of its budget or more (`memory` gives budget, use, ..; asked only in
+/// that mode), and then [`PRESSURE_COLD_FRAMES`] back, or the pass's cutoff
+/// if that is older. Before a full history window has elapsed, pressure
+/// mode leaves indexed textures alone.
+pub(crate) fn evict_cutoff(frame: u64, cutoff: u64, memory: impl FnOnce() -> Option<[u64; 4]>) -> Option<u64> {
+    let mode = evict_mode();
+    let memory = if mode == EvictMode::Pressure { memory() } else { None };
+    cutoff_for(mode, frame, cutoff, memory)
+}
+
+fn cutoff_for(mode: EvictMode, frame: u64, cutoff: u64, memory: Option<[u64; 4]>) -> Option<u64> {
+    match mode {
+        EvictMode::Off => None,
+        EvictMode::Always => Some(cutoff),
+        EvictMode::Pressure => {
+            let cold_cutoff = frame.checked_sub(PRESSURE_COLD_FRAMES)?;
+            let [budget, used, ..] = memory?;
+            let full = budget != 0 && u128::from(used) * 100 >= u128::from(budget) * u128::from(PRESSURE_PERCENT);
+            full.then_some(cutoff.min(cold_cutoff))
+        }
+    }
 }
 
 /// Slots picked by index that slot eviction put back to null, by index,
@@ -214,8 +292,9 @@ pub(crate) fn on_present(host: &crate::host::Host, list: &ID3D12GraphicsCommandL
         let copy_frame = m.pending_frame.load(Relaxed);
         consume_readback(m, copy_frame);
     }
+    let cadence = sweep_cadence(crate::descriptor::host::any_held_textures());
     let last = m.last_copy_frame.load(Relaxed);
-    if frame < last.saturating_add(SWEEP_EVERY) {
+    if frame < last.saturating_add(cadence) {
         return false;
     }
     m.last_copy_frame.store(frame, Relaxed);
@@ -273,6 +352,7 @@ fn consume_readback(m: &Marks, frame: u64) {
             bits &= bits - 1;
         }
     }
+    let prev = m.last_consumed_frame.swap(frame.max(1), std::sync::atomic::Ordering::Release);
     if !again.is_empty() {
         let back: Vec<(u32, Vec<usize>)> = {
             let mut e = EVICTED.lock().unwrap_or_else(|e| e.into_inner());
@@ -298,15 +378,17 @@ fn consume_readback(m: &Marks, frame: u64) {
         let [blocked, cold, bytes] = COLD.each_ref().map(|c| c.load(Relaxed));
         let [noted, queued] = AGAIN.each_ref().map(|c| c.load(Relaxed));
         let waiting = EVICTED.lock().unwrap_or_else(|e| e.into_inner()).len();
+        let span = if prev == 0 { SWEEP_EVERY } else { frame.saturating_sub(prev).max(1) };
         tracing::info!(
-            "texture slots shaders sampled (VICTORY_SAMPLED_MARKS=1, VRAM): {marked} marked over the last {SWEEP_EVERY} frames; \
+            "texture slots shaders sampled (VICTORY_SAMPLED_MARKS=1, VRAM): {marked} marked over the last {span} frames; \
              slot eviction's last pass: of {blocked} textures shown by a slot shaders pick by index, \
              {cold} were marked by no shader within its idle time ({} MB){}",
             bytes >> 20,
             if evict_on() {
                 format!(
-                    "; let go with them (VICTORY_SAMPLED_EVICT=1), since the start: {noted} slots picked by index put back to null, \
-                     {queued} of them queued again as a shader read them, {waiting} null now"
+                    "; let go with them (VICTORY_SAMPLED_EVICT={}), since the start: {noted} slots picked by index put back to null, \
+                     {queued} of them queued again as a shader read them, {waiting} null now",
+                    if evict_mode() == EvictMode::Pressure { "pressure" } else { "1" }
                 )
             } else {
                 String::new()
@@ -322,6 +404,26 @@ pub(crate) fn sampled_since(index: u32, cutoff: u64) -> Option<bool> {
     Some(seen_since(m.seen.get(index as usize)?.load(Relaxed), cutoff))
 }
 
+/// Whether a shader marked slot `index` within the last `frames` consumed
+/// frames; `None` when sampled marks are off or still warming up.
+pub(crate) fn sampled_lately(index: u32, frames: u64) -> Option<bool> {
+    let m = MARKS.get()?.as_ref()?;
+    // Only frames whose readback has been consumed into `m.seen` count; reading
+    // `last_copy_frame` returned `Some(false)` while a readback was in flight
+    // (including before the first readback ever completed).
+    let last = m.last_consumed_frame.load(std::sync::atomic::Ordering::Acquire);
+    let seen = m.seen.get(index as usize)?.load(Relaxed);
+    sampled_lately_at(seen, last, frames)
+}
+
+fn sampled_lately_at(seen: u32, last_consumed: u64, frames: u64) -> Option<bool> {
+    if last_consumed == 0 {
+        return None;
+    }
+    let cutoff = last_consumed.saturating_sub(frames);
+    Some(seen_since(seen, cutoff))
+}
+
 /// Whether a `seen` stamp is of frame `cutoff` or later (both by their low
 /// 32 bits; 0: never marked).
 fn seen_since(stamp: u32, cutoff: u64) -> bool {
@@ -330,6 +432,46 @@ fn seen_since(stamp: u32, cutoff: u64) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// `VICTORY_SAMPLED_EVICT`'s values: `1`, `pressure` (any case), and
+    /// anything else off.
+    #[test]
+    fn the_evict_switch_reads_its_modes() {
+        use super::{EvictMode, parse_evict_mode};
+        assert_eq!(parse_evict_mode(None), EvictMode::Off);
+        assert_eq!(parse_evict_mode(Some("0")), EvictMode::Off);
+        assert_eq!(parse_evict_mode(Some("yes")), EvictMode::Off);
+        assert_eq!(parse_evict_mode(Some("1")), EvictMode::Always);
+        assert_eq!(parse_evict_mode(Some(" pressure ")), EvictMode::Pressure);
+        assert_eq!(parse_evict_mode(Some("Pressure")), EvictMode::Pressure);
+    }
+
+    /// `pressure` trusts the marks only with the card at 95 % of its budget,
+    /// and then a minute back, never later than the pass's own cutoff;
+    /// `1` takes the pass's cutoff; off never trusts them.
+    #[test]
+    fn pressure_trusts_the_marks_only_with_the_card_full_and_a_minute_back() {
+        use super::{EvictMode, PRESSURE_COLD_FRAMES, cutoff_for};
+        const GB: u64 = 1 << 30;
+        let budget = 10 * GB;
+        let room = Some([budget, 9 * GB, 0, 0]);
+        let full = Some([budget, budget * 95 / 100, 0, 0]);
+        let over = Some([budget, 12 * GB, 0, 0]);
+        let (frame, cutoff) = (10_000, 9_700);
+        assert_eq!(cutoff_for(EvictMode::Off, frame, cutoff, over), None);
+        assert_eq!(cutoff_for(EvictMode::Always, frame, cutoff, room), Some(cutoff));
+        assert_eq!(cutoff_for(EvictMode::Pressure, frame, cutoff, room), None);
+        assert_eq!(cutoff_for(EvictMode::Pressure, frame, cutoff, None), None);
+        assert_eq!(cutoff_for(EvictMode::Pressure, frame, cutoff, Some([0, GB, 0, 0])), None);
+        assert_eq!(cutoff_for(EvictMode::Pressure, frame, cutoff, full), Some(frame - PRESSURE_COLD_FRAMES));
+        assert_eq!(cutoff_for(EvictMode::Pressure, frame, cutoff, over), Some(frame - PRESSURE_COLD_FRAMES));
+        // A pass whose own idle time is longer keeps its own, older cutoff.
+        assert_eq!(cutoff_for(EvictMode::Pressure, frame, 5_000, over), Some(5_000));
+        // Give slots a full history window before trusting a missing mark.
+        assert_eq!(cutoff_for(EvictMode::Pressure, PRESSURE_COLD_FRAMES - 1, 50, over), None);
+        assert_eq!(cutoff_for(EvictMode::Pressure, PRESSURE_COLD_FRAMES, 50, over), Some(0));
+        assert_eq!(cutoff_for(EvictMode::Pressure, PRESSURE_COLD_FRAMES + 1, 50, over), Some(1));
+    }
+
     #[test]
     fn the_used_words_cover_the_heap_in_whole_parts() {
         use super::{PARTS, SAMPLED_MARKS, used_words_for};
@@ -351,5 +493,26 @@ mod tests {
         // Across the wrap of the low 32 bits.
         assert!(seen_since(3, u64::from(u32::MAX) - 2));
         assert!(!seen_since(u32::MAX - 3, (1u64 << 32) + 2));
+    }
+
+    #[test]
+    fn sampled_lately_waits_for_first_consumed_readback() {
+        use super::sampled_lately_at;
+        assert_eq!(sampled_lately_at(0, 0, 120), None);
+        assert_eq!(sampled_lately_at(0, 30, 120), Some(false));
+        assert_eq!(sampled_lately_at(100, 100, 30), Some(true));
+        // While a copy at frame 130 is in flight, `last_consumed` stays 100 so
+        // slots from sweep 100 stay marked instead of flickering false.
+        assert_eq!(sampled_lately_at(100, 100, 24), Some(true));
+        assert_eq!(sampled_lately_at(100, 130, 30), Some(true));
+        assert_eq!(sampled_lately_at(100, 131, 30), Some(false));
+    }
+
+    #[test]
+    fn sweep_cadence_accelerates_while_slots_are_held() {
+        use super::{HELD_SWEEP_EVERY, SWEEP_EVERY, sweep_cadence};
+        assert_eq!(sweep_cadence(false), SWEEP_EVERY);
+        assert_eq!(sweep_cadence(true), HELD_SWEEP_EVERY);
+        assert!(sweep_cadence(true) < sweep_cadence(false));
     }
 }

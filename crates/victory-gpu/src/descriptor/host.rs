@@ -1172,6 +1172,11 @@ const FLAG_CHECKED: u8 = 1 << 0;
 /// Entry flag: the slot was uploaded in part and has a mapped-bytes count
 /// (`>= 1`) in [`TextureQueue::mapped`].
 const FLAG_MAPPED: u8 = 1 << 1;
+/// Entry flag: the slot is held back for lack of room on the card and is
+/// present in [`TextureQueue::held`] with its current write.
+const FLAG_HELD: u8 = 1 << 3;
+/// A held slot that can be retried ahead of its deadline if sampled.
+const FLAG_WAKE_ON_SAMPLE: u8 = 1 << 4;
 /// Sentinel index in [`Due::again`] meaning the slot has no [`Checked`] entry.
 const NO_CHECKED: u32 = u32::MAX;
 
@@ -1192,11 +1197,28 @@ struct Entry {
     /// Looks in a row that found nothing to upload (its memory not mapped,
     /// or no more of it than at the last upload).
     looks: u8,
-    /// Bitmask of [`FLAG_CHECKED`] and [`FLAG_MAPPED`].
+    /// Bitmask of the slot's queue flags.
     flags: u8,
 }
 
+impl Entry {
+    #[inline]
+    fn wake_on_sample(&self) -> bool {
+        self.flags & FLAG_WAKE_ON_SAMPLE != 0
+    }
+}
+
 const _: () = assert!(std::mem::size_of::<Entry>() == 32);
+
+/// Number of descriptor heaps that currently hold texture slots back for lack
+/// of card room, tracked lock-free so sampled-mark readback can accelerate while
+/// visible textures are waiting to wake.
+static HELD_HEAPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Whether any descriptor heap currently holds texture slots back for lack of card room.
+pub(crate) fn any_held_textures() -> bool {
+    HELD_HEAPS.load(std::sync::atomic::Ordering::Acquire) > 0
+}
 
 /// Which title slots the queue of textures picked by index holds, readable
 /// without its lock: for each slot the write number of its entry (0: none),
@@ -1257,12 +1279,35 @@ impl QueueMarks {
 
     /// Under the queue's lock: records whether any slots are held back.
     fn set_held(&self, held: bool) {
-        self.has_held.store(held, std::sync::atomic::Ordering::Release);
+        toggle_held_counter(&self.has_held, &HELD_HEAPS, held);
     }
 
     /// Whether any slots are currently held back for lack of card room.
     fn has_held(&self) -> bool {
         self.has_held.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+fn toggle_held_counter(
+    flag: &std::sync::atomic::AtomicBool,
+    counter: &std::sync::atomic::AtomicUsize,
+    held: bool,
+) {
+    let prev = flag.swap(held, std::sync::atomic::Ordering::AcqRel);
+    if prev != held {
+        if held {
+            counter.fetch_add(1, std::sync::atomic::Ordering::Release);
+        } else {
+            counter.fetch_sub(1, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+impl Drop for QueueMarks {
+    fn drop(&mut self) {
+        if *self.has_held.get_mut() {
+            HELD_HEAPS.fetch_sub(1, std::sync::atomic::Ordering::Release);
+        }
     }
 }
 
@@ -1380,6 +1425,13 @@ impl TextureQueue {
         Some(&self.entries[pos as usize])
     }
 
+    /// Removes `index` from `self.held` and updates `marks.has_held`.
+    fn clear_held(&mut self, index: u32) {
+        if self.held.remove(&index).is_some() && self.held.is_empty() {
+            self.marks.set_held(false);
+        }
+    }
+
     /// Slot `index` holds fresh `entry` (`flags == 0`) now.
     fn put(&mut self, index: u32, entry: Entry) {
         debug_assert_eq!(entry.index, index);
@@ -1394,6 +1446,9 @@ impl TextureQueue {
             }
             if old_flags & FLAG_MAPPED != 0 {
                 self.mapped.remove(&index);
+            }
+            if old_flags & FLAG_HELD != 0 {
+                self.clear_held(index);
             }
         } else {
             let pos = self.entries.len() as u32;
@@ -1417,6 +1472,9 @@ impl TextureQueue {
         }
         if removed.flags & FLAG_MAPPED != 0 {
             self.mapped.remove(&index);
+        }
+        if removed.flags & FLAG_HELD != 0 {
+            self.clear_held(index);
         }
         self.marks.set(index, 0);
         true
@@ -1469,6 +1527,17 @@ impl TextureQueue {
     /// title's recording threads, whose every descriptor copy notes its slot
     /// here, waited that long behind it (run timeline, 2026-11-26).
     fn collect_due_and_census(&self, frame: u64, due: &mut Due) -> [u64; 6] {
+        self.collect_due_and_census_with(frame, due, |index| {
+            crate::sampled::sampled_lately(index, 30) == Some(true)
+        })
+    }
+
+    fn collect_due_and_census_with(
+        &self,
+        frame: u64,
+        due: &mut Due,
+        mut sampled_wake: impl FnMut(u32) -> bool,
+    ) -> [u64; 6] {
         let mut c = [self.entries.len() as u64, 0, 0, 0, 0, 0];
         for e in &self.entries {
             let mapped = e.flags & FLAG_MAPPED != 0;
@@ -1480,7 +1549,7 @@ impl TextureQueue {
             } else if e.looks > 0 {
                 c[2] += 1;
             }
-            if e.due <= frame {
+            if e.due <= frame || (e.wake_on_sample() && sampled_wake(e.index)) {
                 c[1] += 1;
                 if !again {
                     c[4] = c[4].max(frame.saturating_sub(e.written));
@@ -1565,8 +1634,8 @@ pub(crate) enum Told {
     Recheck(u64, (u64, u64), u64, u8, u64),
     /// Nothing to upload now ([`HostHeap::texture_slot_later`]): frame, most.
     Later(u64, u64),
-    /// No room on the card ([`HostHeap::texture_slot_held`]): until frame.
-    Held(u64),
+    /// No room on the card ([`HostHeap::texture_slot_held`]): a deadline and an optional early wake.
+    Held { due: u64, wake_on_sample: bool },
 }
 
 /// The slots due, taken from the queue ([`TextureQueue::collect_due_and_census`]):
@@ -1614,13 +1683,58 @@ impl Due {
     }
 
     fn ordered_with_mode(self, max: usize, fast_queue: bool) -> (Vec<(u32, u64)>, Vec<Option<Checked>>) {
+        self.ordered_with(max, fast_queue, |index| {
+            crate::sampled::sampled_lately(index, 60) == Some(true)
+        })
+    }
+
+    fn ordered_with(
+        self,
+        max: usize,
+        fast_queue: bool,
+        mut hot_slot: impl FnMut(u32) -> bool,
+    ) -> (Vec<(u32, u64)>, Vec<Option<Checked>>) {
         if max == 0 {
             return (Vec::new(), Vec::new());
         }
         let Due { mut again, mut fresh, checked } = self;
-        // With `VICTORY_TEXTURE_FAST_QUEUE=1`, defer speculative rechecks of
-        // already-uploaded textures (`checked_pos != NO_CHECKED`) behind both
-        // un-uploaded retries (`again`) and never-uploaded `fresh` slots.
+        let cap = (again.len() + fresh.len()).min(max);
+        let mut order: Vec<(u32, u64)> = Vec::with_capacity(cap);
+        let mut known: Vec<Option<Checked>> = Vec::with_capacity(cap);
+
+        // Missing or un-uploaded textures that shaders sampled recently go
+        // first so speculative fingerprint rechecks (`FLAG_CHECKED`) never
+        // starve visible scene textures out of a time-bounded pass.
+        let mut hot = Vec::new();
+        fresh.retain(|&(index, write)| {
+            if hot_slot(index) {
+                hot.push((index, write));
+                false
+            } else {
+                true
+            }
+        });
+        again.retain(|&(index, write, checked_pos)| {
+            if checked_pos == NO_CHECKED && hot_slot(index) {
+                hot.push((index, write));
+                false
+            } else {
+                true
+            }
+        });
+        if !hot.is_empty() {
+            if hot.len() > max {
+                hot.select_nth_unstable_by_key(max, |e| std::cmp::Reverse(e.1));
+                hot.truncate(max);
+            }
+            hot.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
+            order.extend(hot);
+            known.resize(order.len(), None);
+        }
+
+        // With `VICTORY_TEXTURE_FAST_QUEUE=1` (when VRAM has room), defer
+        // speculative rechecks of already-uploaded textures (`checked_pos != NO_CHECKED`)
+        // behind un-uploaded retries (`again`) and never-uploaded `fresh` slots.
         let mut rechecks: Vec<(u32, u64, u32)> = Vec::new();
         if fast_queue {
             again.retain(|&entry| {
@@ -1632,18 +1746,18 @@ impl Due {
                 }
             });
         }
-        // By the number of the write, counted over the run.
-        if again.len() > max {
-            again.select_nth_unstable_by_key(max, |e| std::cmp::Reverse(e.1));
-            again.truncate(max);
-        }
-        again.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
-        let cap = (again.len() + fresh.len() + rechecks.len()).min(max);
-        let mut order: Vec<(u32, u64)> = Vec::with_capacity(cap);
-        let mut known: Vec<Option<Checked>> = Vec::with_capacity(cap);
-        for &(index, write, checked_pos) in &again {
-            order.push((index, write));
-            known.push((checked_pos != NO_CHECKED).then(|| checked[checked_pos as usize]));
+        let need = max - order.len();
+        if need > 0 && !again.is_empty() {
+            // By the number of the write, counted over the run.
+            if again.len() > need {
+                again.select_nth_unstable_by_key(need, |e| std::cmp::Reverse(e.1));
+                again.truncate(need);
+            }
+            again.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
+            for &(index, write, checked_pos) in &again {
+                order.push((index, write));
+                known.push((checked_pos != NO_CHECKED).then(|| checked[checked_pos as usize]));
+            }
         }
         let need = max - order.len();
         if need > 0 && !fresh.is_empty() {
@@ -1728,31 +1842,42 @@ impl TextureQueue {
     /// Nothing to upload at slot `index` now: looked at again after 1, 2,
     /// 4, ... frames, at most `most`.
     fn later(&mut self, index: u32, write: u64, frame: u64, most: u64) {
+        let mut clear_held = false;
         if let Some(pos) = self.same_pos(index, write) {
             let e = &mut self.entries[pos];
             if e.flags & FLAG_CHECKED != 0 {
                 e.flags &= !FLAG_CHECKED;
                 self.checked.remove(&index);
             }
+            if e.flags & FLAG_HELD != 0 {
+                e.flags &= !(FLAG_HELD | FLAG_WAKE_ON_SAMPLE);
+                clear_held = true;
+            }
             e.due = frame + (1u64 << e.looks.min(16)).min(most.max(1));
             e.looks = e.looks.saturating_add(1);
         }
+        if clear_held {
+            self.clear_held(index);
+        }
     }
 
-    /// The card has no room for the host copy slot `index` needs: it is
-    /// not handed out again before frame `due`, or before the card has
-    /// room again ([`TextureQueue::room`]). Nothing else of it changes: it
-    /// is not a slot "waiting for its memory", and when it is due it has
-    /// its old place among the slots never looked at. (It stayed due, so
-    /// every pass on a full card looked at the same few hundred slots
-    /// again and stopped there, and the slots behind them were never
-    /// reached: the ones whose host copy exists and only wants bringing up
-    /// to date, and the ones whose memory went, which is what lets host
-    /// copies go and makes room.)
-    fn hold(&mut self, index: u32, write: u64, due: u64) {
+    /// The card has no room for the host copy slot `index` needs: it waits
+    /// until frame `due`, room returns ([`TextureQueue::room`]), or a shader
+    /// samples it if `wake_on_sample` is set.
+    ///
+    /// If a cold slot wakes early and is refused as visible, give it the
+    /// ordinary cooldown and disarm early wake so it is not handed out on
+    /// every pass.
+    fn hold(&mut self, index: u32, write: u64, due: u64, wake_on_sample: bool) {
         if let Some(pos) = self.same_pos(index, write) {
             let e = &mut self.entries[pos];
-            e.due = e.due.max(due);
+            e.due = if e.wake_on_sample() && !wake_on_sample { due } else { e.due.max(due) };
+            e.flags |= FLAG_HELD;
+            if wake_on_sample {
+                e.flags |= FLAG_WAKE_ON_SAMPLE;
+            } else {
+                e.flags &= !FLAG_WAKE_ON_SAMPLE;
+            }
             self.held.insert(index, write);
             self.marks.set_held(true);
         }
@@ -1770,6 +1895,7 @@ impl TextureQueue {
         for (index, write) in held {
             if let Some(e) = self.same(index, write) {
                 e.due = e.due.min(frame);
+                e.flags &= !(FLAG_HELD | FLAG_WAKE_ON_SAMPLE);
                 back += 1;
             }
         }
@@ -1779,6 +1905,7 @@ impl TextureQueue {
     /// Slot `index` was uploaded with `mapped` bytes of its memory there,
     /// not all of it: looked at again from frame `due`.
     fn partly(&mut self, index: u32, write: u64, due: u64, mapped: u64) {
+        let mut clear_held = false;
         if let Some(pos) = self.same_pos(index, write) {
             let e = &mut self.entries[pos];
             // A whole-upload fingerprint cannot describe a partial upload.
@@ -1786,10 +1913,17 @@ impl TextureQueue {
                 e.flags &= !FLAG_CHECKED;
                 self.checked.remove(&index);
             }
+            if e.flags & FLAG_HELD != 0 {
+                e.flags &= !(FLAG_HELD | FLAG_WAKE_ON_SAMPLE);
+                clear_held = true;
+            }
             e.due = due;
             e.looks = 0;
             e.flags |= FLAG_MAPPED;
             self.mapped.insert(index, mapped.max(1));
+        }
+        if clear_held {
+            self.clear_held(index);
         }
     }
 
@@ -1799,6 +1933,7 @@ impl TextureQueue {
     /// `looks`-th such look; `uploaded` is the upload's frame).
     #[allow(clippy::too_many_arguments)]
     fn recheck(&mut self, index: u32, write: u64, due: u64, at: (u64, u64), print: u64, looks: u8, uploaded: u64) {
+        let mut clear_held = false;
         if let Some(pos) = self.same_pos(index, write) {
             let e = &mut self.entries[pos];
             e.due = due;
@@ -1807,6 +1942,10 @@ impl TextureQueue {
                 e.flags &= !FLAG_MAPPED;
                 self.mapped.remove(&index);
             }
+            if e.flags & FLAG_HELD != 0 {
+                e.flags &= !(FLAG_HELD | FLAG_WAKE_ON_SAMPLE);
+                clear_held = true;
+            }
             if print != 0 {
                 e.flags |= FLAG_CHECKED;
                 self.checked.insert(index, (at.0, at.1, print, looks, uploaded));
@@ -1814,6 +1953,9 @@ impl TextureQueue {
                 e.flags &= !FLAG_CHECKED;
                 self.checked.remove(&index);
             }
+        }
+        if clear_held {
+            self.clear_held(index);
         }
     }
 
@@ -3143,7 +3285,7 @@ impl HostHeap {
                     textures.recheck(index, write, due, at, print, looks, uploaded);
                 }
                 Told::Later(at, most) => textures.later(index, write, at, most),
-                Told::Held(due) => textures.hold(index, write, due),
+                Told::Held { due, wake_on_sample } => textures.hold(index, write, due, wake_on_sample),
             }
         }
     }
@@ -3214,8 +3356,8 @@ impl HostHeap {
     }
 
     /// See [`TextureQueue::hold`].
-    pub(crate) fn texture_slot_held(&self, index: u32, write: u64, due: u64) {
-        self.queue(super::queue_site::TELL).hold(index, write, due);
+    pub(crate) fn texture_slot_held(&self, index: u32, write: u64, due: u64, wake_on_sample: bool) {
+        self.queue(super::queue_site::TELL).hold(index, write, due, wake_on_sample);
     }
 
     /// See [`TextureQueue::room`].
@@ -5346,8 +5488,9 @@ impl HostHeap {
         }
     }
 
-    /// Whether slot `index` is backed by a made host descriptor (tests).
-    #[cfg(test)]
+    /// Whether slot `index` has a made descriptor, possibly from an older
+    /// title record. This is also the fast check before looking for a
+    /// descriptor that `texture_slot_gone` can release.
     pub(crate) fn made(&self, index: u32) -> bool {
         self.made.get(index).is_some_and(|key| key != 0)
     }
@@ -7819,7 +7962,7 @@ mod tests {
         assert_eq!(due.len(), 4);
         // The card is full: slots 20 and 21 are held back until frame 101.
         for &(index, write) in due.iter().filter(|d| d.0 < 22) {
-            q.hold(index, write, 101);
+            q.hold(index, write, 101, false);
         }
         let now: Vec<u32> = q.due(2, 100).into_iter().map(|d| d.0).collect();
         assert!(!now.contains(&20) && !now.contains(&21));
@@ -8288,7 +8431,7 @@ mod tests {
             (1, Told::Done(Some((12, 4096)))),
             (2, Told::Recheck(14, (0x1000, 64), 7, 0, 10)),
             (3, Told::Later(10, 4)),
-            (4, Told::Held(30)),
+            (4, Told::Held { due: 30, wake_on_sample: true }),
             // A write the queue does not hold any more: dropped.
             (5, Told::Done(None)),
         ];
@@ -8299,7 +8442,7 @@ mod tests {
         b.texture_slot_done(1, w(1), Some((12, 4096)));
         b.texture_slot_recheck(2, w(2), 14, (0x1000, 64), 7, 0, 10);
         b.texture_slot_later(3, w(3), 10, 4);
-        b.texture_slot_held(4, w(4), 30);
+        b.texture_slot_held(4, w(4), 30, true);
         b.texture_slot_done(5, 0, None);
         for at in [10, 11, 12, 14, 30, u64::MAX] {
             assert_eq!(due(&a, at), due(&b, at), "due at {at}");
@@ -8342,7 +8485,7 @@ mod tests {
         q.later(2, w2, 4, 4);
         q.partly(2, w2, 6, 4096);
         q.recheck(2, w2, 8, (0x1000, 4096), 7, 0, 6);
-        q.hold(2, w2, 9);
+        q.hold(2, w2, 9, false);
         assert_eq!(marks.get(2), Some(w2));
         q.remove(2);
         assert_eq!(marks.get(2), Some(0));
@@ -8370,6 +8513,7 @@ mod tests {
             assert_eq!(q.marks.has_held(), !q.held.is_empty());
             let mut checked_count = 0usize;
             let mut mapped_count = 0usize;
+            let mut held_count = 0usize;
             for (pos, e) in q.entries.iter().enumerate() {
                 assert_eq!(q.by_slot.get(&e.index), Some(&(pos as u32)));
                 assert_eq!(q.marks.get(e.index), Some(e.write));
@@ -8387,9 +8531,16 @@ mod tests {
                 } else {
                     assert!(!q.mapped.contains_key(&e.index));
                 }
+                if e.flags & FLAG_HELD != 0 {
+                    held_count += 1;
+                    assert_eq!(q.held.get(&e.index), Some(&e.write), "FLAG_HELD must match held map");
+                } else {
+                    assert!(!q.held.contains_key(&e.index));
+                }
             }
             assert_eq!(q.checked.len(), checked_count);
             assert_eq!(q.mapped.len(), mapped_count);
+            assert_eq!(q.held.len(), held_count);
             for at in [0, 5, 10, 25, u64::MAX] {
                 assert_eq!(q.due_and_census(at).1, q.census(at));
             }
@@ -8448,7 +8599,7 @@ mod tests {
 
         // `hold` / `room` toggle `marks.has_held()`.
         let w30 = q.entry(30).unwrap().write;
-        q.hold(30, w30, 100);
+        q.hold(30, w30, 100, false);
         assert!(marks.has_held());
         check_invariants(&q);
         assert_eq!(q.room(10), 1);
@@ -9939,5 +10090,111 @@ mod fast_queue_tests {
         let (order, known) = due.ordered_with_mode(3, false);
         assert_eq!(order[..2], [(10, 500), (11, 400)]);
         assert_eq!(known[..2], [Some(checked_a), Some(checked_b)]);
+    }
+
+    #[test]
+    fn hot_missing_textures_precede_checked_rechecks() {
+        use super::{QueueMarks, TextureQueue, Due};
+        let mut q = TextureQueue::with_marks(std::sync::Arc::new(QueueMarks::new(32)));
+        // Slot 10: already uploaded whole and waiting for speculative recheck.
+        q.written(10, 1, 1, false);
+        let w10 = q.entry(10).unwrap().write;
+        q.recheck(10, w10, 10, (0x1000, 4096), 0xdead_beef, 1, 1);
+        // Slot 11: previously unmapped retry (`NO_CHECKED`), sampled on screen.
+        q.written(11, 2, 2, false);
+        let w11 = q.entry(11).unwrap().write;
+        q.later(11, w11, 9, 10);
+        // Slot 12: brand-new fresh texture, sampled on screen.
+        q.written(12, 3, 10, false);
+        // Slot 13: brand-new cold texture, not sampled.
+        q.written(13, 4, 10, false);
+
+        let mut due = Due::default();
+        let _ = q.collect_due_and_census_with(10, &mut due, |_| false);
+        let (order, known) = due.ordered_with(3, false, |slot| slot == 11 || slot == 12);
+        let slots: Vec<u32> = order.iter().map(|&(s, _)| s).collect();
+        // Hot missing/un-uploaded (12 newest, then 11) come before checked recheck (10).
+        assert_eq!(slots, vec![12, 11, 10]);
+        assert_eq!(known[0], None);
+        assert_eq!(known[1], None);
+        assert_eq!(known[2], Some((0x1000, 4096, 0xdead_beef, 1, 1)));
+    }
+
+    #[test]
+    fn held_heaps_counter_tracks_queue_marks_lifecycle() {
+        use super::{QueueMarks, TextureQueue, any_held_textures, toggle_held_counter};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Acquire};
+        let flag = AtomicBool::new(false);
+        let counter = AtomicUsize::new(0);
+        toggle_held_counter(&flag, &counter, true);
+        assert_eq!(counter.load(Acquire), 1);
+        toggle_held_counter(&flag, &counter, true);
+        assert_eq!(counter.load(Acquire), 1);
+        toggle_held_counter(&flag, &counter, false);
+        assert_eq!(counter.load(Acquire), 0);
+        toggle_held_counter(&flag, &counter, false);
+        assert_eq!(counter.load(Acquire), 0);
+
+        let marks = std::sync::Arc::new(QueueMarks::new(8));
+        let mut q = TextureQueue::with_marks(marks);
+        q.written(1, 1, 1, false);
+        let w1 = q.entry(1).unwrap().write;
+        q.hold(1, w1, 50, false);
+        assert!(any_held_textures());
+        assert_eq!(q.room(10), 1);
+    }
+
+    #[test]
+    fn cold_holds_retry_without_a_sample_and_early_wake_respects_cooldown() {
+        use super::{Due, QueueMarks, TextureQueue};
+        let marks = std::sync::Arc::new(QueueMarks::new(64));
+        let mut q = TextureQueue::with_marks(marks.clone());
+        q.written(10, 1, 0, false);
+        q.written(20, 1, 0, false);
+        let w10 = q.entry(10).unwrap().write;
+        let w20 = q.entry(20).unwrap().write;
+        q.hold(10, w10, 600, true);
+        q.hold(20, w20, 550, true);
+        assert!(marks.has_held());
+
+        let due_with = |q: &TextureQueue, frame: u64, sampled_slot: Option<u32>| -> Vec<u32> {
+            let mut due = Due::default();
+            let _ = q.collect_due_and_census_with(frame, &mut due, |i| sampled_slot == Some(i));
+            due.order(100).into_iter().map(|(i, _)| i).collect()
+        };
+
+        assert!(due_with(&q, 500, None).is_empty());
+        assert_eq!(due_with(&q, 500, Some(10)), vec![10], "sample wakes slot 10 early");
+        // Still no room: slot 10 was refused as visible and loses early wake.
+        q.hold(10, w10, 560, false);
+        assert_eq!(q.entry(10).unwrap().due, 560);
+        assert!(!q.entry(10).unwrap().wake_on_sample());
+        assert!(due_with(&q, 500, Some(10)).is_empty(), "no same-frame spin");
+
+        // Slot 20 becomes due with neither a sampled mark nor room.
+        assert!(due_with(&q, 549, None).is_empty());
+        assert_eq!(due_with(&q, 550, None), vec![20]);
+        assert_eq!(due_with(&q, 550, Some(20)), vec![20], "no duplicate at deadline");
+        q.hold(20, w20, 650, true);
+        assert!(due_with(&q, 559, Some(10)).is_empty());
+        assert_eq!(due_with(&q, 560, Some(10)), vec![10]);
+        assert_eq!(due_with(&q, 650, None).len(), 2);
+
+        // A rewrite at the same deadline clears the old early wake.
+        q.written(20, 561, 650, false);
+        assert!(!q.entry(20).unwrap().wake_on_sample());
+        assert!(!q.held.contains_key(&20));
+        assert!(marks.has_held());
+
+        q.hold(10, w10, 700, true);
+        assert_eq!(q.room(562), 1);
+        assert_eq!(q.entry(10).unwrap().due, 562);
+        assert!(!q.entry(10).unwrap().wake_on_sample());
+        assert!(!marks.has_held());
+
+        q.hold(10, w10, 750, true);
+        assert!(q.take_out(10));
+        assert!(q.held.is_empty());
+        assert!(!marks.has_held());
     }
 }

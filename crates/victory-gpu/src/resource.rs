@@ -2338,7 +2338,7 @@ pub(crate) fn room_for_first_upload(memory: Option<[u64; 4]>, reserve: u64) -> b
     if let Some(cap) = dynamic_texture_cap(memory) {
         let total = HOST_TEXTURES[1].load(std::sync::atomic::Ordering::Relaxed);
         if total.saturating_add(reserve) > cap {
-            FIRST_UPLOAD_REASONS[FirstUpload::ExplicitBudget as usize]
+            FIRST_UPLOAD_REASONS[FirstUpload::DynamicReserve as usize]
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return false;
         }
@@ -2359,21 +2359,14 @@ pub(crate) fn room_for_first_upload(memory: Option<[u64; 4]>, reserve: u64) -> b
         filled,
         counted,
         free_blocks,
-        // Looked at whenever a new 64 MiB pool block would reach or cross the
-        // card's budget (issue #1496 and 12 GiB near-budget overshoot).
-        if memory.is_some_and(|[budget, used, ..]| used.saturating_add(crate::pool::BLOCK) >= budget) {
-            crate::pool::texture_widest_free()
-        } else {
-            0
-        },
+        |bytes| crate::pool::texture_widest_free() >= bytes,
     );
     FIRST_UPLOAD_REASONS[why as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     why == FirstUpload::Allow
 }
 
 /// Why a slot that has never had a host texture was refused or admitted just
-/// over the room line. The order is the order of the checks in
-/// [`room_for_first_upload`], so a log can say which bound held it back.
+/// over the room line. Each variant gives the bound reported in the frame-rate log.
 #[cfg(any(windows, test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(usize)]
@@ -2388,12 +2381,17 @@ pub(crate) enum FirstUpload {
     /// The title's whole card use, including render targets and buffer
     /// copies, plus this upload, reached the card's budget.
     WholeCard,
+    /// The moving host-copy cap that leaves room for other card allocations.
+    DynamicReserve,
 }
+
+#[cfg(windows)]
+const FIRST_UPLOAD_REASON_COUNT: usize = FirstUpload::DynamicReserve as usize + 1;
 
 /// Counters for the first-upload decisions since the last frame-rate line.
 #[cfg(windows)]
-pub(crate) static FIRST_UPLOAD_REASONS: [std::sync::atomic::AtomicU64; 6] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+static FIRST_UPLOAD_REASONS: [std::sync::atomic::AtomicU64; FIRST_UPLOAD_REASON_COUNT] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; FIRST_UPLOAD_REASON_COUNT];
 
 /// The decision [`room_for_first_upload`] makes, with every input passed in
 /// so it can be replayed against a log line in a test.
@@ -2408,7 +2406,7 @@ fn first_upload_decision(
     filled: u64,
     _counted: u64,
     free_blocks: u64,
-    widest_free: u64,
+    fits_free_range: impl FnOnce(u64) -> bool,
 ) -> FirstUpload {
     if room_ok {
         return FirstUpload::Allow;
@@ -2450,17 +2448,20 @@ fn first_upload_decision(
     // 14,767 MiB budget with 16 MiB "free": each small first upload fit that
     // sum and was allowed (71,820, none refused at the whole card), though
     // one that finds no usable range makes the pool ask for a new block. So
-    // over budget an upload must fit in a free range that exists now
-    // (`widest_free`).
+    // near or over budget an upload must fit in a free range that exists now.
+    // Probe the pool only if the range can change the decision.
     let new_card_bytes = reserve.saturating_sub(free_blocks);
     let near_or_over_budget = used.saturating_add(crate::pool::BLOCK) >= budget;
-    let needs_new_block = new_card_bytes > 0 || (near_or_over_budget && reserve > widest_free);
-    let card_charge = if near_or_over_budget && reserve > widest_free {
-        new_card_bytes.max(crate::pool::BLOCK.max(reserve))
-    } else {
-        new_card_bytes
-    };
-    if needs_new_block && used.saturating_add(card_charge) >= budget {
+    if new_card_bytes > 0 {
+        let card_charge = if near_or_over_budget {
+            new_card_bytes.max(crate::pool::BLOCK.max(reserve))
+        } else {
+            new_card_bytes
+        };
+        if used.saturating_add(card_charge) >= budget {
+            return FirstUpload::WholeCard;
+        }
+    } else if near_or_over_budget && reserve != 0 && !fits_free_range(reserve) {
         return FirstUpload::WholeCard;
     }
     FirstUpload::Allow
@@ -2511,14 +2512,9 @@ fn first_upload_headroom_from(
 
 /// Takes the first-upload decision counters for the frame-rate line.
 #[cfg(windows)]
-pub(crate) fn first_upload_reasons() -> [u64; 6] {
+pub(crate) fn first_upload_reasons() -> [u64; FIRST_UPLOAD_REASON_COUNT] {
     use std::sync::atomic::Ordering::Relaxed;
-    FIRST_UPLOAD_REASONS
-        .iter()
-        .map(|c| c.swap(0, Relaxed))
-        .collect::<Vec<_>>()
-        .try_into()
-        .unwrap()
+    FIRST_UPLOAD_REASONS.each_ref().map(|count| count.swap(0, Relaxed))
 }
 
 /// The bytes of the card's memory the texture queue leaves free for
@@ -3622,6 +3618,35 @@ fn oldest_covering(mut copies: Vec<(usize, u64, u64)>, need: u64) -> Vec<usize> 
 /// shortcut: as the sweep's, a thread that took a view of the copy and has
 /// not yet recorded its use is protected by the idle time alone.
 /// Called by the sweep with the table of textures let go; holds it itself.
+/// Earliest host timestamp (ms) when the next automatic [`slot_evict`] pass
+/// may run (#2549 / #4465: empty passes back off 15 s, productive passes 2–5 s).
+#[cfg(windows)]
+static NEXT_SLOT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(any(windows, test))]
+fn slot_evict_backoff_ms(evicted: u64, over_budget: bool) -> u64 {
+    if evicted == 0 {
+        15_000
+    } else if over_budget {
+        2_000
+    } else {
+        5_000
+    }
+}
+
+#[cfg(any(windows, test))]
+fn slot_evict_next_ms(now_ms: u64, evicted: u64, over_budget: bool) -> u64 {
+    now_ms.saturating_add(slot_evict_backoff_ms(evicted, over_budget))
+}
+
+#[cfg(windows)]
+fn slot_evict_schedule_next(now_ms: u64, evicted: u64, over_budget: bool) {
+    NEXT_SLOT_MS.store(
+        slot_evict_next_ms(now_ms, evicted, over_budget),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
 #[cfg(windows)]
 fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> (u64, u64) {
     use std::sync::atomic::Ordering::Relaxed;
@@ -3673,6 +3698,9 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
     if need == 0 {
         return (0, 0);
     }
+    if !forced && now_ms < NEXT_SLOT_MS.load(Relaxed) {
+        return (0, 0);
+    }
     if !forced && !crate::sampled::evict_on() && now_ms < NEXT_UNTAGGED_SLOT_TRY_MS.load(Relaxed) {
         return (0, 0);
     }
@@ -3681,7 +3709,7 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
         return (0, 0);
     };
     let protect_ms = if over_budget { 10_000 } else { PROTECT_MS };
-    let job = SlotJob { need, evict_idle_ms: idle_ms, frames, frame, cutoff, protect_ms, flush };
+    let job = SlotJob { need, evict_idle_ms: idle_ms, frames, frame, cutoff, protect_ms, flush, over_budget };
     // A flush (F7, F8) says at once what it let go, so it looks synchronously.
     if !forced && slot_evict_aside() {
         slot_look_aside(job);
@@ -3694,7 +3722,11 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
     }
     drop(all);
     let victims = slot_choose(look, &job);
-    slot_apply(victims, &job, false)
+    let (n, bytes) = slot_apply(victims, &job, false);
+    if !forced {
+        slot_evict_schedule_next(now_ms, n, over_budget);
+    }
+    (n, bytes)
 }
 
 #[cfg(windows)]
@@ -3710,6 +3742,7 @@ struct SlotJob {
     cutoff: u64,
     protect_ms: u64,
     flush: u8,
+    over_budget: bool,
 }
 
 #[cfg(windows)]
@@ -3812,10 +3845,12 @@ fn table_part(all: &std::collections::BTreeSet<usize>, from: usize, most: usize)
     (part, next)
 }
 
+/// Begins [`slot_evict`]'s look on a thread of its own, unless one runs or
+/// a previous look's victims are still waiting for the next sweep.
 #[cfg(windows)]
 fn slot_look_aside(job: SlotJob) {
-    use std::sync::atomic::Ordering::{AcqRel, Relaxed, Release};
-    if SLOT_LOOKING.swap(true, AcqRel) {
+    use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
+    if SLOT_HAS_READY.load(Acquire) || SLOT_LOOKING.swap(true, AcqRel) {
         return;
     }
     let look = move || {
@@ -3842,6 +3877,10 @@ fn slot_look_aside(job: SlotJob) {
         if !victims.is_empty() {
             *SLOT_READY.lock().unwrap_or_else(|e| e.into_inner()) = Some((job, victims));
             SLOT_HAS_READY.store(true, Release);
+        } else {
+            // An empty async look must back off too, or the next sweep
+            // immediately spawns another scan thread while VRAM is over budget.
+            slot_evict_schedule_next(crate::host::now_ms(), 0, job.over_budget);
         }
         let n = SLOT_ASIDE[0].load(Relaxed);
         if n.is_power_of_two() || n.is_multiple_of(64) {
@@ -3875,7 +3914,8 @@ pub(crate) fn slot_evict_ready() {
         return;
     };
     let began = std::time::Instant::now();
-    slot_apply(victims, &job, true);
+    let (n, _) = slot_apply(victims, &job, true);
+    slot_evict_schedule_next(crate::host::now_ms(), n, job.over_budget);
     SLOT_ASIDE[5].fetch_max(began.elapsed().as_micros() as u64, Relaxed);
 }
 
@@ -5472,6 +5512,7 @@ mod tests {
             cutoff: 50,
             protect_ms: super::PROTECT_MS,
             flush: 0,
+            over_budget: false,
         };
         let kept = super::SLOT_ASIDE[4].load(Relaxed);
         let gone = super::SLOT_ASIDE[3].load(Relaxed);
@@ -7064,7 +7105,7 @@ float4 lit() : SV_Target { return 1.0; }
                 filled,
                 counted,
                 blocks,
-                blocks
+                |bytes| blocks >= bytes
             ),
             super::FirstUpload::Allow
         );
@@ -7106,7 +7147,7 @@ float4 lit() : SV_Target { return 1.0; }
                 filled,
                 counted_old,
                 blocks,
-                blocks
+                |bytes| blocks >= bytes
             ),
             super::FirstUpload::Allow
         );
@@ -7120,7 +7161,7 @@ float4 lit() : SV_Target { return 1.0; }
                 filled,
                 counted_new,
                 blocks,
-                blocks
+                |bytes| blocks >= bytes
             ),
             super::FirstUpload::Allow
         );
@@ -7138,7 +7179,7 @@ float4 lit() : SV_Target { return 1.0; }
                 filled,
                 counted_new,
                 blocks,
-                blocks
+                |bytes| blocks >= bytes
             ),
             super::FirstUpload::WholeCard
         );
@@ -7170,7 +7211,7 @@ float4 lit() : SV_Target { return 1.0; }
                 filled,
                 counted,
                 free_blocks,
-                free_blocks
+                |bytes| free_blocks >= bytes
             ),
             super::FirstUpload::Allow
         );
@@ -7211,12 +7252,43 @@ float4 lit() : SV_Target { return 1.0; }
                 filled,
                 0,
                 free_blocks,
-                widest,
+                |bytes| widest >= bytes,
             )
         };
         assert_eq!(decide(64 << 10), super::FirstUpload::WholeCard);
         // A range it fits in takes no new card memory: still admitted.
         assert_eq!(decide(reserve), super::FirstUpload::Allow);
+    }
+
+    #[test]
+    fn first_upload_only_probes_texture_ranges_when_reusing_a_block_can_help() {
+        let at_budget = Some([1024 << 20, 1024 << 20, 0, 0]);
+        let free = 1 << 20;
+        let unused = |_| panic!("the result is known before looking at the texture pool");
+        assert_eq!(
+            super::first_upload_decision(at_budget, free, true, false, 128, 0, 0, free, unused),
+            super::FirstUpload::Allow
+        );
+        assert_eq!(
+            super::first_upload_decision(at_budget, free + 1, false, false, 128, 0, 0, free, unused),
+            super::FirstUpload::WholeCard
+        );
+        assert_eq!(
+            super::first_upload_decision(at_budget, free, false, false, 128, 0, 0, free, |bytes| {
+                assert_eq!(bytes, free);
+                true
+            }),
+            super::FirstUpload::Allow
+        );
+    }
+
+    #[test]
+    fn slot_evict_next_ms_schedules_backoff_for_sync_and_aside() {
+        assert_eq!(super::slot_evict_next_ms(10_000, 0, true), 25_000);
+        assert_eq!(super::slot_evict_next_ms(10_000, 0, false), 25_000);
+        assert_eq!(super::slot_evict_next_ms(10_000, 4, true), 12_000);
+        assert_eq!(super::slot_evict_next_ms(10_000, 4, false), 15_000);
+        assert_eq!(super::slot_evict_next_ms(u64::MAX - 100, 0, true), u64::MAX);
     }
 
     /// After the stale reserve is gone, the fresh retest still held 25,717
@@ -7248,29 +7320,29 @@ float4 lit() : SV_Target { return 1.0; }
         let memory = Some([budget, 6172 * MIB, 539 * MIB, 149 * MIB]);
         let ceiling = super::room_line(budget).saturating_add(128 * MIB).min(budget / 100 * 80);
         assert_eq!(
-            super::first_upload_decision(memory, 0, false, true, 128, 0, 0, 0, 0),
+            super::first_upload_decision(memory, 0, false, true, 128, 0, 0, 0, |_| panic!("unused pool lookup")),
             super::FirstUpload::ExplicitBudget
         );
         assert_eq!(
-            super::first_upload_decision(None, 0, false, false, 128, 0, 0, 0, 0),
+            super::first_upload_decision(None, 0, false, false, 128, 0, 0, 0, |_| panic!("unused pool lookup")),
             super::FirstUpload::NoMemory
         );
         assert_eq!(
-            super::first_upload_decision(memory, 0, false, false, 0, 0, 0, 0, 0),
+            super::first_upload_decision(memory, 0, false, false, 0, 0, 0, 0, |_| panic!("unused pool lookup")),
             super::FirstUpload::AllowanceOff
         );
         assert_eq!(
-            super::first_upload_decision(memory, 0, false, false, 128, ceiling, 0, 0, 0),
+            super::first_upload_decision(memory, 0, false, false, 128, ceiling, 0, 0, |_| panic!("unused pool lookup")),
             super::FirstUpload::FilledCeiling
         );
         // 880 MiB past the 6,172 MiB in use needs a new block and reaches the
         // 7,051 MiB budget; a byte that fits in free blocks would not.
         assert_eq!(
-            super::first_upload_decision(memory, 880 * MIB, false, false, 128, 0, 0, 0, 0),
+            super::first_upload_decision(memory, 880 * MIB, false, false, 128, 0, 0, 0, |_| panic!("unused pool lookup")),
             super::FirstUpload::WholeCard
         );
         assert_eq!(
-            super::first_upload_decision(memory, 0, true, false, 128, ceiling, budget, 0, 0),
+            super::first_upload_decision(memory, 0, true, false, 128, ceiling, budget, 0, |_| panic!("unused pool lookup")),
             super::FirstUpload::Allow
         );
     }
@@ -7284,11 +7356,11 @@ float4 lit() : SV_Target { return 1.0; }
         // block and cross `budget`, while a 1 MiB upload fits an existing hole.
         let memory = Some([budget, budget - 40 * MIB, 0, 0]);
         assert_eq!(
-            super::first_upload_decision(memory, 4 * MIB, false, false, 128, 1024 * MIB, 0, 200 * MIB, 2 * MIB),
+            super::first_upload_decision(memory, 4 * MIB, false, false, 128, 1024 * MIB, 0, 200 * MIB, |b| 2 * MIB >= b),
             super::FirstUpload::WholeCard
         );
         assert_eq!(
-            super::first_upload_decision(memory, MIB, false, false, 128, 1024 * MIB, 0, 200 * MIB, 2 * MIB),
+            super::first_upload_decision(memory, MIB, false, false, 128, 1024 * MIB, 0, 200 * MIB, |b| 2 * MIB >= b),
             super::FirstUpload::Allow
         );
     }
