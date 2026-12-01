@@ -20,7 +20,7 @@
 //! before, as it would before the console's GPU has run.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, OnceLock, RwLock, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -76,12 +76,12 @@ struct Ticket {
     valid: AtomicBool,
 }
 
-static TICKETS: Mutex<Vec<Weak<Ticket>>> = Mutex::new(Vec::new());
+static TICKETS: RwLock<Vec<Weak<Ticket>>> = RwLock::new(Vec::new());
 static TRACKING: AtomicBool = AtomicBool::new(false);
 
 fn track(owner: usize, at: usize, end: usize) -> Arc<Ticket> {
     let ticket = Arc::new(Ticket { owner, at, end, valid: AtomicBool::new(true) });
-    let mut tickets = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut tickets = TICKETS.write().unwrap_or_else(|e| e.into_inner());
     tickets.retain(|weak| weak.strong_count() != 0);
     tickets.push(Arc::downgrade(&ticket));
     TRACKING.store(true, Ordering::Relaxed);
@@ -92,7 +92,7 @@ fn invalidate(matches: impl Fn(&Ticket) -> bool) {
     if !TRACKING.load(Ordering::Relaxed) {
         return;
     }
-    TICKETS.lock().unwrap_or_else(|e| e.into_inner()).retain(|weak| {
+    TICKETS.write().unwrap_or_else(|e| e.into_inner()).retain(|weak| {
         let Some(ticket) = weak.upgrade() else { return false };
         if matches(&ticket) {
             ticket.valid.store(false, Ordering::Release);
@@ -277,7 +277,7 @@ pub(crate) fn land(back: &Back) {
         }
         // SAFETY: mapped above.
         unsafe { back.buffer.Unmap(0, None) };
-        let _ticket_guard = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
+        let _ticket_guard = TICKETS.read().unwrap_or_else(|e| e.into_inner());
         if !back.ticket.valid.load(Ordering::Acquire) {
             let skipped = STALE.fetch_add(1, Ordering::Relaxed) + 1;
             if skipped.is_power_of_two() {
@@ -292,6 +292,84 @@ pub(crate) fn land(back: &Back) {
         let copied = COPIED.fetch_add(1, Ordering::Relaxed) + 1;
         if copied == 1 || copied.is_multiple_of(128) {
             tracing::debug!(copied, bytes = size, "texture readback landed");
+        }
+    }
+}
+
+/// Whether `back` completely overwrites its `(at, end)` allocation.
+fn is_full_overwrite(back: &Back) -> bool {
+    let (at, end) = back.range();
+    let size = end - at;
+    !back.layout.thick
+        && back.layout.size as usize == size
+        && back.layout.mips.len() == 1
+        && back.footprints.len() == back.layout.slices as usize
+        && {
+            let m = &back.layout.mips[0];
+            m.tail.is_none()
+                && m.offset == 0
+                && m.width == m.pitch
+                && m.height == m.rows
+                && m.depth == m.depth_pitch
+        }
+}
+
+/// Returns the indices (in original order) of readbacks to execute after
+/// dropping earlier entries whose exact `(at, end)` range is completely
+/// overwritten by a later valid full-overwrite entry in the same batch (PR #4682).
+fn keep_latest_full_overwrites(items: &[(usize, usize, bool)]) -> Vec<usize> {
+    let mut covered = std::collections::HashSet::with_capacity(items.len());
+    let mut keep = Vec::with_capacity(items.len());
+    for (idx, &(at, end, full_valid)) in items.iter().enumerate().rev() {
+        if covered.contains(&(at, end)) {
+            continue;
+        }
+        keep.push(idx);
+        if full_valid {
+            covered.insert((at, end));
+        }
+    }
+    keep.reverse();
+    keep
+}
+
+/// Whether all `(at, end)` byte ranges are mutually disjoint.
+fn ranges_disjoint(ranges: &[(usize, usize)]) -> bool {
+    if ranges.len() < 2 {
+        return true;
+    }
+    let mut sorted = ranges.to_vec();
+    sorted.sort_unstable();
+    sorted.windows(2).all(|w| w[0].1 <= w[1].0)
+}
+
+/// Lands a batch of texture readbacks from one completed flight/list (PR #4682):
+/// deduplicates earlier entries superseded by a later full overwrite of the
+/// exact same range, and tiles mutually disjoint targets in parallel on the
+/// landing thread pool.
+pub(crate) fn land_batch(backs: &[&Back]) {
+    if backs.is_empty() {
+        return;
+    }
+    if backs.len() == 1 {
+        land(backs[0]);
+        return;
+    }
+    let meta: Vec<(usize, usize, bool)> = backs
+        .iter()
+        .map(|b| {
+            let (at, end) = b.range();
+            let full_valid = b.ticket.valid.load(Ordering::Acquire) && is_full_overwrite(b);
+            (at, end, full_valid)
+        })
+        .collect();
+    let keep = keep_latest_full_overwrites(&meta);
+    let kept_ranges: Vec<(usize, usize)> = keep.iter().map(|&i| (meta[i].0, meta[i].1)).collect();
+    if keep.len() >= 2 && ranges_disjoint(&kept_ranges) {
+        crate::land::each(keep.len(), &|i| land(backs[keep[i]]));
+    } else {
+        for idx in keep {
+            land(backs[idx]);
         }
     }
 }
@@ -317,5 +395,29 @@ mod tests {
         released(93);
         assert!(!far.valid.load(Ordering::Acquire));
         assert!(track(94, 0x2000, 0x3000).valid.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn keep_latest_full_overwrites_drops_superseded_duplicates() {
+        let items = [
+            (0x1000, 0x5000, true),
+            (0x6000, 0x9000, true),
+            (0x1000, 0x5000, true),
+        ];
+        assert_eq!(keep_latest_full_overwrites(&items), vec![1, 2]);
+
+        let partial = [
+            (0x1000, 0x5000, true),
+            (0x1000, 0x5000, false),
+        ];
+        assert_eq!(keep_latest_full_overwrites(&partial), vec![0, 1]);
+    }
+
+    #[test]
+    fn ranges_disjoint_detects_overlaps() {
+        assert!(ranges_disjoint(&[(0x5000, 0x9000), (0x1000, 0x5000)]));
+        assert!(!ranges_disjoint(&[(0x1000, 0x5001), (0x5000, 0x9000)]));
+        assert!(ranges_disjoint(&[(0x1000, 0x5000)]));
+        assert!(ranges_disjoint(&[]));
     }
 }

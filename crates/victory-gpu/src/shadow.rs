@@ -2134,14 +2134,21 @@ pub(crate) fn wait_spin() -> u64 {
 /// seconds of 256 at 40 ms a frame or more in place of 28, and the stretch in which a scene
 /// streams in 38.9 ms a frame in place of 41.6 (runs v5q, v6q; gameplay not measured, the
 /// title's own threads want processors there, hence 6 of 16).
+/// Worked out once (`foxhound@f00857a4`, `Leslie-d-a@53bcfc6e`):
+/// `available_parallelism` asks Windows every time, and this is queried
+/// several times per refresh.
 fn wide_threads() -> usize {
-    static ASKED: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-    let asked = *ASKED.get_or_init(|| {
-        let n = std::env::var("VICTORY_WIDE_THREADS").ok()?.trim().parse::<usize>().ok()?.clamp(1, 32);
-        tracing::info!(n, "threads kept for refreshes on several threads (VICTORY_WIDE_THREADS)");
-        Some(n)
-    });
-    asked.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get() * 3 / 8).clamp(2, 8))
+    static THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *THREADS.get_or_init(|| {
+        let asked = std::env::var("VICTORY_WIDE_THREADS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|n| n.clamp(1, 32));
+        if let Some(n) = asked {
+            tracing::info!(n, "threads kept for refreshes on several threads (VICTORY_WIDE_THREADS)");
+        }
+        asked.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get() * 3 / 8).clamp(2, 8))
+    })
 }
 
 fn workers() -> &'static Workers {
@@ -2868,8 +2875,21 @@ fn back_piece(
     if differs == 0 {
         return None;
     }
+    mask_runs(mask, runs);
+    Some((first, n))
+}
+
+/// The runs of `mask`'s non-zero bytes, as `(offset, length)`, into `runs`;
+/// stretches of zero words are passed over 8 bytes at a time (klbf-lab PR #26,
+/// 4–6× faster sparse diff scan: 10–27 GB/s vs 2–4 GB/s byte-by-byte).
+fn mask_runs(mask: &[u8], runs: &mut Vec<(usize, usize)>) {
+    let n = mask.len();
+    let zero_word = |i: usize| i + 8 <= n && mask[i..i + 8] == [0; 8];
     let mut i = 0;
     while i < n {
+        while zero_word(i) {
+            i += 8;
+        }
         while i < n && mask[i] == 0 {
             i += 1;
         }
@@ -2881,7 +2901,21 @@ fn back_piece(
             runs.push((start, i - start));
         }
     }
-    Some((first, n))
+}
+
+/// Reuses a per-thread scratch buffer as a snapshot of `title` so landing
+/// merges avoid a per-piece heap allocation (`Leslie-d-a@e74aa92d`).
+#[inline]
+fn with_merge_was<R>(title: &mut [u8], f: impl FnOnce(&[u8], &mut [u8]) -> R) -> R {
+    thread_local! {
+        static MERGE_WAS: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    MERGE_WAS.with(|cell| {
+        let mut was = cell.borrow_mut();
+        was.clear();
+        was.extend_from_slice(title);
+        f(&was, title)
+    })
 }
 
 /// Since the last frame-rate line, of [`Shadow::merge_under_writes`]: pages
@@ -3669,7 +3703,47 @@ pub(crate) fn land_as_before(start: usize, now: usize, held: usize, n: usize, ti
 
 #[cfg(test)]
 mod merge_tests {
-    use super::{PIECE, back_piece, changed_runs, dword_runs, put_changed, word_runs};
+    use super::{PIECE, back_piece, changed_runs, dword_runs, mask_runs, put_changed, word_runs};
+
+    #[test]
+    fn word_search_finds_the_byte_runs() {
+        fn runs_bytes(mask: &[u8]) -> Vec<(usize, usize)> {
+            let (n, mut runs, mut i) = (mask.len(), Vec::new(), 0);
+            while i < n {
+                while i < n && mask[i] == 0 {
+                    i += 1;
+                }
+                let start = i;
+                while i < n && mask[i] != 0 {
+                    i += 1;
+                }
+                if i > start {
+                    runs.push((start, i - start));
+                }
+            }
+            runs
+        }
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let lens: Vec<usize> = (0..=40).chain([63, 64, 65, 4095, 4096, 65536]).collect();
+        for &len in &lens {
+            for density in [1u64, 2, 7, 64, 4096] {
+                for _ in 0..20 {
+                    let mask: Vec<u8> = (0..len)
+                        .map(|_| if next().is_multiple_of(density) { (next() as u8) | 1 } else { 0 })
+                        .collect();
+                    let mut runs = Vec::new();
+                    mask_runs(&mask, &mut runs);
+                    assert_eq!(runs, runs_bytes(&mask), "length {len}, density {density}");
+                }
+            }
+        }
+    }
 
     /// A piece put back takes the GPU's bytes where the copy changed and
     /// the title's everywhere else, reads and writes title memory only from
@@ -4971,11 +5045,12 @@ impl Shadow {
         if !crate::host::read_into((start + at) as *const u8, title) {
             return 0;
         }
-        let was = title.clone();
-        if !merge_piece(now, held, title) {
-            return 0;
-        }
-        put_changed(start + at, &was, title)
+        with_merge_was(title, |was, title| {
+            if !merge_piece(now, held, title) {
+                return 0;
+            }
+            put_changed(start + at, was, title)
+        })
     }
 
     /// The 64 KiB pieces (cut at multiples of 64 KiB of title memory) of
@@ -5575,6 +5650,51 @@ impl Shadow {
         }
         let (slots, memo) = self.ranged_lockfree_parts(from, to);
         let same = crate::watch::nothing_new_with(ahead, from, to, start / PAGE, &self.copied, slots.max(memo));
+        #[cfg(feature = "diagnostics")]
+        if same {
+            use crate::copystat::{C, add};
+            add(C::Checked, (to - from) as u64);
+            add(C::Unchanged, (to - from) as u64);
+        }
+        same
+    }
+
+    /// Zero-lock [`Shadow::nothing_new_with`] variant for
+    /// `VICTORY_FLUSH_FAST_NOOP_V2=1` using pre-snapshotted `ahead` and
+    /// `owned_snap` (PR #4774).
+    pub(crate) fn nothing_new_with_owned(
+        &self,
+        ahead: &[(usize, usize)],
+        owned_snap: &[(usize, usize)],
+        address: usize,
+        len: usize,
+    ) -> bool {
+        if self.place.is_some() {
+            return true;
+        }
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (address.max(start), (address + len).min(end));
+        if from >= to {
+            return true;
+        }
+        if !matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED) {
+            return false;
+        }
+        if self.has_pending.load(Ordering::Acquire)
+            && self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from)
+        {
+            return false;
+        }
+        let (slots, memo) = self.ranged_lockfree_parts(from, to);
+        let same = crate::watch::nothing_new_with_owned(
+            ahead,
+            owned_snap,
+            from,
+            to,
+            start / PAGE,
+            &self.copied,
+            slots.max(memo),
+        );
         #[cfg(feature = "diagnostics")]
         if same {
             use crate::copystat::{C, add};
@@ -6315,18 +6435,21 @@ impl Shadow {
             // title's, and may have been written again since.
             // As in `copy_back`: the card's byte where it is not what it
             // was before the submission, else the title's.
-            let mut differs = 0u8;
-            let was = title.clone();
-            for ((t, g), o) in title.iter_mut().zip(gpu).zip(old.iter_mut()) {
-                let wrote = if *g != *o { 0xffu8 } else { 0 };
-                let merged = (*t & !wrote) | (*g & wrote);
-                differs |= merged ^ *t;
-                *t = merged;
-                *o = merged;
-            }
-            if differs != 0 {
-                written = put_changed(start + at, &was, title);
-            }
+            written = with_merge_was(title, |was, title| {
+                let mut differs = 0u8;
+                for ((t, g), o) in title.iter_mut().zip(gpu).zip(old.iter_mut()) {
+                    let wrote = if *g != *o { 0xffu8 } else { 0 };
+                    let merged = (*t & !wrote) | (*g & wrote);
+                    differs |= merged ^ *t;
+                    *t = merged;
+                    *o = merged;
+                }
+                if differs != 0 {
+                    put_changed(start + at, was, title)
+                } else {
+                    0
+                }
+            });
         } else {
             // Title memory is not mapped there: the copy keeps what the
             // card wrote, as before.
@@ -6385,18 +6508,19 @@ impl Shadow {
         title.clear();
         title.resize(n, 0);
         let mapped = crate::host::read_into((start + at) as *const u8, title);
-        let was = title.clone();
-        let mut changed = false;
-        for (a, b) in outside(at, at + n, skip) {
-            let (a, b) = (a - at, b - at);
-            // Title memory that is not mapped: the CPU's side keeps what
-            // the card wrote, as before; `title` is scratch then.
-            changed |= merge_piece(&gpu[a..b], &mut held[a..b], &mut title[a..b]);
-        }
-        if !mapped || !changed {
-            return 0;
-        }
-        put_changed(start + at, &was, title)
+        with_merge_was(title, |was, title| {
+            let mut changed = false;
+            for (a, b) in outside(at, at + n, skip) {
+                let (a, b) = (a - at, b - at);
+                // Title memory that is not mapped: the CPU's side keeps what
+                // the card wrote, as before; `title` is scratch then.
+                changed |= merge_piece(&gpu[a..b], &mut held[a..b], &mut title[a..b]);
+            }
+            if !mapped || !changed {
+                return 0;
+            }
+            put_changed(start + at, was, title)
+        })
     }
 }
 

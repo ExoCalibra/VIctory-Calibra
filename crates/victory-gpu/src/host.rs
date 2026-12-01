@@ -5892,40 +5892,33 @@ pub(crate) fn walls_trace() -> bool {
 fn read_backs(list: &HostList) {
     let deferred = list.deferred();
     // Textures shaders wrote that the title reads on the CPU
-    // ([`crate::texback`]).
-    let tex_backs = &deferred.texture_backs;
-    for (idx, back) in tex_backs.iter().enumerate() {
-        let range = back.range();
-        if !tex_backs[idx + 1..].iter().any(|later| later.range() == range) {
-            crate::texback::land(back);
-        }
+    // ([`crate::texback`]). Deduplicate and parallelize disjoint readbacks (PR #4682).
+    if !deferred.texture_backs.is_empty() {
+        let refs: Vec<&crate::texback::Back> = deferred.texture_backs.iter().collect();
+        crate::texback::land_batch(&refs);
     }
     read_linear_backs(&deferred.backs);
 }
 
-/// Runs [`read_backs`] across `order` in a flight, skipping any texture
-/// read-back whose `(at, end)` title allocation is overwritten by a later
-/// texture read-back in the same flight before any fence signal or write.
+/// Runs [`read_backs`] across `order` in a flight, deduplicating texture
+/// read-backs whose `(at, end)` title allocation is overwritten by a later
+/// full-overwrite texture read-back in the same flight and parallelizing
+/// mutually disjoint landings across `victory-land` (PR #4682).
 fn read_backs_flight(lists: &[crate::list::Detached], order: &[usize]) {
-    for (pos, &i) in order.iter().enumerate() {
+    let mut guards = Vec::with_capacity(order.len());
+    let mut total_tex = 0usize;
+    for &i in order {
         let deferred = lists[i].host().deferred();
-        let tex_backs = &deferred.texture_backs;
-        for (idx, back) in tex_backs.iter().enumerate() {
-            let range = back.range();
-            let overwritten_later = tex_backs[idx + 1..].iter().any(|later| later.range() == range)
-                || order[pos + 1..].iter().any(|&j| {
-                    lists[j]
-                        .host()
-                        .deferred()
-                        .texture_backs
-                        .iter()
-                        .any(|later| later.range() == range)
-                });
-            if !overwritten_later {
-                crate::texback::land(back);
-            }
-        }
+        total_tex += deferred.texture_backs.len();
         read_linear_backs(&deferred.backs);
+        guards.push(deferred);
+    }
+    if total_tex != 0 {
+        let mut refs = Vec::with_capacity(total_tex);
+        for deferred in &guards {
+            refs.extend(deferred.texture_backs.iter());
+        }
+        crate::texback::land_batch(&refs);
     }
 }
 
@@ -8351,6 +8344,7 @@ impl Host {
         // What flights in the air may write.
         let air = line().written.clone();
         stage.next("submit: refreshes ahead of writes");
+        batch.begin_kept_ahead();
         if refresh_front() {
             batch.refresh_front(runs, &parts);
         } else if ahead_of_writes() {
@@ -8387,6 +8381,7 @@ impl Host {
         batch.fill();
         stage.next("submit: the last refreshes");
         batch.flush();
+        batch.invalidate_kept_ahead();
         crate::watch::ask_once_end();
         split.part(2);
         stage.next("submit: snapshots");
@@ -10844,6 +10839,7 @@ impl HostList {
                     // submission's one asking ends, later refreshes ask anew.
                     if matches!(step, Step::Run(_)) {
                         crate::watch::ask_once_end();
+                        batch.invalidate_kept_ahead();
                     }
                     #[cfg(feature = "diagnostics")]
                     {
@@ -11232,9 +11228,48 @@ struct Batch {
     ahead_snap: Vec<(usize, usize)>,
     /// Generation of `watch`'s `ahead` list held in `ahead_snap` (0: uninitialized).
     ahead_gen: u64,
+    /// Reusable snapshot of `watch`'s `OWNED` ranges per submission (`VICTORY_FLUSH_FAST_NOOP_V2=1`).
+    owned_snap: Vec<(usize, usize)>,
+    /// Whether `Batch::add` may skip no-op spans immediately against `ahead_snap` (`VICTORY_FLUSH_FAST_NOOP=1`).
+    fast_noop_ready: bool,
+    /// Whether `VICTORY_FLUSH_FAST_NOOP_V2=1` is active for this submission.
+    fast_noop_v2: bool,
+    /// No-op spans skipped early in `Batch::add` since the last `flush()` (folded into `FLUSHES[1..=2]`).
+    fast_noop_skipped: u64,
     gpu_writes_seen: std::collections::HashSet<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
     declared: Vec<Declared>,
     declared_at: ByCopy<usize>,
+}
+
+/// Opt-in early no-op filtering in `Batch::add` / `Batch::flush_all`
+/// (`VICTORY_FLUSH_FAST_NOOP=1`; off by default, PR #4774): drops ~92% no-op
+/// spans before queueing, avoiding `Arc<Shadow>` clones and `Batch::index`
+/// inserts.
+fn flush_fast_noop_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_FLUSH_FAST_NOOP"))
+}
+
+/// Opt-in next step over `VICTORY_FLUSH_FAST_NOOP=1` (`VICTORY_FLUSH_FAST_NOOP_V2=1`;
+/// off by default, PR #4774): snapshots `watch::OWNED` once per submission,
+/// checks `covered_by(ahead)` before `published`/`owned`, and pre-sifts clean
+/// `spans` into `self.ahead`.
+fn flush_fast_noop_v2_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_FLUSH_FAST_NOOP_V2"))
+}
+
+/// Safely updates a cached clean interval `(from, to)` with a newly verified
+/// clean interval `(address, end)`: merges only when overlapping/adjacent,
+/// never bridging an unchecked gap (PR #4774).
+#[inline]
+fn update_clean_interval(cur: &mut (usize, usize), address: usize, end: usize) {
+    if address <= cur.1 && end >= cur.0 {
+        cur.0 = cur.0.min(address);
+        cur.1 = cur.1.max(end);
+    } else if end.saturating_sub(address) >= cur.1.saturating_sub(cur.0) {
+        *cur = (address, end);
+    }
 }
 
 thread_local! {
@@ -11273,6 +11308,17 @@ mod batch_copy_tests {
         join_ranges(&mut ranges, [(35, 64), (86, 90), (40, 42), (69, 80), (0, 0), (100, 90), (120, 130)]);
         assert_eq!(ranges, [(10, 110), (120, 130)]);
         assert_eq!(ranges.as_ptr(), storage);
+    }
+
+    #[test]
+    fn update_clean_interval_never_bridges_unchecked_gaps() {
+        let mut cur = (0usize, 100usize);
+        update_clean_interval(&mut cur, 100, 150);
+        assert_eq!(cur, (0, 150));
+        update_clean_interval(&mut cur, 200, 250);
+        assert_eq!(cur, (0, 150));
+        update_clean_interval(&mut cur, 300, 600);
+        assert_eq!(cur, (300, 600));
     }
 }
 
@@ -11546,6 +11592,10 @@ impl Batch {
         self.front_given.clear();
         self.ahead_snap.clear();
         self.ahead_gen = 0;
+        self.owned_snap.clear();
+        self.fast_noop_ready = false;
+        self.fast_noop_v2 = false;
+        self.fast_noop_skipped = 0;
         self.gpu_writes_seen.clear();
         self.declared.clear();
         self.declared_at.clear();
@@ -11615,6 +11665,42 @@ impl Batch {
         stale_of(self.spans.iter().filter(|s| s.0.writes_pending()).cloned().collect())
     }
 
+    /// Snapshots `watch::ahead` (and `watch::OWNED` + pre-sifted clean `spans`
+    /// under `VICTORY_FLUSH_FAST_NOOP_V2=1`) once for the entire `ask_once`
+    /// submission (PR #4774).
+    fn begin_kept_ahead(&mut self) {
+        self.fast_noop_skipped = 0;
+        self.last_ahead = (0, 0, 0);
+        let v2 = flush_fast_noop_v2_on();
+        if (flush_fast_noop_on() || v2) && crate::watch::light() && crate::watch::ask_once_active() {
+            self.ensure_ahead_snap();
+            self.fast_noop_ready = true;
+            self.fast_noop_v2 = v2;
+            if v2 {
+                crate::watch::owned_snapshot_into(&mut self.owned_snap);
+                if !refresh_front() && !self.spans.is_empty() {
+                    let ahead_snap = &self.ahead_snap;
+                    let owned_snap = &self.owned_snap;
+                    for (shadow, from, to) in &self.spans {
+                        if *from < *to && shadow.nothing_new_with_owned(ahead_snap, owned_snap, *from, *to - *from) {
+                            let key = std::sync::Arc::as_ptr(shadow) as usize;
+                            self.ahead.insert(key, (*from, *to));
+                        }
+                    }
+                }
+            }
+        } else {
+            self.fast_noop_ready = false;
+            self.fast_noop_v2 = false;
+        }
+    }
+
+    fn invalidate_kept_ahead(&mut self) {
+        self.fast_noop_ready = false;
+        self.fast_noop_v2 = false;
+        self.last_ahead = (0, 0, 0);
+    }
+
     fn add(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
         let end = address + len;
         let key = std::sync::Arc::as_ptr(shadow) as usize;
@@ -11625,6 +11711,23 @@ impl Batch {
         } else if let Some(&(from, to)) = self.ahead.get(&key) {
             self.last_ahead = (key, from, to);
             if from <= address && end <= to {
+                return;
+            }
+        }
+        if self.fast_noop_ready {
+            let noop = if self.fast_noop_v2 {
+                shadow.nothing_new_with_owned(&self.ahead_snap, &self.owned_snap, address, len)
+            } else {
+                shadow.nothing_new_with(&self.ahead_snap, address, len)
+            };
+            if noop {
+                let entry = self
+                    .ahead
+                    .entry(key)
+                    .and_modify(|cur| update_clean_interval(cur, address, end))
+                    .or_insert((address, end));
+                self.last_ahead = (key, entry.0, entry.1);
+                self.fast_noop_skipped += 1;
                 return;
             }
         }
@@ -11681,8 +11784,12 @@ impl Batch {
         }
         let started = std::time::Instant::now();
         let skipped = if crate::watch::light() {
-            self.ensure_ahead_snap();
-            shadow.nothing_new_with(&self.ahead_snap, from, to - from)
+            if self.fast_noop_v2 {
+                shadow.nothing_new_with_owned(&self.ahead_snap, &self.owned_snap, from, to - from)
+            } else {
+                self.ensure_ahead_snap();
+                shadow.nothing_new_with(&self.ahead_snap, from, to - from)
+            }
         } else {
             false
         };
@@ -11734,6 +11841,7 @@ impl Batch {
         self.ahead.clear();
         self.last_ahead = (0, 0, 0);
         self.textures.clear();
+        self.invalidate_kept_ahead();
     }
 
     /// Before a step that writes title memory in `[dst, dst + len)`: only
@@ -11767,6 +11875,7 @@ impl Batch {
             self.last_ahead = (0, 0, 0);
         }
         self.textures.retain(|_, &mut (from, to)| to <= dst || end <= from);
+        self.invalidate_kept_ahead();
     }
 
     /// Before the steps of `runs` ([`refresh_front`]), a new part of the
@@ -11818,12 +11927,19 @@ impl Batch {
         self.ensure_ahead_snap();
         if !many {
             let ahead_snap = &self.ahead_snap;
+            let owned_snap = &self.owned_snap;
+            let fast_v2 = self.fast_noop_v2;
             for (key, from, to) in self.front_spans.drain(..) {
                 let Some(&idx) = self.spans_at.get(&key) else { continue };
                 let Some((shadow, _, _)) = self.spans.get(idx) else { continue };
                 all += 1;
                 self.ahead.insert(std::sync::Arc::as_ptr(shadow) as usize, (from, to));
-                if shadow.nothing_new_with(ahead_snap, from, to - from) {
+                let clean = if fast_v2 {
+                    shadow.nothing_new_with_owned(ahead_snap, owned_snap, from, to - from)
+                } else {
+                    shadow.nothing_new_with(ahead_snap, from, to - from)
+                };
+                if clean {
                     skipped += 1;
                     continue;
                 }
@@ -11860,6 +11976,10 @@ impl Batch {
             crate::watch::guard_first(&mut self.guard_ranges, &self.ahead_snap);
         }
         FLUSHES[3].fetch_add(work_spans.len() as u64, Ordering::Relaxed);
+        // Schedule largest textures first to minimize straggler worker tail latency (Broadside-RT #41).
+        if due.len() > 1 {
+            due.sort_unstable_by(|a, b| b.memory().1.cmp(&a.memory().1));
+        }
         let due_len = due.len();
         if due_len == 0 && work_spans.len() < 4 {
             let ahead_snap = &self.ahead_snap;
@@ -11923,7 +12043,10 @@ impl Batch {
         }
         // The time counted is the time it took, not the threads' sum.
         let took = started.elapsed().as_micros() as u64;
-        let summed = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed)).iter().zip(before).map(|(now, was)| now.saturating_sub(was)).collect::<Vec<_>>();
+        let summed = [
+            PREPARING[0].load(Ordering::Relaxed).saturating_sub(before[0]),
+            PREPARING[2].load(Ordering::Relaxed).saturating_sub(before[1]),
+        ];
         PREPARING[2].fetch_sub(summed[1], Ordering::Relaxed);
         PREPARING[0].fetch_sub(summed[0], Ordering::Relaxed);
         PREPARING[0].fetch_add(took, Ordering::Relaxed);
@@ -12114,7 +12237,9 @@ impl Batch {
         // The time counted is the time it took, not the threads' sum.
         let started = std::time::Instant::now();
         let before = PREPARING[2].load(Ordering::Relaxed);
-        let due = std::mem::take(&mut self.due);
+        let mut due = std::mem::take(&mut self.due);
+        // Schedule largest textures first to cut straggler tail latency (Broadside-RT #41).
+        due.sort_unstable_by(|a, b| b.memory().1.cmp(&a.memory().1));
         crate::shadow::wide_each(due.len(), move |i| due[i].refresh());
         let summed = PREPARING[2].load(Ordering::Relaxed).saturating_sub(before);
         PREPARING[2].fetch_sub(summed.saturating_sub(started.elapsed().as_micros() as u64), Ordering::Relaxed);
@@ -12124,15 +12249,24 @@ impl Batch {
         self.refresh_textures();
         self.index.clear();
         self.last_index = (0, 0);
+        let early_skipped = std::mem::take(&mut self.fast_noop_skipped);
         if self.refreshes.is_empty() {
+            if early_skipped != 0 {
+                FLUSHES[0].fetch_add(1, Ordering::Relaxed);
+                FLUSHES[1].fetch_add(early_skipped, Ordering::Relaxed);
+                FLUSHES[2].fetch_add(early_skipped, Ordering::Relaxed);
+            }
             return;
         }
-        let (began, all) = (std::time::Instant::now(), self.refreshes.len());
+        let (began, all) = (std::time::Instant::now(), self.refreshes.len() as u64 + early_skipped);
         let _flush = crate::timeline::span("refreshes of copies");
         self.flush_all();
         SPLIT[6].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
         FLUSHES[0].fetch_add(1, Ordering::Relaxed);
-        FLUSHES[1].fetch_add(all as u64, Ordering::Relaxed);
+        FLUSHES[1].fetch_add(all, Ordering::Relaxed);
+        if early_skipped != 0 {
+            FLUSHES[2].fetch_add(early_skipped, Ordering::Relaxed);
+        }
     }
 
     fn flush_all(&mut self) {
@@ -12145,7 +12279,7 @@ impl Batch {
         if light {
             self.ensure_ahead_snap();
         }
-        if light && self.refreshes.len() <= FEW {
+        if light && !self.fast_noop_ready && self.refreshes.len() <= FEW {
             let started = std::time::Instant::now();
             let all = self.refreshes.len();
             let ahead_snap = &self.ahead_snap;
@@ -12183,7 +12317,7 @@ impl Batch {
             let before = PREPARING[0].load(Ordering::Relaxed);
             FLUSHES[3].fetch_add(self.refreshes.len() as u64, Ordering::Relaxed);
             if light {
-                let many = self.refreshes.len() > FEW;
+                let many = !self.fast_noop_ready && self.refreshes.len() > FEW;
                 let shared = std::sync::Arc::new(std::mem::take(&mut self.refreshes));
                 let refs = shared.clone();
                 let ahead_arc: std::sync::Arc<[(usize, usize)]> = if many {

@@ -191,6 +191,13 @@ fn owned_snapshot() -> Vec<(usize, usize)> {
     OWNED.read().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+/// Copies the current [`OWNED`] page ranges into `out`, reusing its allocation
+/// (`VICTORY_FLUSH_FAST_NOOP_V2=1`, PR #4774).
+pub(crate) fn owned_snapshot_into(out: &mut Vec<(usize, usize)>) {
+    out.clear();
+    out.extend_from_slice(&OWNED.read().unwrap_or_else(|e| e.into_inner()));
+}
+
 /// The owner of memory wrote `[at, at + len)` of it: noted as a write found
 /// by an asking of its own, so the refreshes that follow copy it. For memory
 /// that is not [`own`]ed this is [`wrote`].
@@ -1431,15 +1438,34 @@ pub(crate) fn first() -> bool {
 }
 
 /// A submission's one asking, begun by [`ask_first`]: whether it is made.
-pub(crate) struct AskedFirst(std::sync::Arc<(Mutex<bool>, Condvar)>);
+pub(crate) struct AskedFirst(std::sync::Arc<(std::sync::atomic::AtomicBool, Mutex<bool>, Condvar)>);
 
 impl AskedFirst {
     /// Until that asking is made (or has given up: [`ask_more`] finds out).
     pub(crate) fn wait(self) {
+        use std::sync::atomic::Ordering::Acquire;
         let done = &*self.0;
-        let mut made = done.0.lock().unwrap_or_else(|e| e.into_inner());
+        if done.0.load(Acquire) {
+            return;
+        }
+        // Brief bounded spin before sleeping in the OS condvar: avoids ~150-300 us
+        // Windows wakeup latency when `victory-ask` is almost finished (Broadside-RT #41).
+        let spin_us = crate::shadow::wait_spin();
+        if spin_us != 0 {
+            let until = std::time::Instant::now() + std::time::Duration::from_micros(spin_us);
+            while !done.0.load(Acquire) {
+                if std::time::Instant::now() >= until {
+                    break;
+                }
+                std::hint::spin_loop();
+            }
+            if done.0.load(Acquire) {
+                return;
+            }
+        }
+        let mut made = done.1.lock().unwrap_or_else(|e| e.into_inner());
         while !*made {
-            made = done.1.wait(made).unwrap_or_else(|e| e.into_inner());
+            made = done.2.wait(made).unwrap_or_else(|e| e.into_inner());
         }
     }
 }
@@ -1449,14 +1475,19 @@ impl AskedFirst {
 pub(crate) fn ask_first(ranges: Vec<(usize, usize)>) -> AskedFirst {
     type Job = Box<dyn FnOnce() + Send>;
     static THREAD: std::sync::OnceLock<Option<Mutex<std::sync::mpsc::Sender<Job>>>> = std::sync::OnceLock::new();
-    let done = std::sync::Arc::new((Mutex::new(false), Condvar::new()));
+    let done = std::sync::Arc::new((
+        std::sync::atomic::AtomicBool::new(false),
+        Mutex::new(false),
+        Condvar::new(),
+    ));
     let told = done.clone();
     let job: Job = Box::new(move || {
         // (However it ends, the submission that waits goes on: where no
         // asking stands it makes its own.)
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ask_once(&ranges)));
-        *told.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
-        told.1.notify_all();
+        told.0.store(true, std::sync::atomic::Ordering::Release);
+        *told.1.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        told.2.notify_all();
     });
     let thread = THREAD.get_or_init(|| {
         let (send, jobs) = std::sync::mpsc::channel::<Job>();
@@ -1837,6 +1868,36 @@ pub(crate) fn nothing_new_with(
     let known = known || owned(first, last);
     if !known && !covered_by(ahead, first, last) {
         return false;
+    }
+    let Some(taken) = first.checked_sub(base).and_then(|from| copied_at.get(from..last - base)) else {
+        return false;
+    };
+    WRITTEN_EPOCHS.all_within(first, last, taken, ranged)
+}
+
+/// Faster lock-free [`nothing_new_with`] for `VICTORY_FLUSH_FAST_NOOP_V2=1`
+/// (PR #4774): checks `covered_by(ahead, first, last)` FIRST, falling back to
+/// `published` and pre-snapshotted `owned_snap` (zero `OWNED.read()` RwLock)
+/// only when not covered by `ahead`.
+pub(crate) fn nothing_new_with_owned(
+    ahead: &[(usize, usize)],
+    owned_snap: &[(usize, usize)],
+    start: usize,
+    end: usize,
+    base: usize,
+    copied_at: &[std::sync::atomic::AtomicU64],
+    ranged: u64,
+) -> bool {
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    if !covered_by(ahead, first, last) {
+        let pub_known = published(start, end);
+        #[cfg(feature = "diagnostics")]
+        if pub_known {
+            crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
+        }
+        if !pub_known && !owned_in(owned_snap, first, last) {
+            return false;
+        }
     }
     let Some(taken) = first.checked_sub(base).and_then(|from| copied_at.get(from..last - base)) else {
         return false;

@@ -647,7 +647,12 @@ fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(u
     // name a list twice.
     let mut steps = Vec::new();
     for (list_idx, list) in runs.iter().enumerate() {
-        for (i, step) in list.deferred().copies.iter().enumerate() {
+        // Reserve room for this list's steps at once to avoid incremental vector
+        // reallocations on the submitting thread (Leslie-d-a@53bcfc6e).
+        let recording = list.deferred();
+        does.reserve(recording.copies.len());
+        steps.reserve(recording.copies.len());
+        for (i, step) in recording.copies.iter().enumerate() {
             does.push(match step {
                 &Step::Copy(dst, src, len) => Does::Copy {
                     dst,
