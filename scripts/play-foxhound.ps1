@@ -171,8 +171,8 @@ $settings = @{
     VICTORY_SLOT_EVICT = '1'; VICTORY_SLOT_EVICT_ASIDE = '1'; VICTORY_SAMPLED_EVICT = '0'
     VICTORY_ALLOCATOR_TRIM = '1'
     VICTORY_BUDGET_PACK = '1'
-    # Calibra Wave 5.1 cherry-picks: suppress redundant frame-flag writes, keep buffer views during rewrite, skip unchanged graphics root args
-    VICTORY_WRITE_SITES = 'auto'; VICTORY_KEEP_BUFFERS = '1'; VICTORY_ROOT_ARG_SKIP = '1'
+    # Calibra Wave 5.2 Darner cherry-picks: ReBAR GPU_UPLOAD graphics heap twin, 256B aligned CBVs, frame-flag write suppression
+    VICTORY_HEAP_TWIN = '1'; VICTORY_CBV_ALIGN = '1'; VICTORY_WRITE_SITES = 'auto'
 }
 if (-not $SeriesS) {
     if ($Res -eq '1440') { $settings.VICTORY_NATIVE_1440P = '1' }

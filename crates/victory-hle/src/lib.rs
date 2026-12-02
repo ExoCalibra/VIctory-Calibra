@@ -39,6 +39,8 @@ pub use victory_gpu::save_share;
 pub use victory_gpu::start_notice;
 #[cfg(windows)]
 pub use victory_gpu::reserve_upload_space;
+#[cfg(windows)]
+pub use victory_gpu::{cbv_align_level, heap_twin_layout};
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use victory_gpu::replay;
 

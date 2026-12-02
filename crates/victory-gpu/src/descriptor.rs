@@ -1348,7 +1348,7 @@ impl View {
     /// of resources or of memory) or memory the title placed a texture in:
     /// such views get host slots only for draws.
     #[cfg(windows)]
-    fn is_buffer(&self) -> bool {
+    pub(super) fn is_buffer(&self) -> bool {
         match self {
             View::Constant(..) | View::Placed(..) => true,
             View::Shader(r, _) | View::Unordered(r, _, _) => {
@@ -2843,7 +2843,11 @@ pub(crate) extern "system" fn create_heap(
         pending: Default::default(),
         #[cfg(windows)]
         written: (placed && visible)
-            .then(|| crate::watch::track(start as usize, size as usize, true))
+            .then(|| {
+                let end = start + size;
+                let lo = crate::heap_twin::start_of(end - 1).map_or(end, |twin| twin.max(start));
+                crate::watch::track(start as usize, (lo - start) as usize, true)
+            })
             .flatten(),
     });
     #[cfg(windows)]

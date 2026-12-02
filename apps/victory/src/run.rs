@@ -416,6 +416,51 @@ pub fn run(exe: &Path, launch: &Launch) -> Result<()> {
             println!("prompts        keyboard keys: the hook is placed only with --execute");
         }
     }
+    #[cfg(windows)]
+    if execute && let Some(heap) = build.and_then(|b| b.graphics_heap) {
+        victory_hle::heap_twin_layout(heap.total, heap.prefix, heap.kind);
+    }
+    #[cfg(windows)]
+    if execute
+        && let Some(cbv) = build.and_then(|b| b.cbv_align)
+        && victory_hle::cbv_align_level() > 0
+    {
+        use victory_loader::cbv_align::{Detour, Plan, Swap, install};
+        let swap = |p: &victory_game::CodePatch| Swap {
+            name: p.name,
+            rva: p.rva as usize,
+            expect: p.expect,
+            write: p.write,
+        };
+        let plan = Plan {
+            pool: cbv.pool.iter().map(swap).collect(),
+            view_block: Some(swap(&cbv.view_block)),
+            heap_shifts: cbv.heap_shifts.iter().map(swap).collect(),
+            heap_rounds: cbv
+                .heap_rounds
+                .iter()
+                .map(|d| Detour { name: d.name, rva: d.rva as usize, expect: d.expect, body: d.body })
+                .collect(),
+        };
+        let level = victory_hle::cbv_align_level();
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the original executable's hash matched this build; the image stays mapped and has not run yet.
+        let done = unsafe { install(image.base(), size, level, &plan) };
+        println!(
+            "constants      at 256 bytes (VICTORY_CBV_ALIGN={level}): {} of {} pool places{}",
+            done.pool,
+            plan.pool.len(),
+            if level >= 2 {
+                format!(
+                    ", per-view block {}, material heap {}",
+                    if done.view_block { "changed" } else { "left" },
+                    if done.heap { "changed" } else { "left" }
+                )
+            } else {
+                String::new()
+            }
+        );
+    }
     if execute {
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped, and nothing of it has run yet.

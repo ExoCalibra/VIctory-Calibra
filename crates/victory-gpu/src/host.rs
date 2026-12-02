@@ -1898,6 +1898,8 @@ pub(crate) struct HostList {
     epoch: std::sync::atomic::AtomicU64,
     /// The title calls that may record into the list ([`HostList::title_call`]).
     title_calls: std::sync::atomic::AtomicU64,
+    /// When the title last submitted this list (`crate::heap_twin`; 0 without the twin).
+    pub(crate) twin_seq: std::sync::atomic::AtomicU64,
     /// The run of indirect executions the list's last one belongs to
     /// ([`crate::indirect::merge`]), and its execution if it is held back.
     indirect_run: Mutex<Option<(crate::indirect::merge::Run, Option<crate::indirect::merge::Held>)>>,
@@ -6287,6 +6289,7 @@ impl Host {
                 coming: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 title_calls: std::sync::atomic::AtomicU64::new(0),
+                twin_seq: std::sync::atomic::AtomicU64::new(0),
                 indirect_run: Mutex::default(),
                 holding: std::sync::atomic::AtomicBool::new(false),
                 has_placed: std::sync::atomic::AtomicBool::new(false),
@@ -8575,6 +8578,9 @@ impl Host {
         // The slots that waited for a texture's host copy, before the
         // lists that may read them run.
         crate::descriptor::make_waiting();
+        // What the CPU wrote in the twinned graphics heap, up before the
+        // lists run (`crate::heap_twin`, `VICTORY_HEAP_TWIN`; nothing without).
+        crate::heap_twin::sync(crate::heap_twin::needed(runs));
         split.part(15);
         let prepared = std::time::Instant::now();
         stage.next("submit: sending");
@@ -11010,6 +11016,7 @@ impl HostList {
                     // submission's one asking ends, later refreshes ask anew.
                     if matches!(step, Step::Run(_)) {
                         crate::watch::ask_once_end();
+                        crate::heap_twin::ours(0, usize::MAX);
                         batch.invalidate_kept_ahead();
                     }
                     #[cfg(feature = "diagnostics")]
@@ -12335,6 +12342,9 @@ impl Batch {
         }
         crate::port::copied(dst, src, len);
         copy_mapped(dst as *mut u8, src as *const u8, len, true);
+        if crate::heap_twin::contains(dst as u64, len as u64) {
+            crate::heap_twin::wrote_through(dst, len);
+        }
         crate::watch::wrote(dst, len);
         if send::own() {
             crate::shadow::send_copied(dst, len);

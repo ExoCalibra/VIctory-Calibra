@@ -24,6 +24,8 @@
 #[cfg(windows)]
 pub mod callhook;
 #[cfg(windows)]
+pub mod cbv_align;
+#[cfg(windows)]
 mod console_insn;
 mod crash;
 pub mod detail;

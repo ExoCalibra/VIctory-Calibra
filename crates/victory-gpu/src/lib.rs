@@ -87,6 +87,36 @@ mod inplace;
 #[cfg(windows)]
 mod port;
 #[cfg(windows)]
+mod heap_twin;
+
+/// The graphics heap of the build that runs (`victory-game`'s `GraphicsHeap`),
+/// given before the title runs: with `VICTORY_HEAP_TWIN=1` the heap becomes
+/// private watched memory and its tail gets a ReBAR `GPU_UPLOAD` twin.
+#[cfg(windows)]
+pub fn heap_twin_layout(total: usize, prefix: usize, kind: u32) {
+    heap_twin::set_layout(heap_twin::Layout { total, prefix, kind });
+}
+
+/// With `VICTORY_HEAP_TWIN=1` and the build's heap known: `(kind, total)` of
+/// the reservation `xmem` makes private memory.
+#[cfg(windows)]
+pub fn heap_twin_wanted() -> Option<(u32, usize)> {
+    heap_twin::wanted().map(|l| (l.kind, l.total))
+}
+
+/// The title's graphics heap is private memory the kernel watches at
+/// `[at, at + len)` (`xmem`, [`heap_twin_wanted`]): its twin is made.
+#[cfg(windows)]
+pub fn title_heap_private(at: usize, len: usize) {
+    heap_twin::heap_private(at, len);
+}
+
+/// `VICTORY_CBV_ALIGN` level (`0` without `VICTORY_HEAP_TWIN=1`).
+#[cfg(windows)]
+pub fn cbv_align_level() -> u32 {
+    heap_twin::cbv_align_level()
+}
+#[cfg(windows)]
 mod land;
 pub mod list;
 pub mod object;

@@ -5420,9 +5420,9 @@ impl HostHeap {
             // (`VICTORY_KEEP_BUFFERS=1`). Prevents 1-frame foliage/shadow blinking.
             if later
                 && !self.sampler
-                && !is_texture_view(&view)
+                && view.is_buffer()
                 && keep_buffers()
-                && view_at(shown as u32, (shown >> 32) as u32).is_some_and(|old| !is_texture_view(&old))
+                && view_at(shown as u32, (shown >> 32) as u32).is_some_and(|old| old.is_buffer())
             {
                 drop(held);
                 self.unmake_stale(index, stale);
@@ -6520,6 +6520,24 @@ fn make_twinned(
     let device = &host.device;
     match view {
         &View::Constant(address, size) => {
+            if crate::heap_twin::cbv_direct()
+                && address.is_multiple_of(256)
+                && let Some((buffer, gpu)) = crate::heap_twin::constants_at(address, u64::from(constant_bytes(size)))
+                && gpu.is_multiple_of(256)
+            {
+                let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+                    BufferLocation: gpu,
+                    SizeInBytes: constant_bytes(size),
+                };
+                // SAFETY: slots of our heap; the range lies in the twin.
+                unsafe {
+                    device.CreateConstantBufferView(Some(&desc), at);
+                    if let Some(twin) = twin {
+                        device.CreateConstantBufferView(Some(&desc), twin);
+                    }
+                }
+                return Some(Some(buffer));
+            }
             let shadow = crate::shadow::find(address, u64::from(size))?;
             let gpu = shadow.gpu(address);
             if gpu % 256 != 0 {
