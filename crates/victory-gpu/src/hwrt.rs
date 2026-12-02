@@ -798,9 +798,19 @@ const SANITIZE_MOST: u32 = 65_535 * 64;
 
 /// The smallest piece of scratch or instance memory handed out.
 const LEASE_MIN: u64 = 64 << 10;
-/// The most bytes of pieces given back kept for the next builds; past it a
-/// piece given back is let go.
+/// Default cap on spare scratch/instance leases kept warm (`VICTORY_HWRT_LEASE_SPARE_MB`
+/// overrides, clamped 32..=512 MiB).
 const LEASE_SPARE: u64 = 256 << 20;
+
+fn lease_spare() -> u64 {
+    static BYTES: OnceLock<u64> = OnceLock::new();
+    *BYTES.get_or_init(|| {
+        std::env::var("VICTORY_HWRT_LEASE_SPARE_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(LEASE_SPARE, |mb| mb.clamp(32, 512) << 20)
+    })
+}
 
 /// Pieces of card memory for the structure builds' scratch, instances and
 /// sanitised copies, by size (powers of two from [`LEASE_MIN`]). A piece
@@ -812,11 +822,16 @@ const LEASE_SPARE: u64 = 256 << 20;
 struct LeasePool<T> {
     free: Vec<(u64, T)>,
     free_bytes: u64,
+    limit: u64,
 }
 
 impl<T> LeasePool<T> {
     const fn new() -> Self {
-        Self { free: Vec::new(), free_bytes: 0 }
+        Self::with_limit(LEASE_SPARE)
+    }
+
+    const fn with_limit(limit: u64) -> Self {
+        Self { free: Vec::new(), free_bytes: 0, limit }
     }
 
     /// The size of the piece that holds `bytes`.
@@ -835,7 +850,7 @@ impl<T> LeasePool<T> {
     /// `piece` (of size `bucket`) given back; returned when the spare
     /// pieces are at their most, to be let go.
     fn give(&mut self, bucket: u64, piece: T) -> Option<T> {
-        if self.free_bytes + bucket > LEASE_SPARE {
+        if self.free_bytes + bucket > self.limit {
             return Some(piece);
         }
         self.free_bytes += bucket;
@@ -956,6 +971,11 @@ const BLAS_SLAB_BYTES: u64 = 16 << 20;
 const BLAS_SLAB_MAX_ALLOC: u64 = BLAS_SLAB_BYTES / 2;
 /// Empty slabs kept warm before retiring excess empty slabs back to D3D12.
 const BLAS_SLAB_SPARE: usize = 2;
+/// Minimum wall-clock quarantine (ms) after `BlasMemory::drop` before a freed
+/// BLAS GPU-VA slice can be reallocated inside its slab (matching `pool.rs`'s
+/// 2 s rest rule so no unsubmitted thin list or descriptor-bound TLAS read can
+/// ever traverse a slice overwritten by a newer BLAS build).
+const BLAS_SLAB_REST_MS: u64 = 2000;
 
 /// Coalescing tightest-fit free-range map inside one BLAS slab (`start -> len`).
 struct BlasSlabRanges {
@@ -1012,16 +1032,64 @@ struct BlasPoolInner<B> {
     slab_bytes: u64,
     spare: usize,
     slabs: Vec<Option<BlasSlab<B>>>,
+    /// Quarantined slices waiting until BOTH `now_ms >= ready_ms` AND
+    /// `finished_sub >= retired_sub` before merging back into `slab.free`.
+    /// `(ready_ms, retired_sub, slab_idx, offset, len)`.
+    resting: std::collections::VecDeque<(u64, u64, usize, u64, u64)>,
 }
 
 impl<B: Clone> BlasPoolInner<B> {
     fn new(slab_bytes: u64, spare: usize) -> Self {
-        Self { slab_bytes, spare, slabs: Vec::new() }
+        Self {
+            slab_bytes,
+            spare,
+            slabs: Vec::new(),
+            resting: std::collections::VecDeque::new(),
+        }
     }
 
-    /// Tries to cut a `len`-byte slice from an existing slab, preferring the
-    /// tightest hole in a partially used slab before opening an empty slab.
-    fn try_take(&mut self, len: u64) -> Option<(usize, u64, B, u64)> {
+    /// Reclaims slices whose rest period AND GPU submission watermark have both
+    /// passed, returning any excess completely-empty slab buffers to retire
+    /// outside the lock.
+    fn reclaim(&mut self, now_ms: u64, finished_sub: u64) -> Vec<B> {
+        let mut any_whole = false;
+        while let Some(&(ready_ms, retired_sub, slab_idx, off, len)) = self.resting.front() {
+            if ready_ms > now_ms || retired_sub > finished_sub {
+                break;
+            }
+            self.resting.pop_front();
+            if let Some(Some(slab)) = self.slabs.get_mut(slab_idx) {
+                slab.ranges.give(off, len);
+                any_whole |= slab.ranges.is_whole(self.slab_bytes);
+            }
+        }
+        let mut retired = Vec::new();
+        if any_whole {
+            let mut empty = 0usize;
+            for slot in &mut self.slabs {
+                if slot.as_ref().is_some_and(|s| s.ranges.is_whole(self.slab_bytes)) {
+                    empty += 1;
+                    if empty > self.spare
+                        && let Some(s) = slot.take()
+                    {
+                        retired.push(s.buffer);
+                    }
+                }
+            }
+        }
+        retired
+    }
+
+    /// Tries to cut a `len`-byte slice from an existing slab after reclaiming
+    /// graduated resting slices, preferring the tightest hole in a partially
+    /// used slab before opening an empty slab.
+    fn try_take(
+        &mut self,
+        len: u64,
+        now_ms: u64,
+        finished_sub: u64,
+    ) -> (Option<(usize, u64, B, u64)>, Vec<B>) {
+        let retired = self.reclaim(now_ms, finished_sub);
         let mut best: Option<(u64, usize)> = None;
         for (i, slot) in self.slabs.iter().enumerate() {
             let Some(slab) = slot.as_ref() else { continue };
@@ -1033,10 +1101,12 @@ impl<B: Clone> BlasPoolInner<B> {
                 }
             }
         }
-        let (_, idx) = best?;
-        let slab = self.slabs[idx].as_mut()?;
-        let off = slab.ranges.take(len)?;
-        Some((idx, off, slab.buffer.clone(), slab.gpu_va + off))
+        let found = best.and_then(|(_, idx)| {
+            let slab = self.slabs[idx].as_mut()?;
+            let off = slab.ranges.take(len)?;
+            Some((idx, off, slab.buffer.clone(), slab.gpu_va + off))
+        });
+        (found, retired)
     }
 
     /// Adds a newly created slab and cuts `len` bytes at offset 0.
@@ -1057,25 +1127,9 @@ impl<B: Clone> BlasPoolInner<B> {
         (idx, off, buffer, gpu_va + off)
     }
 
-    /// Returns a slice to its slab and yields any excess completely-empty slab
-    /// buffer to retire outside the lock.
-    fn give(&mut self, slab_idx: usize, off: u64, len: u64) -> Option<B> {
-        let slab = self.slabs.get_mut(slab_idx)?.as_mut()?;
-        slab.ranges.give(off, len);
-        if !slab.ranges.is_whole(self.slab_bytes) {
-            return None;
-        }
-        let empty = self
-            .slabs
-            .iter()
-            .flatten()
-            .filter(|s| s.ranges.is_whole(self.slab_bytes))
-            .count();
-        if empty > self.spare {
-            self.slabs[slab_idx].take().map(|s| s.buffer)
-        } else {
-            None
-        }
+    /// Quarantines a freed slice until both `ready_ms` and `retired_sub` pass.
+    fn give(&mut self, slab_idx: usize, off: u64, len: u64, ready_ms: u64, retired_sub: u64) {
+        self.resting.push_back((ready_ms, retired_sub, slab_idx, off, len));
     }
 }
 
@@ -1091,8 +1145,31 @@ impl BlasPool {
         Self(Mutex::new(BlasPoolInner::new(BLAS_SLAB_BYTES, BLAS_SLAB_SPARE)))
     }
 
+    fn reclaim_now(&self) {
+        let now_ms = crate::host::now_ms();
+        let (_, finished_sub) = crate::host::submissions();
+        let retired = self
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reclaim(now_ms, finished_sub);
+        for buf in retired {
+            retire_resource(buf);
+        }
+    }
+
     fn alloc(self: &Arc<Self>, device: &ID3D12Device, len: u64) -> Option<(ID3D12Resource, u64, BlasSlice)> {
-        if let Some((slab, offset, buffer, gpu_va)) = self.0.lock().unwrap_or_else(|e| e.into_inner()).try_take(len) {
+        let now_ms = crate::host::now_ms();
+        let (_, finished_sub) = crate::host::submissions();
+        let (found, retired) = self
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .try_take(len, now_ms, finished_sub);
+        for buf in retired {
+            retire_resource(buf);
+        }
+        if let Some((slab, offset, buffer, gpu_va)) = found {
             return Some((buffer, gpu_va, BlasSlice { pool: Arc::clone(self), slab, offset, len }));
         }
         let buf = create_default_buffer(
@@ -1115,7 +1192,8 @@ impl BlasPool {
 
 /// Owned suballocated slice inside [`BlasPool`]. Dropped only inside
 /// [`BlasMemory::drop`] strictly after every command list, `HostAs`, and TLAS
-/// [`BlasRefs`] holding it has retired past its GPU fence.
+/// [`BlasRefs`] holding it has retired past its GPU fence; then quarantined in
+/// [`BlasPoolInner::resting`] for [`BLAS_SLAB_REST_MS`] + submission completion.
 struct BlasSlice {
     pool: Arc<BlasPool>,
     slab: usize,
@@ -1125,15 +1203,14 @@ struct BlasSlice {
 
 impl Drop for BlasSlice {
     fn drop(&mut self) {
-        let retired = self
-            .pool
+        let ready_ms = crate::host::now_ms().saturating_add(BLAS_SLAB_REST_MS);
+        let (started, _) = crate::host::submissions();
+        let retired_sub = started.saturating_add(crate::queue::queued());
+        self.pool
             .0
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .give(self.slab, self.offset, self.len);
-        if let Some(buf) = retired {
-            retire_resource(buf);
-        }
+            .give(self.slab, self.offset, self.len, ready_ms, retired_sub);
     }
 }
 
@@ -2705,7 +2782,7 @@ impl HwRtManager {
             clamp_ib_pso,
             copy_vb_pso,
             inactive,
-            leases: Mutex::new(LeasePool::new()),
+            leases: Mutex::new(LeasePool::with_limit(lease_spare())),
             empty_tlas,
             as_map: RwLock::new(BTreeMap::new()),
             as_map_len: AtomicUsize::new(0),
@@ -3783,6 +3860,9 @@ impl HwRtManager {
                 }
                 let held: HashSet<u64> = waiting.keys().collect();
                 self.evict_over_budget(frame, &held);
+                if frame.is_multiple_of(60) {
+                    self.blas_pool.reclaim_now();
+                }
             }
             let mut taken: HashMap<u64, usize> = HashMap::new();
             for (key, b, job) in waiting.take(budget) {
@@ -5280,6 +5360,13 @@ pub(crate) fn tlas_gpu_va(list: &HostList, console_tlas_va: u64) -> u64 {
         {
             STATS[6].fetch_add(1, Ordering::Relaxed);
             list.keep(&entry.buffer);
+            // Pin the TLAS's BLAS references onto this `RayQuery` list so
+            // suballocated BLAS slices stay alive until this list retires past
+            // its last GPU execution, even if a newer TLAS build retires them
+            // while this thin list is still translating.
+            if let Some(refs) = entry.refs.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+                list.hold(Box::new(refs));
+            }
             return entry.gpu_va;
         }
         STATS[7].fetch_add(1, Ordering::Relaxed);
@@ -6156,29 +6243,36 @@ mod tests {
         use super::BlasPoolInner;
 
         let mut pool: BlasPoolInner<u32> = BlasPoolInner::new(1024, 1);
-        assert!(pool.try_take(256).is_none());
+        assert!(pool.try_take(256, 0, 0).0.is_none());
 
-        // Add slab 0 (id=10, va=0x10000) and slice three 256-byte BLASes.
+        // Add slab 0 (id=10, va=0x10000) and slice three 256/512-byte BLASes.
         let (s0, off0, b0, va0) = pool.add_and_take(10, 0x1_0000, 256);
         assert_eq!((s0, off0, b0, va0), (0, 0, 10, 0x1_0000));
-        let (s1, off1, b1, va1) = pool.try_take(256).unwrap();
+        let (s1, off1, b1, va1) = pool.try_take(256, 0, 0).0.unwrap();
         assert_eq!((s1, off1, b1, va1), (0, 256, 10, 0x1_0100));
-        let (s2, off2, b2, va2) = pool.try_take(512).unwrap();
+        let (s2, off2, b2, va2) = pool.try_take(512, 0, 0).0.unwrap();
         assert_eq!((s2, off2, b2, va2), (0, 512, 10, 0x1_0200));
-        assert!(pool.try_take(256).is_none(), "slab 0 full");
+        assert!(pool.try_take(256, 0, 0).0.is_none(), "slab 0 full");
 
-        // Free off0 and off1 in reverse order: must coalesce back to [0..512).
-        assert_eq!(pool.give(0, 256, 256), None);
-        assert_eq!(pool.give(0, 0, 256), None);
-        let (_, off_big, _, _) = pool.try_take(512).unwrap();
-        assert_eq!(off_big, 0, "coalesced 512-byte hole reused");
+        // Quarantine off1 and off0 until t=2000 and sub=50.
+        pool.give(0, 256, 256, 2000, 50);
+        pool.give(0, 0, 256, 2000, 50);
+        // Must NOT reuse before BOTH time and GPU submission pass!
+        assert!(pool.try_take(256, 1999, 50).0.is_none(), "still resting on time");
+        assert!(pool.try_take(256, 2000, 49).0.is_none(), "still resting on GPU fence");
+        // Once both pass, off0 and off1 coalesce back to [0..512).
+        let (found, retired) = pool.try_take(512, 2000, 50);
+        assert!(retired.is_empty());
+        assert_eq!(found.unwrap().1, 0, "coalesced 512-byte hole reused after quarantine");
 
-        // Add slab 1 (id=20) and slab 2 (id=30); freeing slab 1 keeps 1 spare,
-        // freeing slab 2 retires the excess empty slab buffer.
+        // Add slab 1 (id=20) and slab 2 (id=30); reclaiming slab 1 keeps 1 spare,
+        // reclaiming slab 2 retires the excess empty slab buffer.
         let (idx1, _, _, _) = pool.add_and_take(20, 0x2_0000, 512);
         let (idx2, _, _, _) = pool.add_and_take(30, 0x3_0000, 512);
-        assert_eq!(pool.give(idx1, 0, 512), None, "kept as 1 spare empty slab");
-        assert_eq!(pool.give(idx2, 0, 512), Some(30), "excess empty slab retired");
+        pool.give(idx1, 0, 512, 4000, 60);
+        pool.give(idx2, 0, 512, 4000, 60);
+        assert!(pool.reclaim(3999, 60).is_empty(), "empty slabs stay quarantined");
+        assert_eq!(pool.reclaim(4000, 60), vec![30], "excess empty slab retired after quarantine");
     }
 
     #[test]

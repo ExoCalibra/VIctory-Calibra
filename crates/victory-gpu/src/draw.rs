@@ -8003,6 +8003,16 @@ static ROOMS: std::sync::Mutex<Vec<EntryMap>> = std::sync::Mutex::new(Vec::new()
 const ROOMS_MOST: usize = 32;
 static ROOM_COUNTS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
+/// Snapshot and reset `[memo_hits, memo_misses, room_reused, room_kept]`.
+pub(crate) fn memo_stats() -> [u64; 4] {
+    [
+        MEMO_COUNTS[0].swap(0, Ordering::Relaxed),
+        MEMO_COUNTS[1].swap(0, Ordering::Relaxed),
+        ROOM_COUNTS[0].swap(0, Ordering::Relaxed),
+        ROOM_COUNTS[1].swap(0, Ordering::Relaxed),
+    ]
+}
+
 fn memo_rooms_on() -> bool {
     crate::toggled!("VICTORY_MEMO_ROOMS")
 }

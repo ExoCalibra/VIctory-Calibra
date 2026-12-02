@@ -7445,6 +7445,10 @@ impl Host {
             CARD_STATS[4].fetch_add(total, Ordering::Relaxed);
             CARD_STATS[5].fetch_add(1, Ordering::Relaxed);
             CARD_STATS[6].fetch_add(us, Ordering::Relaxed);
+            crate::shadow::note_card_fetches(pieces.iter().map(|(shadow, lo, hi, _)| {
+                let (start, len) = shadow.span();
+                (start, len, (hi - lo) as u64)
+            }));
         }
         let merging = std::time::Instant::now();
         let _merging = crate::timeline::span("landing: merging fetched pieces");
@@ -7795,6 +7799,10 @@ impl Host {
                 CARD_STATS[4].fetch_add(total, Ordering::Relaxed);
                 CARD_STATS[5].fetch_add(1, Ordering::Relaxed);
                 CARD_STATS[6].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
+                crate::shadow::note_card_fetches(pieces.iter().map(|&(i, lo, hi, _)| {
+                    let (start, len) = plan.ranges[i].shadow.span();
+                    (start, len, (hi - lo) as u64)
+                }));
             }
             if wide_merge() && pieces.len() >= 8 {
                 // The pieces are apart from one another (each its own bytes
@@ -13719,6 +13727,42 @@ impl Meter {
             );
             let (defrag_dispatches, defrag_groups, defrag_indirect) = crate::draw::defrag_counts();
             crate::hwrt::report_line(frames);
+            {
+                let mirror_hits = crate::descriptor::host::mirror_hits();
+                let [memo_hits, memo_misses, room_reused, room_kept] = crate::draw::memo_stats();
+                let [held_with, held_lookup, held_misses, wc_bar_bytes, win_bar_bytes] =
+                    crate::shadow::held_and_bar_stats();
+                let top_fetches = crate::shadow::top_card_fetches(3);
+                let top_summary = if top_fetches.is_empty() {
+                    String::from("none")
+                } else {
+                    top_fetches
+                        .iter()
+                        .map(|&(start, len, bytes)| {
+                            format!(
+                                "{start:#x}+{:.1}MB:{:.1}MB/f",
+                                len as f64 / (1024.0 * 1024.0),
+                                bytes as f64 / frames / 1e6
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                tracing::info!(
+                    "cpu/bar/readback: mirror {:.0}/f; memo {:.0} hit / {:.0} miss (rooms {} reused, {} kept); held {:.0} with + {:.0} lookup / {:.0} miss; ReBAR WC {} MB, windows {} MB; top card fetches [{}]",
+                    mirror_hits as f64 / frames,
+                    memo_hits as f64 / frames,
+                    memo_misses as f64 / frames,
+                    room_reused,
+                    room_kept,
+                    held_with as f64 / frames,
+                    held_lookup as f64 / frames,
+                    held_misses as f64 / frames,
+                    wc_bar_bytes >> 20,
+                    win_bar_bytes >> 20,
+                    top_summary,
+                );
+            }
             if defrag_dispatches > 0 || defrag_indirect > 0 {
                 tracing::info!(
                     dispatches = defrag_dispatches,

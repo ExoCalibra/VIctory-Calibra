@@ -381,6 +381,18 @@ fn card_room_kept_on() -> bool {
 /// buffers, so no room is kept for them any more.
 static CARD_REFUSED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// Maximum unused reserve (bytes) [`card_room_kept`] holds back from the
+/// texture queue (`VICTORY_CARD_ROOM_CAP_MB`, clamped 0..=1024; unset: 1024 MiB).
+fn card_room_cap() -> u64 {
+    static CAP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("VICTORY_CARD_ROOM_CAP_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(1 << 30, |mb| mb.min(1024) << 20)
+    })
+}
+
 /// The bytes of the card's memory the texture queue leaves free for card
 /// copies of title buffers not made yet ([`card_room_kept_on`]): 0 with
 /// the switch off or without card copies.
@@ -394,7 +406,11 @@ pub(crate) fn card_room_kept() -> u64 {
     // no texture was made any more with 5 GB of the card free (session
     // play-1125-0127: 1,453 passes refused, the ground and people black).
     const SEEN: u64 = 1 << 30;
-    card_limits().1.min(SEEN).saturating_sub(CARD_BYTES[0].load(Ordering::Relaxed) + CARD_REFUSED[1].load(Ordering::Relaxed))
+    card_limits()
+        .1
+        .min(SEEN)
+        .saturating_sub(CARD_BYTES[0].load(Ordering::Relaxed) + CARD_REFUSED[1].load(Ordering::Relaxed))
+        .min(card_room_cap())
 }
 
 /// Filters `CARDED` by address range before `Weak::upgrade()` in `send_copied`,
@@ -698,6 +714,9 @@ fn window_mapped_most() -> u64 {
 /// Bytes alive of windows in card memory the CPU maps.
 static WINDOW_MAPPED_BYTES: AtomicU64 = AtomicU64::new(0);
 
+/// Bytes alive of write-combined buffers mapped directly in card memory (`VICTORY_WC_BAR`).
+static WC_MAPPED_BYTES: AtomicU64 = AtomicU64::new(0);
+
 /// Default share of local VRAM budget up to which windows may live in card memory.
 /// Scaled by VRAM tier: 20+ GiB -> 91%, > 12 GiB -> 89%, 10..=12 GiB -> 88%, smaller -> 80%.
 fn default_window_card_percent(budget: u64) -> u64 {
@@ -761,10 +780,17 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         return None;
     }
     let host = host()?;
-    if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 100 * 88
-    {
-        return None;
+    if let Some([budget, used, ..]) = host.video_memory() {
+        let room_line = crate::resource::room_line(budget);
+        let line = window_line(
+            budget,
+            window_card_percent(budget),
+            card_room_kept() + crate::resource::targets_room_kept(),
+            room_line,
+        );
+        if !window_fits_in_vram(budget, used, crate::pool::texture_room(), size, line, room_line) {
+            return None;
+        }
     }
     if WINDOW_MAPPED_BYTES.fetch_add(size, Ordering::Relaxed) + size > most {
         WINDOW_MAPPED_BYTES.fetch_sub(size, Ordering::Relaxed);
@@ -3386,6 +3412,26 @@ fn wc_bar() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_WC_BAR").is_some_and(|v| v == "1"))
 }
 
+/// Whether a title buffer of `size` bytes is safe to place in a single
+/// CPU-mapped ReBAR VRAM buffer (`VICTORY_WC_BAR=1`): must be write-combined,
+/// at least `max(wc_no_back_min, 1 MiB)` so small CPU-readback exposure/query
+/// buffers stay 2-sided, and free of smaller overlapping HWRT sub-buffers when
+/// `hwrt_wc_mode == 1`.
+fn wc_bar_eligible(
+    wc_bar_on: bool,
+    size: u64,
+    min_bytes: u64,
+    is_wc: bool,
+    hwrt_requested: bool,
+    hwrt_mode: u8,
+    smaller_overlap: bool,
+) -> bool {
+    wc_bar_on
+        && is_wc
+        && size >= min_bytes.max(1 << 20)
+        && !(hwrt_requested && hwrt_mode == 1 && smaller_overlap)
+}
+
 /// A buffer of `size` bytes in card memory the CPU maps, for [`wc_bar`],
 /// counted with the card sides of copies ([`card_limits`]).
 fn wc_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
@@ -3406,6 +3452,8 @@ fn wc_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     let made = host.mapped_card_buffer(size, true);
     if made.is_none() {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+    } else {
+        WC_MAPPED_BYTES.fetch_add(size, Ordering::Relaxed);
     }
     made
 }
@@ -4046,6 +4094,7 @@ impl Drop for Shadow {
         } else if self.mapped {
             // A write-combined buffer's (`wc_bar`), counted with card sides.
             CARD_BYTES[0].fetch_sub(self.width(), Ordering::Relaxed);
+            WC_MAPPED_BYTES.fetch_sub(self.width(), Ordering::Relaxed);
         }
         if let Some(card) = &mut self.card {
             if card.arena == Arena::OnCard {
@@ -7256,6 +7305,46 @@ thread_local! {
 
 static HELD_COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
+/// Snapshot and reset `[held_with_hits, held_lookup_hits, held_misses]`,
+/// followed by live ReBAR-mapped `[wc_mapped_bytes, window_mapped_bytes]`.
+pub(crate) fn held_and_bar_stats() -> [u64; 5] {
+    [
+        HELD_COUNTS[0].swap(0, Ordering::Relaxed),
+        HELD_COUNTS[1].swap(0, Ordering::Relaxed),
+        HELD_COUNTS[2].swap(0, Ordering::Relaxed),
+        WC_MAPPED_BYTES.load(Ordering::Relaxed),
+        WINDOW_MAPPED_BYTES.load(Ordering::Relaxed),
+    ]
+}
+
+/// Per-buffer GPU-to-CPU card-fetch byte accumulator (`(start, len) -> bytes`)
+/// for the 5-second diagnostic summary.
+static CARD_FETCH_BY: std::sync::LazyLock<Mutex<std::collections::HashMap<(u64, u64), u64>>> =
+    std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
+pub(crate) fn note_card_fetches(items: impl IntoIterator<Item = (u64, u64, u64)>) {
+    let mut map = CARD_FETCH_BY.lock().unwrap_or_else(|e| e.into_inner());
+    for (start, len, bytes) in items {
+        *map.entry((start, len)).or_insert(0) += bytes;
+    }
+}
+
+/// Drains the card-fetch byte accumulator and returns the top `n` buffers
+/// sorted descending by fetched bytes: `(start, len, fetched_bytes)`.
+pub(crate) fn top_card_fetches(n: usize) -> Vec<(u64, u64, u64)> {
+    let mut map = CARD_FETCH_BY.lock().unwrap_or_else(|e| e.into_inner());
+    if map.is_empty() {
+        return Vec::new();
+    }
+    let mut out: Vec<(u64, u64, u64)> = map
+        .drain()
+        .map(|((start, len), bytes)| (start, len, bytes))
+        .collect();
+    out.sort_unstable_by(|a, b| b.2.cmp(&a.2));
+    out.truncate(n);
+    out
+}
+
 #[inline]
 fn note_loose(shadow: &Shadow, address: u64, end: u64, unsized_ask: bool) {
     let now = crate::host::moment();
@@ -7583,7 +7672,19 @@ fn lookup_slow(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     } else if !big && let Some(placed) = crate::inplace::place_for(key.0, buf_len, false) {
         Arc::new(Shadow::placed(placed, key.0, buf_len, false))
     } else if wc_bar()
+        && size >= wc_no_back_min().max(1 << 20)
         && is_write_combined(key.0, buf_len)
+        && wc_bar_eligible(
+            true,
+            size,
+            wc_no_back_min(),
+            true,
+            crate::hwrt::requested(),
+            hwrt_wc_mode(),
+            crate::hwrt::requested()
+                && hwrt_wc_mode() == 1
+                && has_smaller_overlap(key.0, buf_len, key.0, buf_len),
+        )
         && let Some((buffer, data)) = wc_mapped_for(size)
     {
         // Write-combined memory with `VICTORY_WC_BAR`: one buffer in the card's
@@ -9257,5 +9358,21 @@ mod arena_card_tests {
 
         unregister(0x9001, base);
         unregister(0x9002, inner_start);
+    }
+
+    #[test]
+    fn wc_bar_eligible_guards_small_and_overlapping_buffers() {
+        use super::wc_bar_eligible;
+
+        assert!(!wc_bar_eligible(false, 4 << 20, 1 << 20, true, true, 1, false));
+        assert!(!wc_bar_eligible(true, 4 << 20, 1 << 20, false, true, 1, false));
+        // Buffers under 1 MiB (e.g. cutscene exposure/readback) stay 2-sided.
+        assert!(!wc_bar_eligible(true, 512 << 10, 512 << 10, true, true, 1, false));
+        // Respects explicit min_bytes > 1 MiB too.
+        assert!(!wc_bar_eligible(true, 2 << 20, 4 << 20, true, false, 0, false));
+        // Under HWRT mode 1, overlapping sub-buffers stay 2-sided; non-overlapping pass.
+        assert!(!wc_bar_eligible(true, 4 << 20, 1 << 20, true, true, 1, true));
+        assert!(wc_bar_eligible(true, 4 << 20, 1 << 20, true, true, 1, false));
+        assert!(wc_bar_eligible(true, 4 << 20, 1 << 20, true, true, 2, true));
     }
 }
