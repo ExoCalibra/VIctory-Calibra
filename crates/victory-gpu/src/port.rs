@@ -325,6 +325,7 @@ pub(crate) fn copied(dst: usize, src: usize, len: usize) {
 /// For the frame-rate line: what is in place, and what of ours read or
 /// wrote it on the CPU per frame.
 pub(crate) fn log(frames: f64) {
+    crate::heap_twin::log(frames);
     if !on() {
         return;
     }

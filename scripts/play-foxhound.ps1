@@ -107,7 +107,9 @@ $settings = @{
     # Do NOT map windows or WC buffers directly via ReBAR GPU_UPLOAD (`VICTORY_WINDOWS_BAR_MB` / `VICTORY_WC_BAR`):
     # CPU reads of write-combined PCIe BAR memory during snapshots/landing drop to ~100 MB/s (80 ms snapshots,
     # 188 ms landing -> 4.6 fps, same PCIe BAR trap VIctory-xmem fixed in PR #93).
-    VICTORY_CARD_WINDOWS_MB = '768'; VICTORY_CARD_BUFFERS_MIN_KB = '256'; VICTORY_RESIDENCY_HIGH = '1'
+    # Keep VICTORY_CARD_WINDOWS_MB unset on 12 GB cards (matches play.rs / Darner): reserving 768 MB of VRAM for
+    # loose windows on top of HEAP_TWIN (+174 MB untracked) + HW_RT pushed VRAM to 9.85/9.97 GB -> 0x887A0006.
+    VICTORY_CARD_BUFFERS_MIN_KB = '256'; VICTORY_RESIDENCY_HIGH = '1'
     VICTORY_INDIRECT_WINDOW = '1'; VICTORY_INDIRECT_BATCH = '2'; VICTORY_INDIRECT_MERGE = '0'
     # Wave 5 Stage 3 GPU/VRAM defaults: small UAV buffer pool (4 MiB placed heaps), 1-group LDS
     # prefix-sum indirect clamp scan, and wide 1024-job / 8-source indirect clamp tables.
@@ -130,14 +132,18 @@ $settings = @{
     VICTORY_CARD_ROOM_CAP_MB = '128'
     # Wait residency on texture heaps/textures only (eliminates ~30 s of synchronous buffer MakeResident stalls)
     VICTORY_WAIT_RESIDENT = 'textures'
-    # Shader writes into big write-combined copies stay on the card (-5 ms a frame)
+    # Shader writes into big write-combined & non-coherent copies stay on the card (also under HW_RT=1: Darner #214
+    # proved async write-back of WC skinned vertex/cloth memory causes 1-frame vertex explosions; HwRtManager::emit_postbuild
+    # still reaches CPU explicitly via Shadow::gpu_writes_back).
     VICTORY_WC_NO_BACK = '1'; VICTORY_WC_NO_BACK_MIN_KB = '1024'
+    VICTORY_HWRT_WC_NO_BACK = '2'; VICTORY_NONCOHERENT_NO_BACK = '1'
     # The title's page-mapping copies kept without Windows views (no cutscene freezes at scene cuts)
     VICTORY_SOFT_VIEWS = 'copies'
     # Textures: keep 12 GB VRAM safely below DXGI budget while avoiding transient RT aliasing glitches (#1889/#1976/#2139)
+    # 78% room line accounts for HEAP_TWIN's untracked 174 MB ReBAR heap + HW_RT BLAS headroom.
     VICTORY_ALIAS_TARGETS = '0'
     VICTORY_TEXTURE_POOL = '1'; VICTORY_RIPE_BLOCKS = '2'; VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_TEXTURE_CATCHUP = '0'
-    VICTORY_TEXTURE_STAGE_MS = '12'; VICTORY_LEVELS_ON_DEMAND = '0'; VICTORY_TEXTURE_ROOM_PERCENT = '82'
+    VICTORY_TEXTURE_STAGE_MS = '12'; VICTORY_LEVELS_ON_DEMAND = '0'; VICTORY_TEXTURE_ROOM_PERCENT = '78'
     VICTORY_TEXTURE_SOFT_MB = '4096'; VICTORY_TEXTURE_KEEP_FREE_MB = '512'; VICTORY_SWEEP_PRESSED_MS = '3000'
     VICTORY_TEXTURE_HASH_EVERY = '64'; VICTORY_TEXTURE_TURN_SPREAD = '1'; VICTORY_TEXTURE_FAST_QUEUE = '1'
     VICTORY_PRELUDE_UPLOADS = '1'; VICTORY_SHOW_NEW_LATER = '1'; VICTORY_POOL_SMALL = '0'; VICTORY_TABLED_REREAD = '1'
@@ -193,7 +199,6 @@ if ($Dlss -ne 'off') {
         if ($settings.VICTORY_FRAMEGEN -eq '1') {
             $settings.VICTORY_TEXTURE_ROOM_PERCENT = if ($FrameGen -and $timesWanted -gt 2) { '72' } elseif ($FrameGen) { '76' } else { '78' }
             $settings.VICTORY_HWRT_BLAS_SHARE_PCT = '10'
-            $settings.VICTORY_CARD_WINDOWS_MB = '512'
         }
     } else {
         Write-Host "No NVIDIA files in ${sl}: running without DLSS and frame generation. Get-NVIDIA-DLSS.cmd in the"
@@ -217,7 +222,6 @@ if ($FgType -ne 'dlss' -and ($FrameGen -or ($FrameGenReady -and -not $NoFrameGen
     if (-not $settings.VICTORY_FRAMEGEN_X) { $settings.VICTORY_FRAMEGEN_X = if ($FrameGen) { [string]$timesWanted } else { '0' } }
     $settings.VICTORY_TEXTURE_ROOM_PERCENT = if ($FrameGen) { '76' } else { '78' }
     $settings.VICTORY_HWRT_BLAS_SHARE_PCT = '10'
-    $settings.VICTORY_CARD_WINDOWS_MB = '512'
 }
 if ($FixedStep) { $settings.VICTORY_FRAME_INTERVAL_US = [string][int][math]::Round(1000000 / $fpsWanted) }
 elseif ($fpsWanted -ge 1000) {

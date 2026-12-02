@@ -3309,16 +3309,24 @@ fn wc_no_back() -> bool {
 
 /// Under `VICTORY_HW_RT=1`, whether `VICTORY_WC_NO_BACK=1` leaves `>= min`
 /// write-combined shader writes on the card (`VICTORY_HWRT_WC_NO_BACK`:
-/// `1` default: leaves them unless a smaller sub-buffer copy overlaps the
-/// range; `2`: leaves all `>= min` WC shader writes; `0`: copies all back).
-/// PR #4759.
+/// `2` or `VICTORY_WC_NO_BACK_RT=1`: leaves all `>= min` WC shader writes so
+/// async readback cannot overwrite live skinned vertex/cloth buffers while
+/// `HwRtManager::emit_postbuild` still reaches the CPU via `gpu_writes_back`;
+/// `1`: copies back overlapping smaller sub-buffers; `0`: copies all back).
+/// PR #4759 / Darner #214.
 fn hwrt_wc_mode() -> u8 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| {
-        std::env::var("VICTORY_HWRT_WC_NO_BACK")
+        if let Some(mode) = std::env::var("VICTORY_HWRT_WC_NO_BACK")
             .ok()
             .and_then(|v| v.trim().parse::<u8>().ok())
-            .unwrap_or(1)
+        {
+            return mode;
+        }
+        if std::env::var_os("VICTORY_WC_NO_BACK_RT").is_some_and(|v| v == "1") {
+            return 2;
+        }
+        1
     })
 }
 

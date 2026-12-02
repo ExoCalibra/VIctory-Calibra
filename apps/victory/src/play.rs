@@ -104,12 +104,15 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_HWRT_BLAS_SHARE_PCT", "10"),
     ("VICTORY_HWRT_LEASE_SPARE_MB", "64"),
     ("VICTORY_CARD_ROOM_CAP_MB", "128"),
-    // Shader writes into big write-combined copies stay on the card
+    // Shader writes into big write-combined & non-coherent copies stay on the card (also under HW_RT=1:
+    // Darner #214 proved async write-back of WC skinned vertex/cloth memory causes 1-frame vertex explosions)
     ("VICTORY_WC_NO_BACK", "1"),
     ("VICTORY_WC_NO_BACK_MIN_KB", "1024"),
+    ("VICTORY_HWRT_WC_NO_BACK", "2"),
+    ("VICTORY_NONCOHERENT_NO_BACK", "1"),
     // The title's page-mapping copies kept without Windows views
     ("VICTORY_SOFT_VIEWS", "copies"),
-    // Textures: keep 12 GB VRAM safely below DXGI budget (82% room line prevents WDDM PCIe paging)
+    // Textures: keep 12 GB VRAM safely below DXGI budget (78% room line accounts for HEAP_TWIN's untracked 174 MB + HW_RT)
     ("VICTORY_ALIAS_TARGETS", "0"),
     ("VICTORY_TEXTURE_POOL", "1"),
     ("VICTORY_RIPE_BLOCKS", "2"),
@@ -117,7 +120,7 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_TEXTURE_CATCHUP", "0"),
     ("VICTORY_TEXTURE_STAGE_MS", "12"),
     ("VICTORY_LEVELS_ON_DEMAND", "0"),
-    ("VICTORY_TEXTURE_ROOM_PERCENT", "82"),
+    ("VICTORY_TEXTURE_ROOM_PERCENT", "78"),
     ("VICTORY_PRELUDE_UPLOADS", "1"),
     ("VICTORY_SHOW_NEW_LATER", "1"),
     ("VICTORY_POOL_SMALL", "0"),
@@ -1174,7 +1177,7 @@ mod tests {
         // frame generation off and not made ready: no swap chain of Streamline's, baseline 82% VRAM cap
         assert!(!s.contains_key("VICTORY_FRAMEGEN") && !s.contains_key("VICTORY_FRAMEGEN_X"));
         assert!(!s.contains_key("VICTORY_FSR_FRAMEGEN"));
-        assert_eq!(get("VICTORY_TEXTURE_ROOM_PERCENT"), Some("82"));
+        assert_eq!(get("VICTORY_TEXTURE_ROOM_PERCENT"), Some("78"));
         // ready, off, with a little memory held back for it, when asked
         let mut o = options();
         o.framegen_ready = true;
@@ -1195,7 +1198,7 @@ mod tests {
         assert_eq!(get("VICTORY_MENU_DLSS"), Some("off"));
         // nor FSR 3 frame generation, off and not made ready
         assert!(!s.contains_key("VICTORY_FSR_FRAMEGEN") && !s.contains_key("VICTORY_FRAMEGEN_X"));
-        assert_eq!(get("VICTORY_TEXTURE_ROOM_PERCENT"), Some("82"));
+        assert_eq!(get("VICTORY_TEXTURE_ROOM_PERCENT"), Some("78"));
         assert_eq!(get("VICTORY_MENU_FG_TYPE"), Some("auto"));
         // nor when asked: made ready without DLSS, the title's own FidelityFX check stopped the
         // game (#331, #459)
