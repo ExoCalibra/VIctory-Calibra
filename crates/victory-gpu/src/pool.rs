@@ -75,6 +75,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
             pool.reclaim(tick, buffers_limit, true);
         }
     }
+    crate::card_pool::trim();
     if stats_on() {
         static ASKED: AtomicU64 = AtomicU64::new(0);
         if ASKED.fetch_add(1, Ordering::Relaxed).is_multiple_of(5) {
@@ -286,6 +287,9 @@ struct Block<B> {
     /// Being actively compacted (`VICTORY_POOL_MOVE=1`): skipped for new
     /// placements unless no non-draining block has room.
     draining: bool,
+    /// Cooldown timestamp (`now()` ms) after `move_out` finds zero movable
+    /// textures in this block so other fragmented blocks get compacted instead.
+    stuck_until: u64,
 }
 
 struct Pool<B> {
@@ -456,6 +460,7 @@ impl<B: Clone> Pool<B> {
             made,
             since: crate::host::now_ms(),
             draining: false,
+            stuck_until: 0,
         });
         self.free_bytes += BLOCK;
         i
@@ -643,44 +648,87 @@ pub(crate) fn texture_room() -> u64 {
     lock(&TEXTURES).free_bytes
 }
 
-/// Marks up to `max_drain` fragmented non-empty texture pool blocks (having at
-/// least half of their 64 MiB free) as draining so new placements go elsewhere
-/// and `resource::move_out` (`VICTORY_POOL_MOVE=1`) can compact their remaining
-/// live textures out and return whole blocks to Windows.
+/// Marks up to `max_drain` fragmented non-empty texture pool blocks as draining
+/// so new placements go elsewhere and `resource::move_out` (`VICTORY_POOL_MOVE=1`)
+/// can compact their remaining live textures out and return whole blocks to Windows.
 pub(crate) fn pick_draining_blocks(max_drain: usize) -> Vec<usize> {
-    const MIN_POOL_FREE: u64 = 256 << 20;
-    const MIN_BLOCK_FREE: u64 = BLOCK / 2;
     let mut pool = lock(&TEXTURES);
-    if pool.free_bytes < MIN_POOL_FREE || max_drain == 0 {
-        return Vec::new();
+    pool.pick_draining_at(max_drain, now())
+}
+
+/// Releases the `draining` mark on blocks where `resource::move_out` scanned all
+/// live textures and found zero movable entries, placing them on a 30-second
+/// cooldown so compaction moves on to other sparse 64 MiB blocks instead of
+/// stalling indefinitely.
+pub(crate) fn unmark_stuck_draining(stuck: &[usize]) {
+    if stuck.is_empty() {
+        return;
     }
-    let mut draining: Vec<usize> = Vec::new();
-    let mut candidates: Vec<(u64, usize)> = Vec::new();
-    for (i, b) in pool.blocks.iter().enumerate() {
-        let Some(block) = b else { continue };
-        if block.free.whole(BLOCK) {
-            continue;
+    const COOLDOWN_MS: u64 = 30_000;
+    let until = now().saturating_add(COOLDOWN_MS);
+    let mut pool = lock(&TEXTURES);
+    pool.unmark_stuck(stuck, until);
+}
+
+impl<B: Clone> Pool<B> {
+    fn pick_draining_at(&mut self, max_drain: usize, tick: u64) -> Vec<usize> {
+        const MIN_POOL_FREE: u64 = 256 << 20;
+        if self.free_bytes < MIN_POOL_FREE || max_drain == 0 {
+            return Vec::new();
         }
-        if block.draining {
-            draining.push(i);
-            continue;
-        }
-        let free: u64 = block.free.0.values().copied().sum();
-        if free >= MIN_BLOCK_FREE {
-            candidates.push((free, i));
-        }
-    }
-    if draining.len() < max_drain && !candidates.is_empty() {
-        // Drain the sparsest blocks first (most free bytes = fewest textures to move).
-        candidates.sort_unstable_by(|a, b| b.0.cmp(&a.0));
-        for (_, i) in candidates.into_iter().take(max_drain - draining.len()) {
-            if let Some(block) = pool.blocks[i].as_mut() {
-                block.draining = true;
+        // Under heavy fragmentation (>= 512 MiB / 768 MiB trapped across sparse
+        // 64 MiB blocks), widen draining concurrency and threshold so whole
+        // blocks actually empty and return VRAM to Windows.
+        let eff_max = if self.free_bytes >= 512 << 20 {
+            max_drain.max(4)
+        } else {
+            max_drain
+        };
+        let min_block_free = if self.free_bytes >= 768 << 20 {
+            BLOCK * 3 / 8
+        } else {
+            BLOCK / 2
+        };
+        let mut draining: Vec<usize> = Vec::new();
+        let mut candidates: Vec<(u64, usize)> = Vec::new();
+        for (i, b) in self.blocks.iter().enumerate() {
+            let Some(block) = b else { continue };
+            if block.free.whole(BLOCK) {
+                continue;
+            }
+            if block.draining {
                 draining.push(i);
+                continue;
+            }
+            if tick < block.stuck_until {
+                continue;
+            }
+            let free: u64 = block.free.0.values().copied().sum();
+            if free >= min_block_free {
+                candidates.push((free, i));
+            }
+        }
+        if draining.len() < eff_max && !candidates.is_empty() {
+            // Drain the sparsest blocks first (most free bytes = fewest textures to move).
+            candidates.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+            for (_, i) in candidates.into_iter().take(eff_max - draining.len()) {
+                if let Some(block) = self.blocks[i].as_mut() {
+                    block.draining = true;
+                    draining.push(i);
+                }
+            }
+        }
+        draining
+    }
+
+    fn unmark_stuck(&mut self, stuck: &[usize], until: u64) {
+        for &i in stuck {
+            if let Some(block) = self.blocks.get_mut(i).and_then(Option::as_mut) {
+                block.draining = false;
+                block.stuck_until = until;
             }
         }
     }
-    draining
 }
 
 /// The widest free range of the texture blocks now: a texture no wider is
@@ -2034,5 +2082,28 @@ mod tests {
         t.give(512, 256);
         assert_eq!(t.take(128, 1), Some(0));
         assert_eq!(t.take(128, 256), Some(512));
+    }
+
+    #[test]
+    fn stuck_draining_blocks_yield_to_other_sparse_blocks() {
+        let mut pool: Pool<u32> = Pool::new(8);
+        // Create 6 blocks each ~3/4 empty (48 MiB free, 16 MiB held): total free = 288 MiB.
+        for id in 0..6u32 {
+            let i = pool.add(id, 0);
+            let b = pool.blocks[i].as_mut().unwrap();
+            assert_eq!(b.free.take(16 << 20, 1), Some(0));
+            pool.free_bytes -= 16 << 20;
+        }
+        let first = pool.pick_draining_at(2, 1_000);
+        assert_eq!(first.len(), 2);
+        // Mark those 2 stuck until t = 31_000: next pick must skip them and pick 2 others.
+        pool.unmark_stuck(&first, 31_000);
+        let next = pool.pick_draining_at(2, 2_000);
+        assert_eq!(next.len(), 2);
+        assert!(next.iter().all(|b| !first.contains(b)), "stuck blocks must be skipped during cooldown");
+        // After cooldown expires, previously stuck blocks are eligible again once others clear.
+        pool.unmark_stuck(&next, 60_000);
+        let after = pool.pick_draining_at(2, 32_000);
+        assert_eq!(after.len(), 2);
     }
 }

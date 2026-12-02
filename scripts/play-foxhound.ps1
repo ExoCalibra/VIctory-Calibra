@@ -119,12 +119,13 @@ $settings = @{
     VICTORY_TEXSPK_PASS_MS = '8'; VICTORY_PASSES_HOT = '1'; VICTORY_HELPER_PRIORITY = '1'; VICTORY_SPARE_SCALE = '1'
     # Wave 5 Stage 2 CPU/streaming/HWRT tuning: merge solo command-list submits, cross-queue wait borrow,
     # texture pool compaction, 32-slot streaming ring & 2x texture job caps, oldest/costliest-first
-    # DirectStorage ordering with exact worker wakeups, and 14% HWRT BLAS budget share (10% when FG is active).
+    # DirectStorage ordering with exact worker wakeups, and 10% HWRT BLAS budget share (~1.08 GB on 12 GB,
+    # keeping ~1.9 GB VRAM headroom for driver + DLSS + TLAS so long sessions never hit 95%+ OOM).
     VICTORY_TITLE_SUBMIT_MERGE = '1'; VICTORY_JOIN_BORROW = '1'
     VICTORY_POOL_MOVE = '1'; VICTORY_POOL_MOVE_MB = '256'
     VICTORY_TITLE_STREAM_RING = '32'; VICTORY_TITLE_TEX_JOB_CAPS = '2'
     VICTORY_DSTORAGE_ORDER = 'oldest'; VICTORY_DSTORAGE_WAKE = 'one'
-    VICTORY_HWRT_BLAS_SHARE_PCT = '14'; VICTORY_HWRT_LEASE_SPARE_MB = '128'
+    VICTORY_HWRT_BLAS_SHARE_PCT = '10'; VICTORY_HWRT_LEASE_SPARE_MB = '64'
     VICTORY_CARD_ROOM_CAP_MB = '128'
     # Wait residency on texture heaps/textures only (eliminates ~30 s of synchronous buffer MakeResident stalls)
     VICTORY_WAIT_RESIDENT = 'textures'
@@ -135,7 +136,7 @@ $settings = @{
     # Textures: keep 12 GB VRAM safely below DXGI budget while avoiding transient RT aliasing glitches (#1889/#1976/#2139)
     VICTORY_ALIAS_TARGETS = '0'
     VICTORY_TEXTURE_POOL = '1'; VICTORY_RIPE_BLOCKS = '0'; VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_TEXTURE_CATCHUP = '0'
-    VICTORY_TEXTURE_STAGE_MS = '12'; VICTORY_LEVELS_ON_DEMAND = '0'; VICTORY_TEXTURE_ROOM_PERCENT = '85'
+    VICTORY_TEXTURE_STAGE_MS = '12'; VICTORY_LEVELS_ON_DEMAND = '0'; VICTORY_TEXTURE_ROOM_PERCENT = '82'
     VICTORY_TEXTURE_SOFT_MB = '4096'; VICTORY_TEXTURE_KEEP_FREE_MB = '512'; VICTORY_SWEEP_PRESSED_MS = '3000'
     VICTORY_TEXTURE_HASH_EVERY = '64'; VICTORY_TEXTURE_TURN_SPREAD = '1'; VICTORY_TEXTURE_FAST_QUEUE = '1'
     VICTORY_PRELUDE_UPLOADS = '1'; VICTORY_SHOW_NEW_LATER = '1'; VICTORY_POOL_SMALL = '0'; VICTORY_TABLED_REREAD = '1'

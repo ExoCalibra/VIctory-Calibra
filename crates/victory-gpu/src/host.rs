@@ -12113,6 +12113,33 @@ impl Batch {
                 Self::update(shadow, from, to);
             }
         } else {
+            // When `prefilter` dropped unchanged spans up front, every entry in
+            // `work_spans` is a real dirty copy (typically 20-60/flush). Partition
+            // large copies (>= 64 KiB, largest first) as dedicated single items so
+            // they never tail-straggle, and scale the chunk size down to spread
+            // remaining dirty spans across all worker threads instead of starving
+            // on a coarse `VICTORY_WIDE_CHUNK=64` sized for unfiltered no-op spans.
+            let (single_copies, chunk) = if prefilter && !work_spans.is_empty() {
+                const LARGE_SPAN: usize = 64 << 10;
+                let mut large_end = 0usize;
+                for i in 0..work_spans.len() {
+                    if work_spans[i].2.saturating_sub(work_spans[i].1) >= LARGE_SPAN {
+                        work_spans.swap(large_end, i);
+                        large_end += 1;
+                    }
+                }
+                if large_end > 1 {
+                    work_spans[..large_end].sort_unstable_by(|a, b| {
+                        b.2.saturating_sub(b.1).cmp(&a.2.saturating_sub(a.1))
+                    });
+                }
+                let small = work_spans.len() - large_end;
+                let workers = crate::shadow::wide_threads() + 1;
+                let adaptive = small.div_ceil(workers * 2).max(1);
+                (large_end, crate::shadow::wide_chunk().min(adaptive))
+            } else {
+                (0, crate::shadow::wide_chunk())
+            };
             // Share `self.spans` behind a single Arc so thousands of per-copy
             // Arc::clone/drop refcount bounces never hit the submitting thread.
             let shared_spans = std::sync::Arc::new(std::mem::take(&mut self.spans));
@@ -12124,8 +12151,8 @@ impl Batch {
             };
             crate::shadow::wide_chunks_from(
                 work_spans.len() + due_len,
-                due_len,
-                crate::shadow::wide_chunk(),
+                due_len + single_copies,
+                chunk,
                 move |start_idx, end_idx| {
                     if start_idx < due_len {
                         for item in &due[start_idx..end_idx.min(due_len)] {

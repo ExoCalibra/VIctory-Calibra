@@ -2196,7 +2196,7 @@ pub(crate) fn wait_spin() -> u64 {
 /// Worked out once (`foxhound@f00857a4`, `Leslie-d-a@53bcfc6e`):
 /// `available_parallelism` asks Windows every time, and this is queried
 /// several times per refresh.
-fn wide_threads() -> usize {
+pub(crate) fn wide_threads() -> usize {
     static THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *THREADS.get_or_init(|| {
         let asked = std::env::var("VICTORY_WIDE_THREADS")

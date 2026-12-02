@@ -4362,8 +4362,11 @@ fn move_out(draining: &[usize], all: &std::collections::BTreeSet<usize>) {
     let budget = pool_move_bytes();
     let (mut bytes, mut n) = (0u64, 0u64);
     let mut starts = Vec::new();
+    let mut moved_in = vec![false; draining.len()];
+    let mut hit_budget = false;
     for &at in all.iter() {
         if bytes >= budget {
+            hit_budget = true;
             break;
         }
         // SAFETY: caller holds the global texture table lock `all`.
@@ -4374,12 +4377,14 @@ fn move_out(draining: &[usize], all: &std::collections::BTreeSet<usize>) {
         let Ok(mut made) = r.host.made.try_lock() else {
             continue;
         };
-        let inside = made.as_ref().is_some_and(|(host, twin)| {
-            twin.is_none() && host.pool_block.is_some_and(|b| draining.contains(&b))
+        let block_pos = made.as_ref().and_then(|(host, twin)| {
+            twin.is_none()
+                .then(|| host.pool_block.and_then(|b| draining.iter().position(|&d| d == b)))
+                .flatten()
         });
-        if !inside {
+        let Some(pos) = block_pos else {
             continue;
-        }
+        };
         crate::texture::unstage(at as This);
         r.host.grown.store(true, Relaxed);
         if let Some(old) = made.take() {
@@ -4389,8 +4394,23 @@ fn move_out(draining: &[usize], all: &std::collections::BTreeSet<usize>) {
                 .unwrap_or_else(|e| e.into_inner())
                 .push((crate::host::moment(), old));
         }
+        moved_in[pos] = true;
         n += 1;
         starts.push(r.data() as u64);
+    }
+    // If we scanned every live texture without hitting the byte cap, any
+    // draining block that yielded zero movable textures holds only unmovable
+    // entries (e.g. host-written or twin-backed): release its draining slot so
+    // compaction immediately moves on to other fragmented 64 MiB blocks.
+    if !hit_budget {
+        let stuck: Vec<usize> = draining
+            .iter()
+            .zip(&moved_in)
+            .filter_map(|(&b, &moved)| (!moved).then_some(b))
+            .collect();
+        if !stuck.is_empty() {
+            crate::pool::unmark_stuck_draining(&stuck);
+        }
     }
     if n == 0 {
         return;
