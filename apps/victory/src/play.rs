@@ -72,7 +72,6 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_PRESENT_PACE", "0"),
     ("VICTORY_WAIT_RESIDENT", "textures"),
     // 12 GB VRAM buffer/residency caps & Wave 5 indirect/UAV pooling
-    ("VICTORY_CARD_WINDOWS_MB", "768"),
     ("VICTORY_CARD_BUFFERS_MIN_KB", "256"),
     ("VICTORY_RESIDENCY_HIGH", "1"),
     ("VICTORY_CARD_POOL", "1"),

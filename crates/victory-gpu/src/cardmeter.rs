@@ -77,6 +77,8 @@ struct Meter {
     /// Persistently mapped `*mut u64` of length `2 * PAIRS`.
     back: usize,
     cursor: AtomicUsize,
+    /// Monotonic cursor up to which `ResolveQueryData` has been recorded.
+    resolved_cursor: AtomicUsize,
     /// `0` = free, `RESERVED` = recording, else encoded [`MeterKey`].
     slot_keys: Box<[AtomicU64]>,
     /// Frame number when the slot was claimed, used to reclaim slots from
@@ -94,11 +96,13 @@ unsafe impl Sync for Meter {}
 
 static ENABLED: OnceLock<bool> = OnceLock::new();
 static WINDOW_FRAMES: OnceLock<u64> = OnceLock::new();
+static SAMPLE_EVERY: OnceLock<u64> = OnceLock::new();
 static METER: OnceLock<Option<Meter>> = OnceLock::new();
 
 #[derive(Default)]
 struct HarvestState {
     started_frame: Option<u64>,
+    sampled_frames: u64,
     accum: HashMap<u64, (u64, u64)>,
 }
 
@@ -108,6 +112,16 @@ static HARVEST: Mutex<Option<HarvestState>> = Mutex::new(None);
 #[inline]
 pub(crate) fn on() -> bool {
     *ENABLED.get_or_init(|| std::env::var_os("VICTORY_CARD_METER").is_some_and(|v| v == "1"))
+}
+
+fn sample_every_frames() -> u64 {
+    *SAMPLE_EVERY.get_or_init(|| {
+        std::env::var("VICTORY_CARD_METER_EVERY")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&n| n >= 1)
+            .unwrap_or(8)
+    })
 }
 
 fn report_every_frames() -> u64 {
@@ -178,6 +192,7 @@ fn make_meter(h: &Host) -> windows::core::Result<Meter> {
         buffer,
         back: back as usize,
         cursor: AtomicUsize::new(0),
+        resolved_cursor: AtomicUsize::new(0),
         slot_keys: slot_keys.into_boxed_slice(),
         slot_frames: slot_frames.into_boxed_slice(),
         dropped: AtomicU64::new(0),
@@ -199,8 +214,12 @@ fn begin_slow(list: &ID3D12GraphicsCommandList, key: MeterKey) -> Option<Span> {
     if encoded_key == 0 {
         return None;
     }
-    let meter = get()?;
     let frame = crate::frame::current();
+    let every = sample_every_frames();
+    if every > 1 && !frame.is_multiple_of(every) {
+        return None;
+    }
+    let meter = get()?;
     for _ in 0..4 {
         let idx = meter.cursor.fetch_add(1, Ordering::Relaxed) & (PAIRS - 1);
         if meter.slot_keys[idx]
@@ -240,22 +259,65 @@ fn end_slow(list: &ID3D12GraphicsCommandList, span: Span) {
     let Some(meter) = get() else {
         return;
     };
-    let q0 = 2 * span.idx;
-    let q1 = q0 + 1;
-    // SAFETY: `list` is open on the caller thread, `q0..q0+2` belong exclusively
-    // to `span`, and `meter.buffer` holds `2 * PAIRS * 8` bytes.
+    let q1 = 2 * span.idx + 1;
+    // SAFETY: `list` is open on the caller thread and `q1` belongs exclusively
+    // to `span`. `ResolveQueryData` is batched once per frame in `resolve_on`
+    // instead of inline per draw (inline resolve caused ~6,500 WFI drains/frame).
     unsafe {
         list.EndQuery(&meter.heap, D3D12_QUERY_TYPE_TIMESTAMP, q1);
+    }
+    meter.slot_keys[span.idx as usize].store(span.encoded_key, Ordering::Release);
+}
+
+/// Records a single batched `ResolveQueryData` (at most 2 calls on ring wrap)
+/// on the Direct-queue present list for all timestamp pairs claimed since the
+/// last resolve.
+#[inline]
+pub(crate) fn resolve_on(list: &ID3D12GraphicsCommandList) {
+    if !on() {
+        return;
+    }
+    resolve_on_slow(list);
+}
+
+#[cold]
+fn resolve_on_slow(list: &ID3D12GraphicsCommandList) {
+    let Some(meter) = get() else {
+        return;
+    };
+    let cur = meter.cursor.load(Ordering::Acquire);
+    let prev = meter.resolved_cursor.swap(cur, Ordering::AcqRel);
+    let delta = cur.wrapping_sub(prev);
+    if delta == 0 {
+        return;
+    }
+    let count = delta.min(PAIRS);
+    let start_pair = prev & (PAIRS - 1);
+    let first_pairs = count.min(PAIRS - start_pair);
+    let second_pairs = count - first_pairs;
+    // SAFETY: `list` is open on the Direct queue and `meter.buffer` holds `2 * PAIRS * 8` bytes.
+    unsafe {
+        let q_start = (2 * start_pair) as u32;
+        let q_count = (2 * first_pairs) as u32;
         list.ResolveQueryData(
             &meter.heap,
             D3D12_QUERY_TYPE_TIMESTAMP,
-            q0,
-            2,
+            q_start,
+            q_count,
             &meter.buffer,
-            u64::from(q0) * 8,
+            u64::from(q_start) * 8,
         );
+        if second_pairs > 0 {
+            list.ResolveQueryData(
+                &meter.heap,
+                D3D12_QUERY_TYPE_TIMESTAMP,
+                0,
+                (2 * second_pairs) as u32,
+                &meter.buffer,
+                0,
+            );
+        }
     }
-    meter.slot_keys[span.idx as usize].store(span.encoded_key, Ordering::Release);
 }
 
 /// Harvests resolved GPU timestamps once per presented frame and logs a ranked
@@ -278,6 +340,10 @@ fn on_frame_slow(h: &Host, frame: u64) {
     let mut guard = HARVEST.lock().unwrap_or_else(|e| e.into_inner());
     let state = guard.get_or_insert_with(HarvestState::default);
     let start_frame = *state.started_frame.get_or_insert(frame);
+    let every = sample_every_frames();
+    if every == 1 || frame.is_multiple_of(every) {
+        state.sampled_frames = state.sampled_frames.saturating_add(1);
+    }
     let base_ptr = meter.back as *mut u64;
 
     for idx in 0..PAIRS {
@@ -331,7 +397,7 @@ fn on_frame_slow(h: &Host, frame: u64) {
         return;
     }
 
-    let frames_f = elapsed_frames.max(1) as f64;
+    let frames_f = state.sampled_frames.max(1) as f64;
     let ms_per_tick = 1_000.0 / (freq as f64);
     let mut title_ticks = 0u64;
     let mut title_calls = 0u64;
@@ -387,6 +453,7 @@ fn on_frame_slow(h: &Host, frame: u64) {
     );
 
     state.accum.clear();
+    state.sampled_frames = 0;
     state.started_frame = Some(frame);
 }
 

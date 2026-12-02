@@ -14307,6 +14307,7 @@ impl Host {
             p.advisor.draw(self, copy, &back, (width, height), format, p.notice.showing());
             p.menu.draw(self, copy, &back, (width, height), format);
             p.controls_menu.draw(self, copy, &back, (width, height), format);
+            crate::cardmeter::resolve_on(list);
             #[cfg(not(feature = "diagnostics"))]
             let _ = frame;
             if composed {
