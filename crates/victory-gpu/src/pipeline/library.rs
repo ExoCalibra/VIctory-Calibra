@@ -626,6 +626,11 @@ pub(crate) fn pipeline(
     let began = std::time::Instant::now();
     let loaded = {
         let _all = one_call();
+        // Share the saving lock with stores so `LoadPipeline` never runs
+        // concurrently with `GetSerializedSize()` / `Serialize()` on drivers
+        // (NVIDIA) where serialization and lazy pipeline deserialization touch
+        // shared library state. Parallel worker loads remain fully concurrent.
+        let _stores = library.saving.read().unwrap_or_else(|e| e.into_inner());
         let _one = same_name(name);
         let _call = call("load", name);
         load(&library.library, PCWSTR(wide.as_ptr()))
@@ -763,13 +768,12 @@ pub(crate) fn save(now: bool) {
     const SAVE_EVERY_PRESSURED: std::time::Duration = std::time::Duration::from_secs(600);
     let (Some(dir), Some(library)) = (DIR.get(), library()) else { return };
     {
-        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let last = LAST.lock().unwrap_or_else(|e| e.into_inner());
         let base = save_every(SAVED.load(Ordering::Relaxed).max(BLOB.load(Ordering::Relaxed)));
         let every = if crate::residency::pressured() { SAVE_EVERY_PRESSURED.max(base) } else { base };
         if !now && last.is_some_and(|t| t.elapsed() < every) {
             return;
         }
-        *last = Some(std::time::Instant::now());
     }
     if let Err(e) = std::fs::create_dir_all(dir) {
         tracing::warn!(error = %e, "host pipeline library not saved");
@@ -784,8 +788,19 @@ pub(crate) fn save(now: bool) {
     // of the library again: run 60's second save).
     let bytes = {
         let _all = one_call();
-        // No store between asking the size and writing; loads go on.
-        let _alone = library.saving.write().unwrap_or_else(|e| e.into_inner());
+        // Exclusive lock: neither loads nor stores run during `GetSerializedSize`
+        // + `Serialize`. Periodic background saves (`!now`) skip cleanly when
+        // workers are actively loading/storing instead of stalling a burst.
+        let _alone = if now {
+            library.saving.write().unwrap_or_else(|e| e.into_inner())
+        } else {
+            match library.saving.try_write() {
+                Ok(guard) => guard,
+                Err(std::sync::TryLockError::WouldBlock) => return,
+                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            }
+        };
+        *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
         // (Once the library was rebuilt at the end of the run, what is
         // stored later is not written over it: [`compact`].)
         let added = if COMPACTED.load(Ordering::Relaxed) { 0 } else { library.added.load(Ordering::Relaxed) };

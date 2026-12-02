@@ -126,6 +126,18 @@ const ABOUT_S_RES: [&str; 3] = [
     "OTHER THAN 720 NEEDS DLSS: 720 QUALITY, 626 BALANCED, 540",
     "PERFORMANCE, 360 ULTRA PERF. NO DLAA: IT STOPS THE GAME.",
 ];
+const RT_PRESET: &str = "VICTORY_RT_PRESET";
+const ABOUT_RT_PRESET: [&str; 3] = [
+    "TUNES SERIES X GI RAY TRACING PRESET 1 (NEEDS RESTART).",
+    "BALANCED: HALF RAYS. PERFORMANCE: QUARTER-RES RT TARGETS.",
+    "SERIES S ALREADY USES THE LIGHTER PRESET 0 BY DEFAULT.",
+];
+const LOD_SCALE: &str = "VICTORY_LOD_SCALE";
+const ABOUT_LOD_SCALE: [&str; 3] = [
+    "WORLD DETAIL DISTANCE ON BOTH SERIES X AND SERIES S.",
+    "LOWER VALUES CUT DRAW CALLS AND GPU LOAD SIGNIFICANTLY.",
+    "0.7 OR 0.5 IS BALANCED, 0.35 IS FASTEST (NEEDS RESTART).",
+];
 /// The note after the first Enter on it: the second one does it.
 const CONFIRM_PRELOAD: &str = "ENTER AGAIN: SAVE, CLOSE THE GAME AND PRELOAD";
 /// The last line of the box: where this build comes from.
@@ -180,6 +192,9 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_BVH_BUILDER", label: "RAY TRACING", values: UNSET_ON, live: false },
     // Opt-in DXR 1.1 hardware ray tracing on RT cores (off by default, crate::hwrt).
     Item { var: "VICTORY_HW_RT", label: "HARDWARE RAY TRACING", values: UNSET_ON, live: false },
+    Item { var: RT_PRESET, label: "RT PRESET", values: &[("", "STOCK"), ("balanced", "BALANCED"), ("performance", "PERFORMANCE")], live: false },
+    Item { var: LOD_SCALE, label: "LOD SCALE", values: &[("", "1.0 (STOCK)"), ("0.7", "0.7 (HIGH)"), ("0.5", "0.5 (MEDIUM)"), ("0.35", "0.35 (FAST)")], live: false },
+    Item { var: "VICTORY_SMALL_CULL", label: "SMALL OBJECT CULL", values: &[("", "1.0 (STOCK)"), ("2.0", "2.0 (LIGHT)"), ("3.0", "3.0 (FAST)")], live: false },
     // Runs by default on 32-lane hosts (foxhound 0.2.0-pre.3 fixed the dark blocks);
     // "0" (OFF) leaves them out if needed.
     Item { var: "VICTORY_WATER_LIGHT", label: "WATER LIGHT", values: &[("", "ON"), ("0", "OFF")], live: false },
@@ -576,6 +591,10 @@ impl Menu {
             ABOUT_MFG
         } else if ITEMS.get(self.at).is_some_and(|i| i.var == S_RES) {
             ABOUT_S_RES
+        } else if ITEMS.get(self.at).is_some_and(|i| i.var == RT_PRESET) {
+            ABOUT_RT_PRESET
+        } else if ITEMS.get(self.at).is_some_and(|i| i.var == LOD_SCALE) {
+            ABOUT_LOD_SCALE
         } else if ITEMS.get(self.at).is_some_and(|i| i.var == DLSS)
             && !matches!(self.values[self.at].as_str(), "" | "off")
             && std::env::var_os("VICTORY_STREAMLINE_DIR").is_none()
@@ -1140,6 +1159,10 @@ mod tests {
                     assert_eq!(about, ABOUT_MFG);
                 } else if at < ITEMS.len() && ITEMS[at].var == S_RES {
                     assert_eq!(about, ABOUT_S_RES);
+                } else if at < ITEMS.len() && ITEMS[at].var == RT_PRESET {
+                    assert_eq!(about, ABOUT_RT_PRESET);
+                } else if at < ITEMS.len() && ITEMS[at].var == LOD_SCALE {
+                    assert_eq!(about, ABOUT_LOD_SCALE);
                 } else {
                     assert!(about.iter().all(String::is_empty), "{about:?}");
                 }

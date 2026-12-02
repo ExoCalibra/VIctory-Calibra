@@ -26,12 +26,16 @@ pub mod callhook;
 #[cfg(windows)]
 mod console_insn;
 mod crash;
+pub mod detail;
 pub mod frame_rate;
+pub mod glass_ssr;
 pub mod prepare;
 pub(crate) mod publish;
 pub mod resolve;
+pub mod rt_preset;
 pub mod stream_limits;
 pub mod submit_merge;
+pub mod title_quality;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod profile;
 #[cfg(all(windows, feature = "diagnostics"))]

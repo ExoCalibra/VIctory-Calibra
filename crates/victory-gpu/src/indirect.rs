@@ -614,7 +614,8 @@ fn batch_clamp() -> Option<&'static Clamp> {
     static CLAMP: std::sync::OnceLock<Option<Clamp>> = std::sync::OnceLock::new();
     CLAMP
         .get_or_init(|| {
-            let made = host().ok_or_else(windows::core::Error::empty).and_then(|h| make_from(&h.device, batch::SOURCE));
+            let source = batch::Shape::current().source();
+            let made = host().ok_or_else(windows::core::Error::empty).and_then(|h| make_from(&h.device, &source));
             match made {
                 Ok(c) => Some(c),
                 Err(e) => {
@@ -638,21 +639,22 @@ pub(crate) fn open_batch(
     recent: &[(u64, ID3D12Resource)],
     wait: bool,
 ) -> Option<(batch::Table, ID3D12Resource)> {
+    let shape = batch::Shape::current();
     let c = batch_clamp()?;
     let budget = list.budget()?;
-    let (jobs, at) = list.scratch(batch::TABLE)?;
+    let (jobs, at) = list.scratch(shape.table())?;
     let (dst, base, before) = list.batch_place()?;
     let gpu = |b: &ID3D12Resource| {
         // SAFETY: a live buffer.
         Some(unsafe { b.GetGPUVirtualAddress() }).filter(|at| at.is_multiple_of(4))
     };
     // A source there is none of is the first again, which no job names.
-    let mut ids = [0u64; batch::SOURCES];
-    let mut sources = [gpu(source.1)?; batch::SOURCES];
-    let mut source_bufs = [source.1; batch::SOURCES];
+    let mut ids = [0u64; batch::MOST_SOURCES];
+    let mut sources = [gpu(source.1)?; batch::MOST_SOURCES];
+    let mut source_bufs = [source.1; batch::MOST_SOURCES];
     let mut source_count = 1usize;
     ids[0] = source.0;
-    let others = recent.iter().filter(|r| r.0 != source.0).take(batch::SOURCES - 1);
+    let others = recent.iter().filter(|r| r.0 != source.0).take(shape.sources - 1);
     for (i, (id, buffer)) in others.enumerate() {
         if let Some(at) = gpu(buffer) {
             // Bound, and read only if a job names it: kept alive like the
@@ -667,23 +669,24 @@ pub(crate) fn open_batch(
     crate::copystat::add(crate::copystat::C::IndirectBounded, 1);
     batch::record(
         c,
+        shape,
         &list.list,
         (&dst, before),
         budget,
-        (&source_bufs[..source_count], sources),
+        (&source_bufs[..source_count], &sources[..shape.sources]),
         jobs,
         wait,
     );
     // SAFETY: the list's own upload memory of that many bytes, 256-byte
     // aligned, until it is reset.
-    Some((unsafe { batch::Table::new(at, base, ids) }, dst))
+    Some((unsafe { batch::Table::with_jobs(at, base, &ids[..shape.sources], shape.jobs) }, dst))
 }
 
 /// The batched clamp's root signature and pipeline on `device`, for the
 /// replayer.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn batch_for(device: &ID3D12Device) -> windows::core::Result<(ID3D12RootSignature, ID3D12PipelineState)> {
-    make_from(device, batch::SOURCE).map(|c| (c.root, c.pso))
+    make_from(device, &batch::Shape::OLD.source()).map(|c| (c.root, c.pso))
 }
 
 fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
@@ -3237,7 +3240,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
             return;
         }
         let worker = compile_cs(&gpu.device, CS).expect("the worker must compile");
-        let pass = make_from(&gpu.device, batch::SOURCE).expect("the batched clamp must compile");
+        let pass = make_from(&gpu.device, &batch::Shape::OLD.source()).expect("the batched clamp must compile");
         let sig = gpu.signature(2, 12);
         for asked in [67_440u32, 115_200, 1 << 20, (1 << 20) + 1] {
             let runs = if asked > 1 << 20 { 65_535 } else { asked };
@@ -3257,7 +3260,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
                         src_ptr.cast::<u32>().add(w).write_volatile(word);
                     }
                     if batched {
-                        batch::record(&pass, &gpu.list, (&dst, D3D12_RESOURCE_STATE_COMMON), (&_budget, budget_gpu), (&[&src], [src_gpu; 4]), table_gpu, true);
+                        batch::record(&pass, batch::Shape::OLD, &gpu.list, (&dst, D3D12_RESOURCE_STATE_COMMON), (&_budget, budget_gpu), (&[&src], &[src_gpu; 4]), table_gpu, true);
                         assert_eq!(batch::Table::new(table_ptr, 0, [1, 0, 0, 0]).place(1, 0, 2), Some(0));
                     } else {
                         let to = (&dst, D3D12_RESOURCE_STATE_COMMON);
@@ -3325,7 +3328,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
         let Some(mut warp) = WarpHarness::new() else {
             return;
         };
-        let pass = make_from(&warp.device, batch::SOURCE).expect("the batched clamp must compile on WARP");
+        let pass = make_from(&warp.device, &batch::Shape::OLD.source()).expect("the batched clamp must compile on WARP");
         let kinds = [0u32, 1, 2, 10];
         let values = [0u32, 1, 3, 100, 65_535, 65_536, 1 << 20, (1 << 23) - 1, 1 << 23, 1 << 24, (1 << 26) + 1, u32::MAX];
         // Every kind with many records, in two sources.
@@ -3367,7 +3370,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
                 // SAFETY: mapped buffers; nothing runs.
                 unsafe { std::ptr::write_bytes(budget_ptr, 0, 256) };
                 if batched {
-                    batch::record(&pass, &warp.list, (&dst, D3D12_RESOURCE_STATE_COMMON), (&_budget, budget_gpu), (&[&src, &_other], [src_gpu, other_gpu, src_gpu, src_gpu]), table_gpu, true);
+                    batch::record(&pass, batch::Shape::OLD, &warp.list, (&dst, D3D12_RESOURCE_STATE_COMMON), (&_budget, budget_gpu), (&[&src, &_other], &[src_gpu, other_gpu, src_gpu, src_gpu]), table_gpu, true);
                     // SAFETY: the mapped table; the list has not run.
                     let mut table = unsafe { batch::Table::new(table_ptr, 0, [1, 2, 0, 0]) };
                     assert_eq!(table.place(1 + i as u64 % 2, offset, *kind), Some(0));
@@ -3406,7 +3409,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
         let Some(mut warp) = WarpHarness::new() else {
             return;
         };
-        let pass = make_from(&warp.device, batch::SOURCE).expect("the batched clamp must compile on WARP");
+        let pass = make_from(&warp.device, &batch::Shape::OLD.source()).expect("the batched clamp must compile on WARP");
         const BUDGET: u32 = 1 << 27;
         // 2^26 vertices each, as much as a draw is let run: two fill it.
         for (times, records, filled) in [(1u32, 3u64, 2usize), (2, 1, 1), (1, 1, 1), (3, 1, 0)] {
@@ -3415,7 +3418,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
             let (back, back_ptr, _) = warp.shared_buffer(1024);
             let (_table, table_ptr, table_gpu) = warp.shared_buffer(batch::TABLE);
             let dst = warp.default_uav(64 << 10);
-            batch::record(&pass, &warp.list, (&dst, D3D12_RESOURCE_STATE_COMMON), (&_budget, budget_gpu), (&[&_src], [src_gpu; 4]), table_gpu, true);
+            batch::record(&pass, batch::Shape::OLD, &warp.list, (&dst, D3D12_RESOURCE_STATE_COMMON), (&_budget, budget_gpu), (&[&_src], &[src_gpu; 4]), table_gpu, true);
             // SAFETY: mapped buffers, which the list has not read yet.
             let mut table = unsafe {
                 std::ptr::write_bytes(budget_ptr, 0, 256);
@@ -3460,6 +3463,107 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
                 }
             });
             assert_eq!(spent, expected, "{times} times {records}");
+        }
+    }
+
+    /// Prefix-sum scan (`VICTORY_CLAMP_SCAN=1`) and wide tables (`VICTORY_INDIRECT_BATCH_WIDE=1`)
+    /// compile, read across up to 8 sources, handle >256 jobs, and match exact budget accounting.
+    #[test]
+    fn warp_batch_scan_and_wide_match() {
+        let Some(mut warp) = WarpHarness::new() else {
+            return;
+        };
+        const BUDGET: u32 = 1 << 27;
+        for shape in [
+            batch::Shape { jobs: batch::JOBS, sources: batch::SOURCES, scan: true },
+            batch::Shape { jobs: batch::WIDE_JOBS, sources: batch::MOST_SOURCES, scan: false },
+            batch::Shape { jobs: batch::WIDE_JOBS, sources: batch::MOST_SOURCES, scan: true },
+        ] {
+            let pass = make_from(&warp.device, &shape.source())
+                .unwrap_or_else(|e| panic!("shape {shape:?} must compile on WARP: {e}"));
+            let mut srcs = Vec::new();
+            let mut src_ptrs = Vec::new();
+            let mut src_gpus = Vec::new();
+            for s in 0..shape.sources {
+                let (buf, ptr, gpu) = warp.shared_buffer(4096);
+                // SAFETY: mapped buffer, not yet read by GPU.
+                unsafe {
+                    for (w, word) in [100u32 + s as u32, 2, 1, 0].into_iter().enumerate() {
+                        ptr.cast::<u32>().add(w).write_volatile(word);
+                    }
+                    // Big record at offset 2048: 2^26 cost (first fits, second overflows BUDGET).
+                    for (w, word) in [1u32 << 22, 16, 5, 6].into_iter().enumerate() {
+                        ptr.cast::<u32>().add(512 + w).write_volatile(word);
+                    }
+                }
+                srcs.push(buf);
+                src_ptrs.push(ptr);
+                src_gpus.push(gpu);
+            }
+            let src_refs: Vec<&ID3D12Resource> = srcs.iter().collect();
+            let (_budget, budget_ptr, budget_gpu) = warp.shared_buffer(256);
+            let dst_bytes = u64::from(shape.jobs * batch::SLOT);
+            let (back, back_ptr, _) = warp.shared_buffer(dst_bytes);
+            let (_table, table_ptr, table_gpu) = warp.shared_buffer(shape.table());
+            let dst = warp.default_uav(dst_bytes);
+            // SAFETY: mapped buffers, list open, nothing running.
+            unsafe { std::ptr::write_bytes(budget_ptr, 0, 256) };
+            batch::record(
+                &pass,
+                shape,
+                &warp.list,
+                (&dst, D3D12_RESOURCE_STATE_COMMON),
+                (&_budget, budget_gpu),
+                (&src_refs, &src_gpus),
+                table_gpu,
+                true,
+            );
+            let ids: Vec<u64> = (1..=shape.sources as u64).collect();
+            // SAFETY: mapped upload table of `shape.table()` bytes.
+            let mut table = unsafe { batch::Table::with_jobs(table_ptr, 0, &ids, shape.jobs) };
+            // Place one record from every source (tests sources 0..shape.sources), then
+            // push past 256 jobs on wide shapes, then overflow budget on the last record.
+            let small_jobs: usize = if shape.jobs > 256 { 300 } else { shape.sources };
+            let mut expected_small = 0u32;
+            for j in 0..small_jobs {
+                let s = j % shape.sources;
+                let off = if j < shape.sources { 0 } else { ((j / shape.sources) * 16) as u64 };
+                if off > 0 {
+                    // Populate unique draw record at `off` in source `s`.
+                    unsafe {
+                        let base = src_ptrs[s].cast::<u32>().add((off / 4) as usize);
+                        base.write_volatile(100 + s as u32);
+                        base.add(1).write_volatile(2);
+                        base.add(2).write_volatile(1);
+                        base.add(3).write_volatile(0);
+                    }
+                }
+                let at = table.place(ids[s], off, 0).expect("job fits in table");
+                assert_eq!(at, j as u64 * u64::from(batch::SLOT));
+                expected_small += (100 + s as u32) * 2;
+            }
+            // Add two 2^26 draws: first fits, second overflows (because expected_small > 0).
+            let big1 = table.place(ids[0], 2048, 0).expect("big1 fits");
+            let big2 = table.place(ids[1], 2048, 0).expect("big2 fits");
+            unsafe {
+                warp.list.ResourceBarrier(&[transition(&dst, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                warp.list.CopyBufferRegion(&back, 0, &dst, 0, dst_bytes);
+            }
+            warp.submit_and_wait();
+            let word_at = |byte_off: u64| unsafe { back_ptr.cast::<u32>().add(byte_off as usize / 4).read_volatile() };
+            for s in 0..shape.sources {
+                assert_eq!(word_at(s as u64 * u64::from(batch::SLOT)), 100 + s as u32, "shape {shape:?} src {s}");
+            }
+            assert_eq!(word_at(big1), 1 << 22, "shape {shape:?} big1 fits");
+            assert_eq!(word_at(big2), 0, "shape {shape:?} big2 overflows budget");
+            let spent = unsafe { budget_ptr.cast::<u32>().read_volatile() };
+            let refused = unsafe { budget_ptr.cast::<u32>().add(3).read_volatile() };
+            assert_eq!(refused, 1, "shape {shape:?} refused count");
+            if shape.scan || super::rest() != 0 {
+                assert_eq!(spent, BUDGET, "shape {shape:?} saturates budget on overflow");
+            } else {
+                assert_eq!(spent, expected_small + (1 << 26), "shape {shape:?} spent");
+            }
         }
     }
 
@@ -3634,7 +3738,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
             return;
         };
         const EXECUTIONS: u32 = 2355;
-        let pass = make_from(&gpu.device, batch::SOURCE).expect("the batched clamp must compile");
+        let pass = make_from(&gpu.device, &batch::Shape::OLD.source()).expect("the batched clamp must compile");
         let sig = gpu.signature(2, 12);
         let groups: Vec<u32> = vec![1; 2048];
         let src = dispatch_records(&gpu, &groups, 32);
@@ -3656,7 +3760,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
                         assert!(record_clamp_as(&gpu.clamp, &gpu.list, (&dst, state), (&budget, budget_gpu), (&src, u64::from(i % 2048) * 32), None, (2, 12, 1), false));
                     } else if i % run == 0 {
                         let k = u64::from(i / run) * batch::TABLE;
-                        batch::record(&pass, &gpu.list, (&dst, state), (&budget, budget_gpu), (&[&src], [src_gpu; 4]), tables_gpu + k, true);
+                        batch::record(&pass, batch::Shape::OLD, &gpu.list, (&dst, state), (&budget, budget_gpu), (&[&src], &[src_gpu; 4]), tables_gpu + k, true);
                         // SAFETY: the mapped table; the list has not run.
                         table = unsafe { batch::Table::new(tables_ptr.add(k as usize), 0, [1, 0, 0, 0]) };
                     }
@@ -3764,7 +3868,7 @@ void main() {
 }
 "#;
         let writer = compile_cs(&warp.device, WRITER_CS).expect("writer shader must compile");
-        let pass = make_from(&warp.device, batch::SOURCE).expect("batch clamp must compile");
+        let pass = make_from(&warp.device, &batch::Shape::OLD.source()).expect("batch clamp must compile");
         let sig = warp.signature(2, 12);
 
         let (src, src_ptr, src_gpu) = warp.shared_buffer(256);
@@ -3794,10 +3898,11 @@ void main() {
 
             batch::record(
                 &pass,
+                batch::Shape::OLD,
                 &warp.list,
                 (&dst_batch, D3D12_RESOURCE_STATE_COMMON),
                 (&budget, budget_gpu),
-                (&[&src], [src_gpu; 4]),
+                (&[&src], &[src_gpu; 4]),
                 table_gpu,
                 true,
             );

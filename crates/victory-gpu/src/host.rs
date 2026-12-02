@@ -10625,7 +10625,8 @@ impl HostList {
     /// and the state the buffer is in. Every batch of a recording has a place
     /// of its own: the executions before it may still read theirs.
     pub(crate) fn batch_place(&self) -> Option<(ID3D12Resource, u32, D3D12_RESOURCE_STATES)> {
-        use crate::indirect::batch::{JOBS, SLOT};
+        use crate::indirect::batch::{SLOT, Shape};
+        let jobs = Shape::current().jobs;
         let mut args = self.batch_args.lock().unwrap_or_else(|e| e.into_inner());
         let (buffer, i) = ((args.1 / BATCHES) as usize, args.1 % BATCHES);
         if buffer == args.0.len() {
@@ -10635,7 +10636,7 @@ impl HostList {
             let made = match spare {
                 Some(spare) => spare,
                 None => {
-                    let size = u64::from(BATCHES * JOBS * SLOT);
+                    let size = u64::from(BATCHES * jobs * SLOT);
                     let made = host()?.uav_buffer(size)?;
                     name(&made, || format!("indirect batches {size:#x}"));
                     made
@@ -10647,7 +10648,7 @@ impl HostList {
         // (Its first batch finds it as the recording before left it:
         // `batches_common`.)
         let state = if i == 0 { D3D12_RESOURCE_STATE_COMMON } else { D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT };
-        Some((args.0[buffer].clone(), i * JOBS * SLOT, state))
+        Some((args.0[buffer].clone(), i * jobs * SLOT, state))
     }
 
     /// Before the list closes: the scratch buffers of the batched clamps go
@@ -13062,6 +13063,109 @@ impl Host {
     }
 }
 
+/// Whether HDR10 / scRGB presentation is opted in (`VICTORY_HDR=1`; off by default).
+pub(crate) fn hdr_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HDR").is_some_and(|v| v == "1"))
+}
+
+static HDR_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Host display HDR luminance `[min, max, max_full_frame]` in nits when
+/// `VICTORY_HDR=1`, queried from `IDXGIOutput6::GetDesc1` with sensible
+/// fallbacks and optional `VICTORY_HDR_MAX_NITS` override.
+pub fn hdr_display_info() -> Option<[f32; 3]> {
+    static INFO: OnceLock<Option<[f32; 3]>> = OnceLock::new();
+    *INFO.get_or_init(|| {
+        if !hdr_enabled() {
+            return None;
+        }
+        let query_output = || -> Option<DXGI_OUTPUT_DESC1> {
+            // SAFETY: plain DXGI output enumeration and descriptor query.
+            unsafe {
+                let output: IDXGIOutput =
+                    if let Some(adapter) = host().and_then(|h| h.adapter.as_ref()) {
+                        adapter.EnumOutputs(0).ok()?
+                    } else {
+                        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+                        let adapter = factory.EnumAdapters1(0).ok()?;
+                        adapter.EnumOutputs(0).ok()?
+                    };
+                let output6: IDXGIOutput6 = output.cast().ok()?;
+                output6.GetDesc1().ok()
+            }
+        };
+        let desc = query_output();
+        if let Some(d) = &desc {
+            tracing::info!(
+                color_space = d.ColorSpace.0,
+                min_nits = d.MinLuminance,
+                max_nits = d.MaxLuminance,
+                max_full_nits = d.MaxFullFrameLuminance,
+                "HDR display output queried via DXGI"
+            );
+        } else {
+            tracing::info!("HDR display output: DXGI query unavailable; using fallback luminance");
+        }
+        let override_max = std::env::var("VICTORY_HDR_MAX_NITS")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .map(|n| n.clamp(200.0, 10_000.0));
+        let (mut min, mut max, mut max_full) = desc.map_or((0.001, 1000.0, 1000.0), |d| {
+            let min = if d.MinLuminance > 0.0 && d.MinLuminance.is_finite() {
+                d.MinLuminance
+            } else {
+                0.001
+            };
+            let max = if d.MaxLuminance > 100.0 && d.MaxLuminance.is_finite() {
+                d.MaxLuminance
+            } else {
+                1000.0
+            };
+            let max_full = if d.MaxFullFrameLuminance > 100.0 && d.MaxFullFrameLuminance.is_finite() {
+                d.MaxFullFrameLuminance
+            } else {
+                max
+            };
+            (min, max, max_full)
+        });
+        if let Some(n) = override_max {
+            max = n;
+            max_full = max_full.min(n);
+        }
+        if min <= 0.0 {
+            min = 0.001;
+        }
+        Some([min, max, max_full])
+    })
+}
+
+fn target_color_space(format: DXGI_FORMAT, plane_color_space: Option<u32>) -> DXGI_COLOR_SPACE_TYPE {
+    if !hdr_enabled() {
+        return DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+    }
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+    let key = ((format.0 as u64) << 32) | u64::from(plane_color_space.unwrap_or(u32::MAX));
+    if LAST.swap(key, Ordering::Relaxed) != key {
+        tracing::info!(
+            format = format.0,
+            plane_color_space = ?plane_color_space,
+            "HDR present color space observation"
+        );
+    }
+    if plane_color_space == Some(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020.0 as u32)
+        || (format == DXGI_FORMAT_R10G10B10A2_UNORM && plane_color_space != Some(0))
+    {
+        DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+    } else if plane_color_space == Some(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709.0 as u32)
+        || (format == DXGI_FORMAT_R16G16B16A16_FLOAT && plane_color_space != Some(0))
+    {
+        DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
+    } else {
+        DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
+    }
+}
+
 /// The swap chain formats a presented texture can be copied into: its own
 /// family's.
 pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
@@ -13112,6 +13216,7 @@ struct Presenter {
     width: u32,
     height: u32,
     format: DXGI_FORMAT,
+    color_space: DXGI_COLOR_SPACE_TYPE,
     copy: HostList,
     /// With presents sent ahead ([`late_free_present`]): a list for each
     /// present in the air, and the submission it last flew as (it is used
@@ -13841,7 +13946,7 @@ impl Host {
     /// shown; else, in diagnostics builds, whether the frame was black.
     #[allow(dead_code)]
     pub(crate) fn present(&self, texture: &ID3D12Resource, state: u32, frame: u64) -> Option<bool> {
-        self.present_planes(texture, state, None, frame, false)
+        self.present_planes(texture, state, None, None, frame, false)
     }
 
     /// Shows `texture`, optionally alpha-compositing a second `overlay` plane
@@ -13853,6 +13958,7 @@ impl Host {
         texture: &ID3D12Resource,
         state: u32,
         overlay: Option<(&ID3D12Resource, u32)>,
+        plane_color_space: Option<u32>,
         frame: u64,
         video: bool,
     ) -> Option<bool> {
@@ -13914,6 +14020,8 @@ impl Host {
                     // the old composer's heaps were in use by the presents just settled
                     if p.format != format {
                         p.composer = None;
+                        p.color_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+                        HDR_ACTIVE.store(false, Ordering::Relaxed);
                     }
                     (p.width, p.height, p.format) = (width, height, format);
                     tracing::info!(
@@ -13931,13 +14039,44 @@ impl Host {
                 }
             }
         }
+        let want_cs = target_color_space(format, plane_color_space);
+        if p.color_space != want_cs {
+            // SAFETY: live IDXGISwapChain3.
+            let support = unsafe { p.swap_chain.CheckColorSpaceSupport(want_cs) }.unwrap_or(0);
+            let set = unsafe { p.swap_chain.SetColorSpace1(want_cs) };
+            match set {
+                Ok(()) => {
+                    HDR_ACTIVE.store(
+                        want_cs == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+                            || want_cs == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709,
+                        Ordering::Relaxed,
+                    );
+                    tracing::info!(
+                        color_space = want_cs.0,
+                        format = format.0,
+                        support,
+                        frame,
+                        "swap chain color space set"
+                    );
+                }
+                Err(e) => tracing::warn!(
+                    error = %e,
+                    color_space = want_cs.0,
+                    format = format.0,
+                    support,
+                    frame,
+                    "swap chain color space not set"
+                ),
+            }
+            p.color_space = want_cs;
+        }
         if planes.is_some() && p.composer.is_none() {
             match crate::compose::Composer::new(self, format) {
                 Ok(c) => p.composer = Some(c),
                 Err(e) => {
                     tracing::warn!(error = %e, "two-plane composer not made; showing base plane only");
                     drop(presentation);
-                    return self.present_planes(texture, state_u32, None, frame, video);
+                    return self.present_planes(texture, state_u32, None, plane_color_space, frame, video);
                 }
             }
         }
@@ -13998,7 +14137,7 @@ impl Host {
                         drop(back);
                         drop(presentation);
                         tracing::warn!(%err, "could not record display composite; presenting the base plane");
-                        return self.present_planes(texture, state_u32, None, frame, video);
+                        return self.present_planes(texture, state_u32, None, plane_color_space, frame, video);
                     }
                     static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
                     if !ONCE.swap(true, Ordering::Relaxed) {
@@ -14277,6 +14416,7 @@ impl Host {
                 width,
                 height,
                 format,
+                color_space: DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
                 copy,
                 ahead: Vec::new(),
                 hwnd,
@@ -14812,6 +14952,11 @@ impl Host {
     pub(crate) fn uav_buffer(&self, size: u64) -> Option<ID3D12Resource> {
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
+        if let Some(buffer) = crate::card_pool::buffer(&self.device, size.max(1)) {
+            #[cfg(feature = "diagnostics")]
+            crate::book::made(&buffer, || "a pooled unordered access buffer".into());
+            return Some(buffer);
+        }
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_DEFAULT,
             ..Default::default()

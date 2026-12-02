@@ -103,8 +103,17 @@ $settings = @{
     VICTORY_MAP_ONCE = '1'; VICTORY_DEFER_LIST_RECYCLE = '1'
     # Not VICTORY_CARD_AWAKE (a compute job kept running between submissions): slower in the game, 17.4 fps against
     # 19.0 on an RTX 4070 Ti SUPER, and it held a menu back (#771). -More @{VICTORY_CARD_AWAKE='1'} turns it on.
-    VICTORY_WINDOWS_BAR_MB = '512'; VICTORY_CARD_WINDOWS_MB = '256'; VICTORY_CARD_BUFFERS_MIN_KB = '256'; VICTORY_RESIDENCY_HIGH = '1'
+    # Do NOT map windows or WC buffers directly via ReBAR GPU_UPLOAD (`VICTORY_WINDOWS_BAR_MB` / `VICTORY_WC_BAR`):
+    # CPU reads of write-combined PCIe BAR memory during snapshots/landing drop to ~100 MB/s (80 ms snapshots,
+    # 188 ms landing -> 4.6 fps, same PCIe BAR trap VIctory-xmem fixed in PR #93).
+    VICTORY_CARD_WINDOWS_MB = '768'; VICTORY_CARD_BUFFERS_MIN_KB = '256'; VICTORY_RESIDENCY_HIGH = '1'
     VICTORY_INDIRECT_WINDOW = '1'; VICTORY_INDIRECT_BATCH = '2'; VICTORY_INDIRECT_MERGE = '1'
+    # Wave 5 Stage 3 GPU/VRAM defaults: small UAV buffer pool (4 MiB placed heaps), 1-group LDS
+    # prefix-sum indirect clamp scan, and wide 1024-job / 8-source indirect clamp tables.
+    # RT preset (VICTORY_RT_PRESET), world LOD scale (VICTORY_LOD_SCALE), and small-object cull
+    # (VICTORY_SMALL_CULL) are exposed directly in the F1 menu; VICTORY_HDR=1, VICTORY_GLASS_SSR=1,
+    # and VICTORY_TITLE_QUALITY stay opt-in via -More or victory-settings.txt.
+    VICTORY_CARD_POOL = '1'; VICTORY_CLAMP_SCAN = '1'; VICTORY_INDIRECT_BATCH_WIDE = '1'
     VICTORY_UPLOAD_AHEAD = '1'; VICTORY_SHOW_AFTER = '1'; VICTORY_MAP_THREADS = '1'
     VICTORY_WIDE_CHUNK = '64'; VICTORY_ASK_FIRST = '1'; VICTORY_WAIT_SPIN = '250'
     VICTORY_TEXSPK_PASS_MS = '8'; VICTORY_PASSES_HOT = '1'; VICTORY_HELPER_PRIORITY = '1'; VICTORY_SPARE_SCALE = '1'
@@ -119,9 +128,8 @@ $settings = @{
     VICTORY_CARD_ROOM_CAP_MB = '128'
     # Wait residency on texture heaps/textures only (eliminates ~30 s of synchronous buffer MakeResident stalls)
     VICTORY_WAIT_RESIDENT = 'textures'
-    # Shader writes into big write-combined copies stay on the card (-5 ms a frame);
-    # VICTORY_WC_BAR maps >=1 MiB non-overlapping WC buffers directly via ReBAR GPU_UPLOAD.
-    VICTORY_WC_NO_BACK = '1'; VICTORY_WC_NO_BACK_MIN_KB = '512'; VICTORY_WC_BAR = '1'
+    # Shader writes into big write-combined copies stay on the card (-5 ms a frame)
+    VICTORY_WC_NO_BACK = '1'; VICTORY_WC_NO_BACK_MIN_KB = '1024'
     # The title's page-mapping copies kept without Windows views (no cutscene freezes at scene cuts)
     VICTORY_SOFT_VIEWS = 'copies'
     # Textures: keep 12 GB VRAM safely below DXGI budget while avoiding transient RT aliasing glitches (#1889/#1976/#2139)
@@ -181,8 +189,7 @@ if ($Dlss -ne 'off') {
         if ($settings.VICTORY_FRAMEGEN -eq '1') {
             $settings.VICTORY_TEXTURE_ROOM_PERCENT = if ($FrameGen -and $timesWanted -gt 2) { '72' } elseif ($FrameGen) { '76' } else { '78' }
             $settings.VICTORY_HWRT_BLAS_SHARE_PCT = '10'
-            $settings.VICTORY_WINDOWS_BAR_MB = '256'
-            $settings.VICTORY_CARD_WINDOWS_MB = '256'
+            $settings.VICTORY_CARD_WINDOWS_MB = '512'
         }
     } else {
         Write-Host "No NVIDIA files in ${sl}: running without DLSS and frame generation. Get-NVIDIA-DLSS.cmd in the"
@@ -206,8 +213,7 @@ if ($FgType -ne 'dlss' -and ($FrameGen -or ($FrameGenReady -and -not $NoFrameGen
     if (-not $settings.VICTORY_FRAMEGEN_X) { $settings.VICTORY_FRAMEGEN_X = if ($FrameGen) { [string]$timesWanted } else { '0' } }
     $settings.VICTORY_TEXTURE_ROOM_PERCENT = if ($FrameGen) { '76' } else { '78' }
     $settings.VICTORY_HWRT_BLAS_SHARE_PCT = '10'
-    $settings.VICTORY_WINDOWS_BAR_MB = '256'
-    $settings.VICTORY_CARD_WINDOWS_MB = '256'
+    $settings.VICTORY_CARD_WINDOWS_MB = '512'
 }
 if ($FixedStep) { $settings.VICTORY_FRAME_INTERVAL_US = [string][int][math]::Round(1000000 / $fpsWanted) }
 elseif ($fpsWanted -ge 1000) {

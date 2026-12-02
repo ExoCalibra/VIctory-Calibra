@@ -423,6 +423,14 @@ pub fn run(exe: &Path, launch: &Launch) -> Result<()> {
         unsafe { victory_loader::submit_merge::apply_asked(image.base(), size) };
         // SAFETY: as above; adjusts title streaming batch ring/job caps/pool limit when requested.
         unsafe { victory_loader::stream_limits::apply_asked(image.base(), size) };
+        // SAFETY: as above; tunes GI RT preset 1 when `VICTORY_RT_PRESET=balanced|performance`.
+        unsafe { victory_loader::rt_preset::apply_asked(image.base(), size) };
+        // SAFETY: as above; overrides world LOD scale, small-object cull, and vehicle LOD bias when requested.
+        unsafe { victory_loader::detail::apply_asked(image.base(), size) };
+        // SAFETY: as above; overrides title graphics enum quality levels when `VICTORY_TITLE_QUALITY` is set.
+        unsafe { victory_loader::title_quality::apply_asked(image.base(), size) };
+        // SAFETY: as above; opt-in glass SSR pre-pass mask when `VICTORY_GLASS_SSR=1`.
+        unsafe { victory_loader::glass_ssr::apply_asked(image.base(), size) };
     }
     // The frame rate. VICTORY_FRAME_INTERVAL_MS, or else
     // VICTORY_FRAME_INTERVAL_US (the launcher's no-cap default of 1000):

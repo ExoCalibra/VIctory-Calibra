@@ -1181,6 +1181,7 @@ impl BlasPool {
         .ok()?;
         // SAFETY: live resource.
         let base_va = unsafe { buf.GetGPUVirtualAddress() };
+        crate::host::name(&buf, || format!("hwrt blas slab {base_va:#x} ({BLAS_SLAB_BYTES:#x})"));
         let (slab, offset, buffer, gpu_va) = self
             .0
             .lock()
@@ -2901,6 +2902,7 @@ impl HwRtManager {
                 .ok()?;
                 SANITY[4].fetch_add(1, Ordering::Relaxed);
                 SANITY[5].fetch_add(bucket, Ordering::Relaxed);
+                crate::host::name(&made, || format!("hwrt lease {bucket:#x}"));
                 made
             }
         };
@@ -3171,6 +3173,8 @@ impl HwRtManager {
             .ok()?;
             // SAFETY: live resource.
             let gpu_va = unsafe { buffer.GetGPUVirtualAddress() };
+            let label = if kind == AsKind::Tlas { "tlas" } else { "blas" };
+            crate::host::name(&buffer, || format!("hwrt {label} {console_va:#x} ({alloc_size:#x})"));
             (buffer, gpu_va, None)
         };
         STATS[14].fetch_add(alloc_size, Ordering::Relaxed);

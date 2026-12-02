@@ -321,29 +321,40 @@ void place(uint3 at : SV_DispatchThreadID) {
 #endif
 
 #ifdef GATHER
+groupshared float4 gs_gpos[64];
+groupshared float4 gs_gcol[64];
 [RootSignature(RS)]
-[numthreads(16, 2, 1)]
-void gather(uint3 at : SV_DispatchThreadID) {
-    if (at.x >= PX || at.y >= PY) return;
+[numthreads(8, 8, 1)]
+void gather(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
+    bool valid = at.x < PX && at.y < PY;
     float2 size = float2(width, height);
-    float3 p = seen(int2((float2(at.xy) + 0.5) * size / float2(PX, PY)), size);
+    float3 p = valid ? seen(int2((float2(at.xy) + 0.5) * size / float2(PX, PY)), size) : float3(0, 0, 1);
     float r2 = 0.25 + 0.0025 * p.z * p.z;
     float whole = 0;
     float3 toward = 0, light = 0, red = 0, green = 0, blue = 0;
-    for (uint i = 0; i < CELLS; i++) {
-        float4 c = cells[CELLS + 1 + i];
-        float3 L = cells[i].rgb;
-        float3 d = c.xyz - p;
-        float dd = dot(d, d);
-        float w = c.w / (dd + r2);
-        float3 dir = d / sqrt(dd + 0.25 * r2);
-        whole += w;
-        toward += w * dir;
-        light += w * L;
-        red += w * L.r * dir;
-        green += w * L.g * dir;
-        blue += w * L.b * dir;
+    for (uint base = 0u; base < CELLS; base += 64u) {
+        gs_gpos[gi] = cells[CELLS + 1 + base + gi];
+        gs_gcol[gi] = cells[base + gi];
+        GroupMemoryBarrierWithGroupSync();
+        if (valid) {
+            for (uint k = 0u; k < 64u; k++) {
+                float4 c = gs_gpos[k];
+                float3 L = gs_gcol[k].rgb;
+                float3 d = c.xyz - p;
+                float dd = dot(d, d);
+                float w = c.w * rcp(dd + r2);
+                float3 dir = d * rsqrt(dd + 0.25 * r2);
+                whole += w;
+                toward += w * dir;
+                light += w * L;
+                red += w * L.r * dir;
+                green += w * L.g * dir;
+                blue += w * L.b * dir;
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
     }
+    if (!valid) return;
     whole = max(whole, 1e-6);
     light /= whole;
     toward /= whole;
@@ -1160,7 +1171,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             let key = (views.depth.ptr, views.depth_size);
             if !list.ambient_gathered(key) {
                 run(&pass.place, 8, 9, 1, Some(&pass.cells));
-                run(&pass.gather, 10, 45, 1, Some(&pass.points));
+                run(&pass.gather, 20, 12, 1, Some(&pass.points));
                 GATHERED.store(true, Ordering::Relaxed);
                 list.set_ambient_gathered(Some(key));
             }
@@ -2063,11 +2074,10 @@ mod tests {
                 l.Dispatch(8, 9, 1);
                 uav_barrier_for(l, &pass.cells);
                 l.SetPipelineState(&pass.gather);
-                l.Dispatch(10, 45, 1);
+                l.Dispatch(20, 12, 1);
                 uav_barrier_for(l, &pass.points);
-                // Oversized dispatch (e.g. legacy 20x45 from 8x2 threads) must
-                // early-return past PX/PY without touching the trailing sentinel.
-                l.Dispatch(20, 45, 1);
+                // Oversized dispatch must skip writes past PX/PY without touching the trailing sentinel.
+                l.Dispatch(24, 16, 1);
                 uav_barrier_for(l, &pass.points);
 
                 l.ResourceBarrier(&[

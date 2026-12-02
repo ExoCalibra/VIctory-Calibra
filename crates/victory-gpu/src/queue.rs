@@ -759,6 +759,14 @@ struct RetailPlane {
 const _: () = assert!(size_of::<RetailPlane>() == 72);
 
 #[cfg(windows)]
+fn plane_color_space(parameters: *const Plane) -> Option<u32> {
+    let offset = std::mem::offset_of!(RetailPlane, color_space);
+    let ptr = parameters.cast::<u8>().wrapping_add(offset);
+    let mut bytes = [0u8; size_of::<u32>()];
+    crate::host::read_into(ptr, &mut bytes).then(|| u32::from_ne_bytes(bytes))
+}
+
+#[cfg(windows)]
 fn overlay_resource(parameters: *const Plane) -> Option<This> {
     // Read only the second prefix at the 72-byte retail PresentX stride. A
     // caller using a different layout can still present its base plane safely.
@@ -1116,6 +1124,9 @@ extern "system" fn present(
             .filter(|&over_res| base_res != Some(over_res))
             .and_then(take_copy);
         let resource = texture.as_ref().map_or(0, |t| t.0);
+        let color_space = (planes > 0 && !plane_parameters.is_null())
+            .then(|| plane_color_space(plane_parameters))
+            .flatten();
         // The movie class belongs to this title frame. Decide it here, before
         // the async line can separate the present from the plane upload that
         // caused it, and carry the answer with the present.
@@ -1124,7 +1135,7 @@ extern "system" fn present(
             this,
             texture.map(|(_, copy, state)| (copy, state)),
             overlay.map(|(_, copy, state)| (copy, state)),
-            Shown { frame, resource, video },
+            Shown { frame, resource, video, color_space },
         );
         called.end();
         #[cfg(feature = "diagnostics")]
@@ -1157,11 +1168,12 @@ extern "system" fn present(
                 })
             });
         let video = crate::streamline::take_movie_plane(frame);
+        let color_space = plane_color_space(plane_parameters);
         show_planes(
             texture,
             state,
             overlay.as_ref().map(|(_, tex, st)| (*tex, *st)),
-            Shown { frame, resource: resource as usize, video },
+            Shown { frame, resource: resource as usize, video, color_space },
         );
         crate::resource::host_transition(resource, state);
         if let Some((over_res, _, over_state)) = overlay {
@@ -1197,6 +1209,7 @@ struct Shown {
     frame: u64,
     resource: usize,
     video: bool,
+    color_space: Option<u32>,
 }
 
 /// Shows `texture` (with optional `overlay` plane blended over it) in our window.
@@ -1210,7 +1223,7 @@ fn show_planes(
     let Some(host) = crate::host::host() else {
         return;
     };
-    let shown = host.present_planes(texture, state, overlay, what.frame, what.video);
+    let shown = host.present_planes(texture, state, overlay, what.color_space, what.frame, what.video);
     #[cfg(feature = "diagnostics")]
     blinks(what.frame, what.resource as This, state, shown);
     #[cfg(not(feature = "diagnostics"))]
