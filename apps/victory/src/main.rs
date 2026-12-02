@@ -20,6 +20,18 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 
+/// Process-wide allocator: mimalloc eliminates cross-thread Windows heap
+/// contention across thin-list, DirectStorage, and relay threads. Diagnostics
+/// builds wrap mimalloc in [`victory_gpu::CountingAllocator`] to track live heap
+/// allocations without hijacking the global allocator from library crates.
+#[cfg(all(windows, feature = "diagnostics"))]
+#[global_allocator]
+static HEAP: victory_gpu::CountingAllocator = victory_gpu::CountingAllocator;
+
+#[cfg(not(all(windows, feature = "diagnostics")))]
+#[global_allocator]
+static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 /// The Direct3D 12 runtime this program asks Windows for: Microsoft's D3D12
 /// Agility SDK 1.614, from `D3D12\D3D12Core.dll` beside victory.exe where it
 /// is there (exported by build.rs). Windows uses it only where its own is

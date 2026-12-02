@@ -950,21 +950,27 @@ pub(crate) fn removal_context() -> String {
     use std::fmt::Write;
     let now = now_us();
     let ms = |at: u64| now.saturating_sub(at) as f64 / 1000.0;
+    let started = STARTED.load(Ordering::Relaxed);
+    let finished = FINISHED.load(Ordering::Relaxed);
+    let in_flight = started.saturating_sub(finished);
+    let on_card = if in_flight > 0 {
+        format!("{in_flight} submissions in flight on the card")
+    } else {
+        "nothing of ours was running on the card".to_owned()
+    };
     let phase = match SUBMITTING[0].load(Ordering::Relaxed) {
-        0 => "between submissions (nothing of ours was running on the card)",
-        1 => "preparing a submission (nothing of ours was running on the card)",
-        2 => "waiting for the card to run a submission",
-        _ => "copying back what a submission wrote (nothing of ours was running on the card)",
+        0 => format!("between submissions ({on_card})"),
+        1 => format!("preparing a submission ({on_card})"),
+        2 => "waiting for the card to run a submission".to_owned(),
+        _ => format!("copying back what a submission wrote ({on_card})"),
     };
     let mut text = format!(
-        "the submitting thread was {phase}, of {} lists, for {:.1} ms; {}; objects let go at once {} and after a running submission {}; submissions started {} finished {}",
+        "the submitting thread was {phase}, of {} lists, for {:.1} ms; {}; objects let go at once {} and after a running submission {}; submissions started {started} finished {finished}",
         SUBMITTING[1].load(Ordering::Relaxed),
         ms(SUBMITTING[2].load(Ordering::Relaxed)),
         crate::pipeline::library_removal_note(),
         RETIREMENTS[0].load(Ordering::Relaxed),
         RETIREMENTS[1].load(Ordering::Relaxed),
-        STARTED.load(Ordering::Relaxed),
-        FINISHED.load(Ordering::Relaxed),
     );
     let trail = TRAIL.lock().unwrap_or_else(|e| e.into_inner());
     let _ = write!(text, "; the last {} things done, newest last:", trail.len());
@@ -1178,6 +1184,7 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
         }
     }
     tracing::error!("{text}");
+    victory_core::logging::flush();
     // Tests have no log: the reason goes to their output.
     #[cfg(test)]
     eprintln!("host GPU failure: {text}");
@@ -2619,12 +2626,11 @@ pub(crate) fn dred_any() -> bool {
 
 /// Whether only the faulting address of a removed device is kept
 /// (`VICTORY_D3D12_DRED=faults`): no breadcrumbs, no markers and no texts, so
-/// it costs next to nothing and can stay on while the title is played.
+/// it costs next to nothing and can stay on while the title is played (works in
+/// both `release` and `diagnostics` builds).
 pub(crate) fn dred_faults() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        cfg!(feature = "diagnostics") && std::env::var_os("VICTORY_D3D12_DRED").is_some_and(|v| v == "faults")
-    })
+    *ON.get_or_init(|| std::env::var_os("VICTORY_D3D12_DRED").is_some_and(|v| v == "faults"))
 }
 
 /// The lists alive while device-removed data is on, by the number their name
@@ -4485,7 +4491,22 @@ mod relay_tests {
 fn late_most() -> usize {
     static MOST: OnceLock<usize> = OnceLock::new();
     *MOST.get_or_init(|| {
-        std::env::var("VICTORY_LATE_WAIT_LISTS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(256).max(1)
+        if let Some(explicit) = std::env::var("VICTORY_LATE_WAIT_LISTS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+        {
+            return explicit.max(1);
+        }
+        // Heavy gameplay submits 208-287 lists/frame; when >= 30 GiB RAM and
+        // >= 393,216 dynamic descriptor slots are configured, raise the default
+        // cap from 256 -> 384 so single frames do not self-stall on WHY_MOST.
+        let wide_slots = std::env::var("VICTORY_DYNAMIC_SLOTS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(0)
+            >= 393_216;
+        let ample_ram = crate::residency::total_physical_ram().is_some_and(|ram| ram >= (30 << 30));
+        if wide_slots && ample_ram { 384 } else { 256 }
     })
 }
 
@@ -6579,6 +6600,10 @@ impl Host {
                     if !sent.is_empty() {
                         list.ResourceBarrier(&sent);
                     }
+                    let sync_meter = crate::cardmeter::begin(
+                        list,
+                        crate::cardmeter::MeterKey::LayerCardSyncRehash,
+                    );
                     let mut bound_batch: Option<bool> = None;
                     let batch_enabled = card_batch();
                     let differs_gpu = shared.differs.0.GetGPUVirtualAddress();
@@ -6659,6 +6684,7 @@ impl Host {
                             }
                         }
                     }
+                    crate::cardmeter::end(list, sync_meter);
                     list.Close()?;
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     Ok(())
@@ -6819,6 +6845,10 @@ impl Host {
                 (|| -> windows::core::Result<ID3D12CommandList> {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
+                    let compare_meter = crate::cardmeter::begin(
+                        list,
+                        crate::cardmeter::MeterKey::LayerCardCompare,
+                    );
                     // What the submission's shaders wrote to the compared copies,
                     // plus the compare's hash, result, and capture buffers, first.
                     let mut uav_targets: Vec<&ID3D12Resource> = Vec::new();
@@ -6965,6 +6995,7 @@ impl Host {
                             CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
                         }
                     }
+                    crate::cardmeter::end(list, compare_meter);
                     list.Close()?;
                     list.cast()
                 })()
@@ -7615,24 +7646,14 @@ impl Host {
         // In the order given: what tells the title the card is done.
         stage.next("landing: read-backs, telling the title");
         let mut last = 0;
-        let mut landed = Vec::new();
+        let mut deferred_teardown = Vec::new();
         let mut telling = std::time::Instant::now();
         for item in items {
             telling = match item {
-                Late::Run(mut flight) => {
+                Late::Run(flight) => {
                     last = flight.number;
                     read_backs_flight(&flight.lists, &flight.order);
-                    if let Some(card) = flight.card {
-                        self.card_done(card);
-                    }
-                    if let Some(own) = flight.own {
-                        own.landed();
-                    }
-                    for detached in &mut flight.lists {
-                        detached.release_tables();
-                        detached.release_scratch();
-                    }
-                    landed.push((flight.lists, flight.order));
+                    deferred_teardown.push((flight.card, flight.own, flight.lists, flight.order));
                     crate::land::spent(crate::land::stat::READ_BACKS, telling)
                 }
                 Late::Write(at, what, bytes) => {
@@ -7651,9 +7672,6 @@ impl Host {
             // they never stall the relay landing thread (which pokes `late_helper`
             // right below).
         }
-        stage.next("landing: the rest");
-        self.log_messages();
-        crate::land::spent(crate::land::stat::REST, telling);
         RELAY_STATS[4].fetch_add(landing.elapsed().as_micros() as u64, Ordering::Relaxed);
         {
             let mut line = line();
@@ -7663,13 +7681,10 @@ impl Host {
                 narrow,
                 lists,
                 settling,
-                poke,
-                landed: kept,
                 in_hand,
                 landing,
                 ..
             } = &mut *line;
-            kept.extend(landed);
             in_hand.clear();
             landing.clear();
             // What is still in the air, from the flights that are.
@@ -7698,12 +7713,40 @@ impl Host {
             compact_ranges(written);
             join_ranges(narrow, narrowed);
             *settling = false;
-            // The landed lists are reset, and what queues hold looked at,
-            // by the helper thread (they take locks a waiter may hold).
-            *poke = true;
         }
+        // Wake `WHY_MOST` / `relay_wait` callers immediately once title memory,
+        // fences, and `line.lists` are updated — before spending 3-5 ms tearing
+        // down internal card plans, descriptor tables, and scratch buffers.
         LINE_MOVED.notify_all();
         LINE_LANDED.notify_all();
+
+        stage.next("landing: releasing internal tables and card plans");
+        let teardown_start = std::time::Instant::now();
+        let mut landed = Vec::with_capacity(deferred_teardown.len());
+        for (card, own, mut lists, order) in deferred_teardown {
+            if let Some(card) = card {
+                self.card_done(card);
+            }
+            if let Some(own) = own {
+                own.landed();
+            }
+            for detached in &mut lists {
+                detached.release_tables();
+                detached.release_scratch();
+            }
+            landed.push((lists, order));
+        }
+        self.log_messages();
+        crate::land::spent(crate::land::stat::REST, teardown_start);
+        if !landed.is_empty() {
+            let mut line = line();
+            line.landed.extend(landed);
+            // The landed lists are reset, and what queues hold looked at,
+            // by the helper thread (they take locks a waiter may hold).
+            line.poke = true;
+            drop(line);
+            LINE_MOVED.notify_one();
+        }
     }
 
     /// After a submission ran, for copies in the card's memory: the pieces
@@ -7946,17 +7989,32 @@ impl Host {
         RELAY_MOVED.notify_one();
         if told && !late_writes() {
             self.settle(&mut submitted, WHY_WRITES);
+            drop(submitted);
         } else if sizes {
             self.settle(&mut submitted, WHY_READ);
+            drop(submitted);
         } else if most && relay_exact() {
-            // Until there are fewer, not until there are none.
+            // Release `host.submitted` BEFORE blocking on `LINE_LANDED` so
+            // present copies (`execute_own`) and internal uploads never stall
+            // behind a 10-18 ms `WHY_MOST` wait, and exclude `relay_wait`
+            // (already counted in `LATE_WAITED[WHY_MOST]`) from `AFTER_SEND`.
+            drop(submitted);
+            AFTER_SEND.fetch_add(after.elapsed().as_nanos() as u64, Ordering::Relaxed);
             relay_wait(WHY_MOST, |line| line.lists < late_most());
+            if !defer_list_recycle() {
+                let recycle_t0 = std::time::Instant::now();
+                let _landing = crate::timeline::span("landed lists reset and given back");
+                land();
+                AFTER_SEND.fetch_add(recycle_t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
+            return;
         } else if most {
             self.settle(&mut submitted, WHY_MOST);
+            drop(submitted);
         } else {
             LINE_MOVED.notify_one();
+            drop(submitted);
         }
-        drop(submitted);
         if !defer_list_recycle() {
             let _landing = crate::timeline::span("landed lists reset and given back");
             land();
@@ -13989,6 +14047,7 @@ impl Host {
         frame: u64,
         video: bool,
     ) -> Option<bool> {
+        crate::cardmeter::on_frame(self, frame);
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
         let planes = overlay.and_then(|(over, over_state)| {
@@ -14819,6 +14878,12 @@ impl Host {
             return Some(cut);
         }
         self.shared_buffer_own(size)
+    }
+
+    /// Direct queue timestamp tick frequency (ticks/second) for `cardmeter`.
+    pub(crate) fn timestamp_frequency(&self) -> Option<u64> {
+        // SAFETY: plain query on a live command queue.
+        unsafe { self.queue.GetTimestampFrequency().ok().filter(|&f| f > 0) }
     }
 
     /// [`Host::shared_buffer_now`] as an allocation of its own.

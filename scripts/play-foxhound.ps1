@@ -16,7 +16,7 @@
 # %LOCALAPPDATA%\victory\logs. Every VICTORY_... switch is described in a comment where the code reads it.
 param(
     [Parameter(Mandatory)][string]$Exe,
-    [ValidateSet('diag', 'release')][string]$Build = 'release',
+    [ValidateSet('diag', 'diag-fast', 'release')][string]$Build = 'release',
     [switch]$SeriesS,
     # 1440: output and scene 2560x1440 (Series X, the image is patched); 1080to1440: scene 1920x1080 upscaled by
     # the title; 4k: the stock Series X output (3840x2160).
@@ -98,8 +98,9 @@ $settings = @{
     VICTORY_PRESENT_PACE = '0'
     # Driving CPU/submit stack: skip identical tables, quiet/shared waits, UAV barrier folding,
     # lazy compare & narrow card_steps for large heaps, single-lock MAP_ONCE, deferred list recycle
-    VICTORY_TABLE_SAME = '1'; VICTORY_QUIET_WAITS = '1'; VICTORY_WAIT_SHARE = '1'; VICTORY_UAV_FOLD = '1'
-    VICTORY_LAZY_COMPARE_MB = '64'; VICTORY_LAZY_NARROW = '1'
+    VICTORY_TABLE_SAME = '1'; VICTORY_QUIET_WAITS = '1'; VICTORY_WAIT_SHARE = '1'; VICTORY_UAV_FOLD = '0'
+    VICTORY_D3D12_DRED = 'faults'; VICTORY_TEXTURE_FIRST_UPLOAD_WINDOW_MB = '128'
+    VICTORY_LAZY_COMPARE_MB = '32'; VICTORY_LAZY_NARROW = '1'
     VICTORY_MAP_ONCE = '1'; VICTORY_DEFER_LIST_RECYCLE = '1'
     # Not VICTORY_CARD_AWAKE (a compute job kept running between submissions): slower in the game, 17.4 fps against
     # 19.0 on an RTX 4070 Ti SUPER, and it held a menu back (#771). -More @{VICTORY_CARD_AWAKE='1'} turns it on.
@@ -107,7 +108,7 @@ $settings = @{
     # CPU reads of write-combined PCIe BAR memory during snapshots/landing drop to ~100 MB/s (80 ms snapshots,
     # 188 ms landing -> 4.6 fps, same PCIe BAR trap VIctory-xmem fixed in PR #93).
     VICTORY_CARD_WINDOWS_MB = '768'; VICTORY_CARD_BUFFERS_MIN_KB = '256'; VICTORY_RESIDENCY_HIGH = '1'
-    VICTORY_INDIRECT_WINDOW = '1'; VICTORY_INDIRECT_BATCH = '2'; VICTORY_INDIRECT_MERGE = '1'
+    VICTORY_INDIRECT_WINDOW = '1'; VICTORY_INDIRECT_BATCH = '2'; VICTORY_INDIRECT_MERGE = '0'
     # Wave 5 Stage 3 GPU/VRAM defaults: small UAV buffer pool (4 MiB placed heaps), 1-group LDS
     # prefix-sum indirect clamp scan, and wide 1024-job / 8-source indirect clamp tables.
     # RT preset (VICTORY_RT_PRESET), world LOD scale (VICTORY_LOD_SCALE), and small-object cull
@@ -135,7 +136,7 @@ $settings = @{
     VICTORY_SOFT_VIEWS = 'copies'
     # Textures: keep 12 GB VRAM safely below DXGI budget while avoiding transient RT aliasing glitches (#1889/#1976/#2139)
     VICTORY_ALIAS_TARGETS = '0'
-    VICTORY_TEXTURE_POOL = '1'; VICTORY_RIPE_BLOCKS = '0'; VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_TEXTURE_CATCHUP = '0'
+    VICTORY_TEXTURE_POOL = '1'; VICTORY_RIPE_BLOCKS = '2'; VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_TEXTURE_CATCHUP = '0'
     VICTORY_TEXTURE_STAGE_MS = '12'; VICTORY_LEVELS_ON_DEMAND = '0'; VICTORY_TEXTURE_ROOM_PERCENT = '82'
     VICTORY_TEXTURE_SOFT_MB = '4096'; VICTORY_TEXTURE_KEEP_FREE_MB = '512'; VICTORY_SWEEP_PRESSED_MS = '3000'
     VICTORY_TEXTURE_HASH_EVERY = '64'; VICTORY_TEXTURE_TURN_SPREAD = '1'; VICTORY_TEXTURE_FAST_QUEUE = '1'
@@ -167,7 +168,7 @@ $settings = @{
     VICTORY_PIPELINE_COMPUTE_WAIT_MS = '100'; VICTORY_PIPELINE_COMPUTE_WAIT_ONCE_MS = '100'
     # Memory stack (skornuta): unused texture slots given back off-thread, old allocators taken anew, small buffers packed.
     # VICTORY_SAMPLED_EVICT=pressure activates safely only if VICTORY_SAMPLED_MARKS=1 is opted into (does not alter shader cache).
-    VICTORY_SLOT_EVICT = '1'; VICTORY_SLOT_EVICT_ASIDE = '1'; VICTORY_SAMPLED_EVICT = 'pressure'
+    VICTORY_SLOT_EVICT = '1'; VICTORY_SLOT_EVICT_ASIDE = '1'; VICTORY_SAMPLED_EVICT = '0'
     VICTORY_ALLOCATOR_TRIM = '1'
     VICTORY_BUDGET_PACK = '1'
 }
@@ -250,6 +251,7 @@ if (-not (Test-Path $victory)) {
     Push-Location $repo
     try {
         if ($Build -eq 'diag') { cargo build --locked --profile diag -p victory --features diagnostics }
+        elseif ($Build -eq 'diag-fast') { cargo build --locked --profile diag-fast -p victory --features diagnostics }
         else { cargo build --release --locked -p victory }
     } finally { Pop-Location }
     if (-not (Test-Path $victory)) { Write-Host "The build did not make $victory."; exit 1 }

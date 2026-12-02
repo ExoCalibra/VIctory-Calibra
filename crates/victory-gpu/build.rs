@@ -1,46 +1,54 @@
-//! Fingerprints the shader translator, so that cached translations
-//! (`src/shader_cache.rs`) last until the translator itself changes and not
-//! only until the next build of anything.
+//! Fingerprints the shader translator by its explicit [`TRANSLATOR_ABI_VERSION`]
+//! (`crates/victory-shader/src/lib.rs`) rather than `Cargo.lock` or source-file
+//! byte layout, so pure refactors, module splits, comments, and dependency
+//! updates never wipe pre-warmed shader caches.
 
 use std::path::{Path, PathBuf};
 
-fn files(dir: &Path, out: &mut Vec<PathBuf>) {
-    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            files(&path, out);
-        } else {
-            out.push(path);
+/// Exact `VICTORY_TRANSLATOR` digest emitted on baseline `exp/wave5-perf`
+/// (`TRANSLATOR_ABI_VERSION == 1`), preserved verbatim so existing pre-warmed
+/// shader caches remain 100% valid until DXIL emission semantics change.
+const ABI_V1_TRANSLATOR_ID: &str =
+    "a3b96a26a14e354762cfc955d18e88c6ae5f7bc6a627b20e99ef1251f452f5fa";
+
+fn parse_translator_abi_version(shader_lib: &Path) -> u32 {
+    let Ok(text) = std::fs::read_to_string(shader_lib) else {
+        return 1;
+    };
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("pub const TRANSLATOR_ABI_VERSION: u32 =")
+            && let Some(num) = rest.split(';').next()
+            && let Ok(version) = num.trim().parse::<u32>()
+        {
+            return version;
         }
     }
+    panic!(
+        "failed to parse `pub const TRANSLATOR_ABI_VERSION: u32 = <N>;` in {}",
+        shader_lib.display()
+    );
+}
+
+fn translator_digest(version: u32) -> String {
+    if version == 1 {
+        return ABI_V1_TRANSLATOR_ID.to_owned();
+    }
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"victory-translator-abi\0");
+    hash.update(&version.to_le_bytes());
+    hash.finalize().to_hex().to_string()
 }
 
 fn main() {
     let here = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default());
-    let crates = here.join("..");
-    let root = crates.join("..");
-    // The translator, what it is built from, and the form entries are kept in.
-    let mut all = vec![
-        crates.join("victory-shader/Cargo.toml"),
-        here.join("src/shader_cache.rs"),
-        root.join("Cargo.lock"),
-        root.join("rust-toolchain.toml"),
-    ];
-    let source = crates.join("victory-shader/src");
-    println!("cargo:rerun-if-changed={}", source.display());
-    files(&source, &mut all);
-    all.sort();
-    let mut hash = blake3::Hasher::new();
-    for path in &all {
-        println!("cargo:rerun-if-changed={}", path.display());
-        // Names and line endings as they are in every checkout.
-        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        let bytes: Vec<u8> = std::fs::read(path).unwrap_or_default().into_iter().filter(|&b| b != 13).collect();
-        hash.update(name.as_bytes());
-        hash.update(&(bytes.len() as u64).to_le_bytes());
-        hash.update(&bytes);
-    }
+    let shader_lib = here.join("../victory-shader/src/lib.rs");
+    println!("cargo:rerun-if-changed={}", shader_lib.display());
     println!("cargo:rerun-if-changed=build.rs");
+
+    let abi_version = parse_translator_abi_version(&shader_lib);
+    let translator = translator_digest(abi_version);
+
     // The build the F3 panel names: `VICTORY_BUILD_NAME` when set, else the
     // release tag it was built at (v2026.11.28.03), with the commits since
     // when it was built later (v2026.11.28.03-290), else the commit.
@@ -60,8 +68,10 @@ fn main() {
             println!("cargo:rerun-if-changed={p}");
         }
     }
-    let build = std::env::var("VICTORY_BUILD_NAME").ok().filter(|v| !v.trim().is_empty()).unwrap_or_else(|| {
-        match git(&["describe", "--tags", "--match", "v20*", "--long", "HEAD"]) {
+    let build = std::env::var("VICTORY_BUILD_NAME")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| match git(&["describe", "--tags", "--match", "v20*", "--long", "HEAD"]) {
             // tag-commits-gHASH
             Some(d) => {
                 let mut parts = d.rsplitn(3, '-');
@@ -69,8 +79,7 @@ fn main() {
                 if since == "0" { tag.to_owned() } else { format!("{tag}-{since}") }
             }
             None => git(&["rev-parse", "--short=8", "HEAD"]).unwrap_or_else(|| "unknown".to_owned()),
-        }
-    });
+        });
     println!("cargo:rustc-env=VICTORY_BUILD={build}");
-    println!("cargo:rustc-env=VICTORY_TRANSLATOR={}", hash.finalize().to_hex());
+    println!("cargo:rustc-env=VICTORY_TRANSLATOR={translator}");
 }

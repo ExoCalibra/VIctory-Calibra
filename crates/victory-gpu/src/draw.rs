@@ -1142,12 +1142,26 @@ fn first_upload_window_cap(memory: Option<[u64; 4]>, reserve: u64) -> u64 {
     }
 }
 
+fn first_upload_pass_cap() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_FIRST_UPLOAD_PER_PASS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(32)
+    })
+}
+
 /// The accounting in [`first_upload_reserve`], kept separate so a test can
 /// prove that small faces do not use a 64 MiB room-check floor as their cost.
 fn first_upload_spend(window: &mut (u64, u64), now: u64, bytes: u64, cap: u64) -> bool {
     if window.0 != now || now.wrapping_sub(window.0) > 1 {
-        *window = (now, bytes.min(cap));
-        return bytes <= cap;
+        if bytes <= cap {
+            *window = (now, bytes);
+            return true;
+        }
+        *window = (now, 0);
+        return false;
     }
     let spent = window.1.saturating_add(bytes);
     if spent <= cap {
@@ -4005,6 +4019,7 @@ impl State {
             BAKE_SERVED.store(0, Ordering::Relaxed);
         }
         let mut served = true;
+        let mut first_admitted: usize = 0;
         let mut tells = Tells { host, told: Vec::with_capacity(Tells::BATCH) };
         use crate::descriptor::host::Told;
         for ((index, write), knew) in due.into_iter().zip(known) {
@@ -4155,14 +4170,17 @@ impl State {
                     let reserve = placed_len;
                     let reupload = reupload_when_full();
                     let visible = crate::sampled::sampled_lately(index, 120).unwrap_or(true);
-                    let first_room = visible && rest(6, || crate::resource::room_for_first_upload(memory, reserve));
+                    let under_pass_cap = first_admitted < first_upload_pass_cap();
+                    let first_room =
+                        visible && under_pass_cap && rest(6, || crate::resource::room_for_first_upload(memory, reserve));
                     // The window is asked only where the room says yes (its
                     // spend is the upload's bytes, and a refused upload
                     // spends none). Both checks use the bytes this upload
                     // actually takes. The old 64 MiB floor let only two
                     // small faces through per window and could refuse a face
                     // while hundreds of MiB were still under the hard
-                    // ceiling. The window bounds the total per 5 s.
+                    // ceiling. The window bounds the total per 5 s, and
+                    // `first_upload_pass_cap()` prevents single-frame bursts.
                     let first_window = first_room && first_upload_reserve(reserve, memory, reserve);
                     first_upload = first_room && first_window;
                     if held_and_nothing_goes_up(room, made, reupload, first_room, first_window) {
@@ -4190,6 +4208,7 @@ impl State {
                             continue;
                         }
                     } else {
+                        first_admitted += 1;
                         let n = HEAP_TEXTURES_FIRST_FULL.fetch_add(1, Ordering::Relaxed) + 1;
                         if n == 1 || n.is_multiple_of(250) {
                             tracing::info!(
@@ -4643,8 +4662,13 @@ impl State {
         {
             crate::hwrt::note_dispatch(&s.translated().host.ray_queries);
         }
+        let meter = crate::cardmeter::begin(
+            &list.list,
+            crate::cardmeter::MeterKey::Pipeline(crate::pipeline::meter_id(self.pipeline as This)),
+        );
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
+        crate::cardmeter::end(&list.list, meter);
         self.buffers_written();
         crate::counts::add(crate::counts::DISPATCHED, 1);
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
@@ -5389,8 +5413,13 @@ impl State {
                     if x > 65_535 {
                         once!(x, "a mesh dispatch of more groups than the host takes: cut");
                     }
+                    let meter = crate::cardmeter::begin(
+                        &list.list,
+                        crate::cardmeter::MeterKey::Pipeline(crate::pipeline::meter_id(self.pipeline as This)),
+                    );
                     // SAFETY: an open list with everything set.
                     unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) };
+                    crate::cardmeter::end(&list.list, meter);
                     self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
                     self.mesh_scissor(list, false);
                     self.finish_depth_writes(list);
@@ -6040,10 +6069,15 @@ impl State {
                 viewports(list, &[viewport]);
             }
             // SAFETY: an open list with everything set.
+            let meter = crate::cardmeter::begin(
+                &list.list,
+                crate::cardmeter::MeterKey::Pipeline(crate::pipeline::meter_id(self.pipeline as This)),
+            );
             unsafe {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
+            crate::cardmeter::end(&list.list, meter);
             if frontend.is_some() {
                 viewports(list, &self.viewports);
             }
@@ -6227,10 +6261,15 @@ impl State {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
             // SAFETY: an open list with everything set.
+            let meter = crate::cardmeter::begin(
+                &list.list,
+                crate::cardmeter::MeterKey::Pipeline(crate::pipeline::meter_id(self.pipeline as This)),
+            );
             unsafe {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
+            crate::cardmeter::end(&list.list, meter);
             self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
             self.finish_depth_writes(list);
             crate::counts::add(crate::counts::DRAWN, 1);
@@ -6646,6 +6685,10 @@ impl State {
                 if kind == MESH {
                     self.mesh_scissor(list, true);
                 }
+                let meter = crate::cardmeter::begin(
+                    &list.list,
+                    crate::cardmeter::MeterKey::Pipeline(crate::pipeline::meter_id(self.pipeline as This)),
+                );
                 // SAFETY: an open list with everything set; the scratch buffer and
                 // host copies are kept alive by the list, and the signature is cached.
                 unsafe {
@@ -6658,6 +6701,7 @@ impl State {
                         counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
                     )
                 };
+                crate::cardmeter::end(&list.list, meter);
                 if kind == MESH {
                     self.mesh_scissor(list, false);
                 }

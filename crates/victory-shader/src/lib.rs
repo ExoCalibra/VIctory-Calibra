@@ -26,6 +26,14 @@ pub use native::{
     loose_compute, loose_metadata, native_programs,
 };
 
+/// Explicit semantic ABI version of the RDNA2 -> DXIL shader translator.
+///
+/// Bump this constant ONLY when emitted DXIL semantics, root-binding layout,
+/// or `HostShader` wire fields change in a way that invalidates cached shaders.
+/// Pure refactors, module splits, comments, `Cargo.lock` updates, and config
+/// plumbing keep the same version so pre-warmed shader caches remain valid.
+pub const TRANSLATOR_ABI_VERSION: u32 = 1;
+
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum ShaderError {
     #[error("not a DXBC container")]

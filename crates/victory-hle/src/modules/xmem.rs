@@ -3379,9 +3379,21 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
     // SAFETY: our own process and a sized structure.
     unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
     let (gpu_optimal, standard) = victory_gpu::console::current().title_memory();
+    let title_limit = gpu_optimal + standard - TRANSFERRED.load(Ordering::Relaxed);
+    static PROCESS_COMMIT: LazyLock<bool> = LazyLock::new(|| {
+        std::env::var_os("VICTORY_TITLE_MEMORY").is_some_and(|v| v == "process")
+    });
+    // Cap reported commit at 85% of the console budget unless `VICTORY_TITLE_MEMORY=process`:
+    // our host D3D12/shadow/PSO commit otherwise makes the title believe it exceeded its
+    // 13.5-13.8 GB console budget and trigger its own OOM breakpoint / streaming panic.
+    let title_used = if *PROCESS_COMMIT {
+        counters.PagefileUsage
+    } else {
+        counters.PagefileUsage.min(title_limit / 100 * 85)
+    };
     let stats = WorkingSet {
-        title_limit: gpu_optimal + standard - TRANSFERRED.load(Ordering::Relaxed),
-        title_used: counters.PagefileUsage,
+        title_limit,
+        title_used,
         gpu_optimal_limit: gpu_optimal,
         ..Default::default()
     };

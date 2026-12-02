@@ -3811,15 +3811,23 @@ impl HostHeap {
     }
 
     /// [`HostHeap::texture_slot_show_after`] of a texture whose upload `job`
-    /// makes: shown when that has run.
+    /// makes: shown when that has run *and* every Direct-queue submission begun
+    /// before the pooled texture was created has retired (`show_new_later`).
     pub(crate) fn texture_slot_show_ahead(&self, job: &crate::texture::ahead::Job, index: u32, handle: u64, key: u64) {
         if !self.show_later(index, handle, key) {
             return;
         }
+        let after = if show_new_later() {
+            view_at(key as u32, (key >> 32) as u32)
+                .and_then(|v| begun_before(&v))
+                .unwrap_or(0)
+        } else {
+            0
+        };
         let heap = std::ptr::from_ref(self) as usize;
         let late = Some(crate::frame::current());
         job.then(move || {
-            let flip = Flip { after: 0, heap, index, handle, key, late };
+            let flip = Flip { after, heap, index, handle, key, late };
             FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(flip);
         });
     }
@@ -4033,6 +4041,14 @@ impl HostHeap {
                     LATE[4].fetch_add(1, Relaxed);
                     continue;
                 }
+            }
+            if show_new_later()
+                && let Some(need) = begun_before(&view)
+                && need > finished
+            {
+                FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(Flip { after: need, ..f });
+                NEW_LATER.fetch_add(1, Relaxed);
+                continue;
             }
             if let Some(kept) = make(&view, self.at(f.index)) {
                 #[cfg(feature = "diagnostics")]

@@ -3372,6 +3372,85 @@ fn has_smaller_overlap(owner_start: u64, owner_len: u64, address: u64, len: u64)
     false
 }
 
+/// Returns the coalesced `[start, end)` sub-intervals inside `[address, address + len)`
+/// that overlap any registered title buffer or loose window strictly smaller than
+/// `owner_len` (excluding the exact `[owner_start, owner_start + owner_len)` range).
+///
+/// Used by [`Shadow::shader_writes`] under `VICTORY_HW_RT=1` (`hwrt_wc_mode() == 1`)
+/// so a small aliased HWRT sub-buffer inside a 45 MB or 174 MB write-combined heap
+/// only forces GPU compare/readback for the exact overlapping sub-buffer interval
+/// instead of defeating `VICTORY_WC_NO_BACK=1` for the entire multi-megabyte heap.
+fn smaller_overlap_subranges(owner_start: u64, owner_len: u64, address: u64, len: u64) -> Vec<(u64, u64)> {
+    let Some(end) = address.checked_add(len) else {
+        return Vec::new();
+    };
+    if address >= end {
+        return Vec::new();
+    }
+    let owner_end = owner_start.saturating_add(owner_len);
+    let mut hits: Vec<(u64, u64)> = Vec::new();
+    {
+        let map = buffers_read();
+        for (&(start, _), entry) in map.range((address, 0)..(end, 0)) {
+            let sub_len = entry.end.saturating_sub(start);
+            if !(start == owner_start && entry.end == owner_end) && sub_len > 0 && sub_len < owner_len {
+                let lo = start.max(address);
+                let hi = entry.end.min(end);
+                if lo < hi {
+                    hits.push((lo, hi));
+                }
+            }
+        }
+        let lowest = address.saturating_sub(MAX_BUFFER_SIZE.load(Ordering::Relaxed));
+        for (&(start, _), entry) in map.range((lowest, 0)..(address, 0)).rev() {
+            if entry.end > address {
+                let sub_len = entry.end.saturating_sub(start);
+                if !(start == owner_start && entry.end == owner_end) && sub_len < owner_len {
+                    let lo = start.max(address);
+                    let hi = entry.end.min(end);
+                    if lo < hi {
+                        hits.push((lo, hi));
+                    }
+                }
+            }
+        }
+    }
+    {
+        let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        for (&(start, bytes), _) in map.range((address, 0)..(end, 0)) {
+            if bytes > 0 && bytes < owner_len {
+                let lo = start.max(address);
+                let hi = start.saturating_add(bytes).min(end);
+                if lo < hi {
+                    hits.push((lo, hi));
+                }
+            }
+        }
+        for (&(start, bytes), _) in map.range(..(address, 0)).rev().take(32) {
+            let sub_end = start.saturating_add(bytes);
+            if sub_end > address && bytes < owner_len {
+                let lo = start.max(address);
+                let hi = sub_end.min(end);
+                if lo < hi {
+                    hits.push((lo, hi));
+                }
+            }
+        }
+    }
+    if hits.len() <= 1 {
+        return hits;
+    }
+    hits.sort_unstable();
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(hits.len());
+    for (lo, hi) in hits {
+        match merged.last_mut() {
+            Some(last) if lo <= last.1 => last.1 = last.1.max(hi),
+            _ => merged.push((lo, hi)),
+        }
+    }
+    merged
+}
+
 /// The smallest copy whose shader writes [`wc_no_back`] leaves on the card,
 /// in bytes (`VICTORY_WC_NO_BACK_MIN_KB`, 0 unset: all). With every copy
 /// left, the 4070 SUPER's cutscenes went near black (run xd-wcnoback,
@@ -4849,10 +4928,37 @@ impl Shadow {
         }
         if (self.card.is_some() && wc_no_back() && self.len >= wc_no_back_min() || self.mapped && !self.window)
             && self.write_combined()
-            && !(crate::hwrt::requested()
-                && hwrt_wc_mode() == 1
-                && has_smaller_overlap(self.start, self.len, address, clamped))
         {
+            if crate::hwrt::requested() && hwrt_wc_mode() == 1 {
+                let overlaps = smaller_overlap_subranges(self.start, self.len, address, clamped);
+                if overlaps.is_empty() {
+                    self.written.store(true, Ordering::Relaxed);
+                    WC_LEFT.fetch_add(clamped, Ordering::Relaxed);
+                    return;
+                }
+                let overlap_bytes: u64 = overlaps.iter().map(|&(a, b)| b - a).sum();
+                self.written.store(true, Ordering::Relaxed);
+                WC_LEFT.fetch_add(clamped.saturating_sub(overlap_bytes), Ordering::Relaxed);
+                for (sub_a, sub_b) in overlaps {
+                    let sub_len = sub_b - sub_a;
+                    if gpu_ro_skip()
+                        && let Some(ranges) = writable_subranges(sub_a, sub_len)
+                    {
+                        let kept: u64 = ranges.iter().map(|&(a, b)| b - a).sum();
+                        GPU_RO_LEFT.fetch_add(sub_len.saturating_sub(kept), Ordering::Relaxed);
+                        for (a, b) in ranges {
+                            #[cfg(feature = "diagnostics")]
+                            crate::host::wide_write(a, b - a, pipeline);
+                            self.defer_write_range(list, a, b - a);
+                        }
+                    } else {
+                        #[cfg(feature = "diagnostics")]
+                        crate::host::wide_write(sub_a, sub_len, pipeline);
+                        self.defer_write_range(list, sub_a, sub_len);
+                    }
+                }
+                return;
+            }
             self.written.store(true, Ordering::Relaxed);
             WC_LEFT.fetch_add(clamped, Ordering::Relaxed);
             return;
@@ -9355,6 +9461,29 @@ mod arena_card_tests {
         assert!(has_smaller_overlap(base, outer_len, inner_start + 4096, 4096));
         assert!(!has_smaller_overlap(base, outer_len, base, 256 << 10));
         assert!(!has_smaller_overlap(inner_start, inner_len, inner_start, inner_len));
+
+        // Interval clipping returns ONLY the inner 64 KiB sub-buffer rather than
+        // forcing the remaining 1,984 KiB of the outer WC heap onto readback.
+        assert_eq!(
+            super::smaller_overlap_subranges(base, outer_len, base, outer_len),
+            vec![(inner_start, inner_start + inner_len)]
+        );
+        assert_eq!(
+            super::smaller_overlap_subranges(base, outer_len, inner_start + 4096, 4096),
+            vec![(inner_start + 4096, inner_start + 8192)]
+        );
+        assert!(super::smaller_overlap_subranges(base, outer_len, base, 256 << 10).is_empty());
+        assert!(super::smaller_overlap_subranges(inner_start, inner_len, inner_start, inner_len).is_empty());
+
+        // Overlapping / adjacent inner buffers coalesce cleanly.
+        let second_start = inner_start + (32 << 10);
+        let second_len = 64 << 10;
+        register(0x9003, second_start, second_len);
+        assert_eq!(
+            super::smaller_overlap_subranges(base, outer_len, base, outer_len),
+            vec![(inner_start, second_start + second_len)]
+        );
+        unregister(0x9003, second_start);
 
         unregister(0x9001, base);
         unregister(0x9002, inner_start);

@@ -654,10 +654,12 @@ dependencies = [
  "blake3",
  "clap",
  "memchr",
+ "mimalloc",
  "tracing",
  "victory-core",
  "victory-formats",
  "victory-game",
+ "victory-gpu",
  "victory-hle",
  "victory-loader",
  "victory-pe",
@@ -674,6 +676,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "toml",
+ "tracing",
  "tracing-subscriber",
 ]
 
@@ -704,6 +707,7 @@ dependencies = [
  "mimalloc",
  "tempfile",
  "tracing",
+ "victory-core",
  "victory-formats",
  "victory-pipeline",
  "victory-shader",
@@ -771,6 +775,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "thiserror",
+ "victory-core",
  "windows",
  "windows-sys",
  "zlib-rs",

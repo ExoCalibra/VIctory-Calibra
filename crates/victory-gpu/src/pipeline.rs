@@ -508,8 +508,54 @@ struct Pipeline {
     /// One of the ray-tracing structure builder's ([`Builder`]).
     #[cfg(windows)]
     builder: bool,
+    /// Stable compact ID for `cardmeter` GPU timestamp attribution (valid even
+    /// if the title releases the `Pipeline` COM object before the 600-frame log).
+    #[cfg(windows)]
+    meter_id: u32,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
+
+#[cfg(windows)]
+static METER_LABELS: std::sync::RwLock<Vec<String>> = std::sync::RwLock::new(Vec::new());
+
+#[cfg(windows)]
+fn register_meter_label(shaders: &[Arc<Shader>], builder: bool) -> u32 {
+    let mut parts: Vec<String> = shaders
+        .iter()
+        .map(|s| format!("{}:{}", s.stage, s.hash))
+        .collect();
+    if builder {
+        parts.push("bvh_builder".to_owned());
+    }
+    let label = if parts.is_empty() {
+        "empty".to_owned()
+    } else {
+        parts.join("+")
+    };
+    let mut labels = METER_LABELS.write().unwrap_or_else(|e| e.into_inner());
+    let id = labels.len() as u32;
+    labels.push(label);
+    id
+}
+
+#[cfg(windows)]
+#[inline]
+pub(crate) fn meter_id(this: This) -> u32 {
+    if this.is_null() {
+        0
+    } else {
+        pipeline(this).meter_id
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn meter_name(id: u32) -> String {
+    let labels = METER_LABELS.read().unwrap_or_else(|e| e.into_inner());
+    labels
+        .get(id as usize)
+        .cloned()
+        .unwrap_or_else(|| format!("pipeline#{id}"))
+}
 
 /// Stage names, in description order.
 const GRAPHICS_STAGES: [&str; 5] = ["vertex", "pixel", "domain", "hull", "geometry"];
@@ -718,6 +764,8 @@ fn hand_out(
         b.pipelines.push(host.clone());
         b.whole = false;
     }
+    #[cfg(windows)]
+    let meter_id = register_meter_label(&shaders, builder);
     let pipeline = Box::new(Pipeline {
         object: Object::new(&FUNCTIONS),
         packet: [0; 8],
@@ -727,6 +775,8 @@ fn hand_out(
         masked: OnceLock::new(),
         #[cfg(windows)]
         builder,
+        #[cfg(windows)]
+        meter_id,
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });

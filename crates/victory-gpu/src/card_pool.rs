@@ -70,8 +70,9 @@ fn mask(first: u32, n: u32) -> u64 {
 
 impl Pool {
     /// The slots of buffers only the pool holds any more are free again, and
-    /// completely empty 4 MiB heaps beyond [`SPARE_BLOCKS`] are returned to D3D12.
-    fn reclaim(&mut self) {
+    /// completely empty 4 MiB heaps beyond [`SPARE_BLOCKS`] are returned to D3D12
+    /// via fence-gated retirement outside the pool lock.
+    fn reclaim(&mut self, retired: &mut Vec<ID3D12Heap>) {
         self.reclaimed = Some(std::time::Instant::now());
         let blocks = &mut self.blocks;
         self.live.retain(|_, (buffer, block, first, n)| {
@@ -88,8 +89,10 @@ impl Pool {
         for slot in &mut self.blocks {
             if slot.as_ref().is_some_and(|b| b.used == 0) {
                 empty += 1;
-                if empty > SPARE_BLOCKS {
-                    *slot = None;
+                if empty > SPARE_BLOCKS
+                    && let Some(b) = slot.take()
+                {
+                    retired.push(b.heap);
                 }
             }
         }
@@ -116,14 +119,14 @@ impl Pool {
 
     /// Room for `n` slots: in a block there, else after a reclaim, else in a
     /// new block.
-    fn place(&mut self, device: &ID3D12Device, n: u32) -> Option<(usize, u32)> {
+    fn place(&mut self, device: &ID3D12Device, n: u32, retired: &mut Vec<ID3D12Heap>) -> Option<(usize, u32)> {
         if self.reclaimed.is_none_or(|t| t.elapsed() >= RECLAIM_EVERY) {
-            self.reclaim();
+            self.reclaim(retired);
         }
         if let Some(at) = self.room(n) {
             return Some(at);
         }
-        self.reclaim();
+        self.reclaim(retired);
         if let Some(at) = self.room(n) {
             return Some(at);
         }
@@ -176,18 +179,32 @@ impl Pool {
     }
 }
 
+fn retire_heaps(retired: Vec<ID3D12Heap>) {
+    if cfg!(test) {
+        drop(retired);
+    } else {
+        for heap in retired {
+            crate::host::retire(heap);
+        }
+    }
+}
+
 /// Periodic reclaim called from the 1-second pool sweep so idle 4 MiB heaps
 /// return to D3D12 even when no new small UAV buffer is being allocated.
 pub(crate) fn trim() {
     if !on() {
         return;
     }
-    let Ok(mut guard) = POOL.try_lock() else {
-        return;
-    };
-    if let Some(pool) = guard.as_mut() {
-        pool.reclaim();
+    let mut retired = Vec::new();
+    {
+        let Ok(mut guard) = POOL.try_lock() else {
+            return;
+        };
+        if let Some(pool) = guard.as_mut() {
+            pool.reclaim(&mut retired);
+        }
     }
+    retire_heaps(retired);
 }
 
 /// A buffer of `size` bytes in the card's own memory that shaders may write
@@ -200,49 +217,54 @@ pub(crate) fn buffer(device: &ID3D12Device, size: u64) -> Option<ID3D12Resource>
         return None;
     }
     let n = size.div_ceil(SLOT) as u32;
-    let mut guard = POOL.lock().unwrap_or_else(|e| e.into_inner());
-    let pool = guard.get_or_insert_with(Pool::default);
-    let (block, first) = pool.place(device, n)?;
-    let heap = &pool.blocks[block].as_ref()?.heap;
-    let desc = D3D12_RESOURCE_DESC {
-        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-        Width: size,
-        Height: 1,
-        DepthOrArraySize: 1,
-        MipLevels: 1,
-        SampleDesc: DXGI_SAMPLE_DESC {
-            Count: 1,
-            Quality: 0,
-        },
-        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-        ..Default::default()
-    };
-    let mut buffer: Option<ID3D12Resource> = None;
-    // SAFETY: a buffer at a 64 KiB multiple of a buffer heap, inside it, over
-    // slots no live buffer has.
-    let made = unsafe {
-        device.CreatePlacedResource(
-            heap,
-            u64::from(first) * SLOT,
-            &desc,
-            D3D12_RESOURCE_STATE_COMMON,
-            None,
-            &mut buffer,
-        )
-    };
-    if let Err(e) = made {
-        tracing::warn!(error = %e, size, "no placed small buffer; a committed one is made");
-        return None;
-    }
-    let buffer = buffer?;
-    crate::host::name(&buffer, || format!("card_pool uav {size}B b{block}s{first}"));
-    if let Some(b) = pool.blocks[block].as_mut() {
-        b.used |= mask(first, n);
-    }
-    pool.live
-        .insert(buffer.as_raw() as usize, (buffer.clone(), block, first, n));
-    Some(buffer)
+    let mut retired = Vec::new();
+    let out = (|| {
+        let mut guard = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        let pool = guard.get_or_insert_with(Pool::default);
+        let (block, first) = pool.place(device, n, &mut retired)?;
+        let heap = &pool.blocks[block].as_ref()?.heap;
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: size,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut buffer: Option<ID3D12Resource> = None;
+        // SAFETY: a buffer at a 64 KiB multiple of a buffer heap, inside it, over
+        // slots no live buffer has.
+        let made = unsafe {
+            device.CreatePlacedResource(
+                heap,
+                u64::from(first) * SLOT,
+                &desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut buffer,
+            )
+        };
+        if let Err(e) = made {
+            tracing::warn!(error = %e, size, "no placed small buffer; a committed one is made");
+            return None;
+        }
+        let buffer = buffer?;
+        crate::host::name(&buffer, || format!("card_pool uav {size}B b{block}s{first}"));
+        if let Some(b) = pool.blocks[block].as_mut() {
+            b.used |= mask(first, n);
+        }
+        pool.live
+            .insert(buffer.as_raw() as usize, (buffer.clone(), block, first, n));
+        Some(buffer)
+    })();
+    retire_heaps(retired);
+    out
 }
 
 /// Live blocks retained, and the bytes of the slots in use.

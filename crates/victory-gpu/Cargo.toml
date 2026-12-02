@@ -9,12 +9,13 @@ publish.workspace = true
 
 [dependencies]
 blake3.workspace = true
-# mimalloc (MIT) as the global allocator instead of the Windows heap (eliminates cross-thread heap contention).
-mimalloc = { version = "0.1.52", default-features = false }
+# Used by `copystat::Counting` when wrapped as the binary's global allocator in `apps/victory`.
+mimalloc.workspace = true
 zlib-rs.workspace = true
 tracing.workspace = true
 anyhow.workspace = true
 tempfile.workspace = true
+victory-core.workspace = true
 victory-formats.workspace = true
 victory-pipeline.workspace = true
 victory-shader = { workspace = true, features = ["host"] }

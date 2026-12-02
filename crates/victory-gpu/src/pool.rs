@@ -48,11 +48,14 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     let texture_limit = texture_spares(memory, limit, spare_scale().then(ahead));
     SPARES.store(texture_limit, Ordering::Relaxed);
     let tick = now();
+    let done_sub = finished_submission();
     // A full pool can become idle while another subsystem needs the VRAM.
     // A busy allocator observes the new limit on its next allocation or tick.
+    let mut retired_heaps = Vec::new();
     if let Ok(mut pool) = TEXTURES.try_lock() {
-        pool.reclaim(tick, texture_limit, true);
+        pool.reclaim_at(tick, done_sub, texture_limit, true, &mut retired_heaps);
     }
+    let mut retired_staging = Vec::new();
     if let Ok(mut pool) = STAGING.try_lock() {
         let staging_limit = if crate::residency::critical_commit() {
             0
@@ -61,7 +64,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         } else {
             limit
         };
-        pool.reclaim(tick, staging_limit, true);
+        pool.reclaim_at(tick, done_sub, staging_limit, true, &mut retired_staging);
     }
     let buffers_limit = if crate::residency::critical_commit() {
         0
@@ -72,9 +75,11 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     };
     for buffers in [&UPLOADS, &SHARED] {
         if let Ok(mut pool) = buffers.try_lock() {
-            pool.reclaim(tick, buffers_limit, true);
+            pool.reclaim_at(tick, done_sub, buffers_limit, true, &mut retired_heaps);
         }
     }
+    retire_blocks(retired_heaps);
+    retire_blocks(retired_staging);
     crate::card_pool::trim();
     if stats_on() {
         static ASKED: AtomicU64 = AtomicU64::new(0);
@@ -146,6 +151,20 @@ const REST: u64 = 2500;
 
 fn now() -> u64 {
     crate::host::now_ms()
+}
+
+/// Submission watermark covering both started host submissions and title queue
+/// submissions waiting behind them (`crate::host::retire` convention), so a
+/// returned pool piece is never reused while a stalled/compiling list still
+/// references its heap offset.
+fn retired_submission() -> u64 {
+    crate::host::submissions()
+        .0
+        .saturating_add(crate::queue::queued())
+}
+
+fn finished_submission() -> u64 {
+    crate::host::submissions().1
 }
 
 pub(crate) fn on() -> bool {
@@ -297,8 +316,8 @@ struct Pool<B> {
     blocks: Vec<Option<Block<B>>>,
     /// Bytes in the free ranges of retained blocks.
     free_bytes: u64,
-    /// Pieces given back, and when each may be used again.
-    resting: VecDeque<(u64, Piece)>,
+    /// Pieces given back, with `(ready_ms, retired_sub, piece)`.
+    resting: VecDeque<(u64, u64, Piece)>,
     /// The empty blocks it was last told to keep, and the most it keeps.
     spare: usize,
     most: usize,
@@ -333,7 +352,8 @@ impl<B: Clone> Pool<B> {
         ripe: Ripe,
         mut make: impl FnMut() -> Option<B>,
     ) -> Option<(Piece, B, bool)> {
-        let (i, start) = match self.cut(len, align, now, ripe)? {
+        let mut retired = Vec::new();
+        let (i, start) = match self.cut(len, align, now, ripe, &mut retired)? {
             Some(found) => found,
             None => {
                 if !self.may_grow(now) {
@@ -359,13 +379,25 @@ impl<B: Clone> Pool<B> {
 
     /// Where a piece of `len` bytes was cut from a block there is: `None`
     /// if it is never pooled, `Some(None)` if no block has room.
-    fn cut(&mut self, len: u64, align: u64, now: u64, ripe: Ripe) -> Option<Option<(usize, u64)>> {
+    fn cut(
+        &mut self,
+        len: u64,
+        align: u64,
+        now: u64,
+        ripe: Ripe,
+        retired: &mut Vec<B>,
+    ) -> Option<Option<(usize, u64)>> {
         // With blocks made ahead, what would be an allocation of its own (and
         // new when the card first reads it) lies in one of those too.
         if len == 0 || len > if ripe.ahead > 0 { BLOCK } else { BLOCK / 2 } {
             return None;
         }
-        self.rested(now);
+        let done_sub = if cfg!(test) {
+            finished_submission().max(ripe.finished)
+        } else {
+            finished_submission()
+        };
+        self.reclaim_at(now, done_sub, SPARES.load(Ordering::Relaxed), false, retired);
         let mut found = None;
         for (i, block) in self.blocks.iter_mut().enumerate() {
             if let Some(block) = block
@@ -467,19 +499,38 @@ impl<B: Clone> Pool<B> {
     }
 
     fn give(&mut self, piece: Piece, now: u64) {
-        self.resting.push_back((now + REST, piece));
+        self.give_at(piece, now, 0);
+    }
+
+    fn give_at(&mut self, piece: Piece, now: u64, retired_sub: u64) {
+        self.resting.push_back((now.saturating_add(REST), retired_sub, piece));
     }
 
     /// Makes the pieces that rested long enough free, and lets go of empty
     /// blocks past [`SPARE`].
+    #[cfg(test)]
     fn rested(&mut self, now: u64) {
         self.reclaim(now, SPARES.load(Ordering::Relaxed), false);
     }
 
+    #[cfg(test)]
     fn reclaim(&mut self, now: u64, limit: usize, sweep: bool) {
+        let mut retired = Vec::new();
+        self.reclaim_at(now, u64::MAX, limit, sweep, &mut retired);
+    }
+
+    fn reclaim_at(
+        &mut self,
+        now: u64,
+        finished_sub: u64,
+        limit: usize,
+        sweep: bool,
+        retired: &mut Vec<B>,
+    ) {
         let mut any = false;
-        while let Some(&(ready, piece)) = self.resting.front()
+        while let Some(&(ready, retired_sub, piece)) = self.resting.front()
             && ready <= now
+            && retired_sub <= finished_sub
         {
             self.resting.pop_front();
             if let Some(block) = self.blocks[piece.block].as_mut() {
@@ -496,8 +547,10 @@ impl<B: Clone> Pool<B> {
             for block in &mut self.blocks {
                 if block.as_ref().is_some_and(|b| b.free.whole(BLOCK)) {
                     spare += 1;
-                    if spare > most {
-                        *block = None;
+                    if spare > most
+                        && let Some(b) = block.take()
+                    {
+                        retired.push(b.memory);
                         self.free_bytes -= BLOCK;
                         LET_GO[0].fetch_add(1, Ordering::Relaxed);
                         LET_GO[1].fetch_add(BLOCK, Ordering::Relaxed);
@@ -531,7 +584,7 @@ impl<B: Clone> Pool<B> {
             // (Pieces that rest count as taken: they are not free yet.)
             c.full[((BLOCK - free) * 4 / BLOCK).min(3) as usize] += 1;
         }
-        c.resting = self.resting.iter().map(|(_, piece)| piece.len).sum();
+        c.resting = self.resting.iter().map(|(_, _, piece)| piece.len).sum();
         c
     }
 }
@@ -581,6 +634,16 @@ fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
 ///
 /// Two threads that both find no room may each make a block; the second
 /// is a block made ahead, or a spare that [`Pool::reclaim`] lets go.
+fn retire_blocks<B: 'static>(retired: Vec<B>) {
+    if cfg!(test) {
+        drop(retired);
+    } else {
+        for block in retired {
+            crate::host::retire(block);
+        }
+    }
+}
+
 fn take_from<B: Clone + 'static>(
     pool: &'static Mutex<Pool<B>>,
     len: u64,
@@ -589,14 +652,24 @@ fn take_from<B: Clone + 'static>(
     mut make: impl FnMut() -> Option<B>,
 ) -> Option<(Piece, B, bool)> {
     let first = ripe();
+    let mut retired = Vec::new();
     let mut p = lock(pool);
-    let (i, start) = match p.cut(len, align, now(), first)? {
+    let cut_res = p.cut(len, align, now(), first, &mut retired);
+    let Some(cut_opt) = cut_res else {
+        drop(p);
+        retire_blocks(retired);
+        return None;
+    };
+    let (i, start) = match cut_opt {
         Some(found) => found,
         None => {
             if !p.may_grow(now()) {
+                drop(p);
+                retire_blocks(retired);
                 return None;
             }
             drop(p);
+            retire_blocks(std::mem::take(&mut retired));
             let made = make();
             let mark = ripe().started;
             p = lock(pool);
@@ -613,6 +686,7 @@ fn take_from<B: Clone + 'static>(
     }
     let taken = p.taken(i, start, len, first);
     drop(p);
+    retire_blocks(retired);
     if ahead {
         /// Counts the block as made (or not) even if `make` unwinds.
         struct Making<B: Clone + 'static>(&'static Mutex<Pool<B>>);
@@ -846,7 +920,8 @@ pub(crate) struct StagingPiece(Piece);
 
 impl Drop for StagingPiece {
     fn drop(&mut self) {
-        lock(&STAGING).give(self.0, now());
+        let retired = retired_submission();
+        lock(&STAGING).give_at(self.0, now(), retired);
     }
 }
 
@@ -933,7 +1008,8 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
                 HELD.fetch_sub(gone.piece.len, Ordering::Relaxed);
                 counted(gone.piece, gone.small, false);
             }
-            lock(gone.to).give(gone.piece, now());
+            let retired = retired_submission();
+            lock(gone.to).give_at(gone.piece, now(), retired);
         }
         left
     }
@@ -2105,5 +2181,25 @@ mod tests {
         pool.unmark_stuck(&next, 60_000);
         let after = pool.pick_draining_at(2, 32_000);
         assert_eq!(after.len(), 2);
+    }
+
+    #[test]
+    fn resting_pieces_wait_for_both_wall_clock_and_gpu_submission_fence() {
+        let mut pool: Pool<u32> = Pool::new(4);
+        let (piece, _, _) = pool.take(1 << 20, 65536, 100, || Some(1)).unwrap();
+        let free_while_held = pool.free_bytes;
+        // Returned at t = 100 while submission 42 is still in flight / unsubmitted.
+        pool.give_at(piece, 100, 42);
+        assert_eq!(pool.resting.len(), 1);
+        // Even 10 seconds later (past REST = 2500 ms), if GPU finished_sub is 41,
+        // the piece MUST NOT be reclaimed into `free_bytes` (prevents 0x887A0006 UAF).
+        let mut retired = Vec::new();
+        pool.reclaim_at(100 + REST + 10_000, 41, 4, true, &mut retired);
+        assert_eq!(pool.resting.len(), 1);
+        assert_eq!(pool.free_bytes, free_while_held);
+        // Once submission 42 retires on the GPU fence, reclaim frees the piece cleanly.
+        pool.reclaim_at(100 + REST + 10_000, 42, 4, true, &mut retired);
+        assert!(pool.resting.is_empty());
+        assert_eq!(pool.free_bytes, BLOCK);
     }
 }

@@ -23,6 +23,8 @@ mod ambient;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
 #[cfg(windows)]
+mod cardmeter;
+#[cfg(windows)]
 mod card_pool;
 #[cfg(windows)]
 mod compose;
@@ -30,13 +32,8 @@ pub mod console;
 pub mod controls_ui;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
-
-/// mimalloc instead of the Windows heap: our threads make and free many
-/// small blocks a frame (lists, steps, tables). Diagnostics builds count
-/// every block over it (`copystat`'s `Counting`).
-#[cfg(not(all(windows, feature = "diagnostics")))]
-#[global_allocator]
-static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
+#[cfg(all(windows, feature = "diagnostics"))]
+pub use copystat::Counting as CountingAllocator;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod faultbook;
 #[cfg(windows)]

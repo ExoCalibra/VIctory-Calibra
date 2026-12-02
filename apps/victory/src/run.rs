@@ -150,6 +150,7 @@ pub fn run(exe: &Path, launch: &Launch) -> Result<()> {
 
     if execute {
         check_cpu_features()?;
+        victory_core::switches::log_startup_audit();
     }
     // A title that relaunched itself: the old process must be gone first.
     victory_hle::modules::lifecycle::wait_for_previous();

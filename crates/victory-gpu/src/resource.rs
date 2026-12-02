@@ -3232,13 +3232,31 @@ pub(crate) fn let_go_idle() {
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
     let mut vram_bytes = 0u64;
     let mut unmapped_went = 0u64;
+    let mut deferred_retire: Vec<Made> = Vec::new();
+    let began = std::time::Instant::now();
     let all = textures();
     let unmapped_now = drain_unmapped();
+    const PART: usize = 8192;
+    const AGE_PART: usize = 16384;
+    static FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static AGE_FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static WHOLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let whole = *WHOLE.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_some_and(|v| v == "whole"));
     // With a VRAM limit, drain the longest idle copies first regardless of
-    // whether PC commit pressure (`host_idle`) is also active.
+    // whether PC commit pressure (`host_idle`) is also active. Bound non-forced
+    // scans to `AGE_PART` entries via `AGE_FROM` so `TEXTURES` is never held
+    // across 100k-200k entries on a 3-second soft-budget sweep (`75-87 ms` hitch).
     let mut by_age: Vec<(u64, usize)> = Vec::new();
     if vram_most != u64::MAX {
-        for &at in all.iter() {
+        let age_start = if flush != 0 || whole { 0 } else { AGE_FROM.load(Relaxed) };
+        let age_cap = if flush != 0 || whole { usize::MAX } else { AGE_PART };
+        let mut age_seen = 0usize;
+        let mut age_next = 0usize;
+        for &at in all.range(age_start..).take(age_cap) {
+            age_seen += 1;
+            if age_seen == AGE_PART {
+                age_next = at.saturating_add(1);
+            }
             // SAFETY: as below.
             let r = unsafe { &*(at as *const Resource) };
             let used = r.host.used.load(Relaxed);
@@ -3246,43 +3264,40 @@ pub(crate) fn let_go_idle() {
                 by_age.push((used & 0xffff_ffff, at));
             }
         }
+        if flush == 0 && !whole {
+            AGE_FROM.store(age_next, Relaxed);
+        }
         by_age.sort_unstable();
     }
     // Without one, while textures are kept for minutes, a part of them at
     // each look, the next one at the next: a play has over 100,000
     // (`VICTORY_TEXTURE_SWEEP=whole`: all each time, as before).
-    const PART: usize = 8192;
-    static FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    static WHOLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let whole = *WHOLE.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_some_and(|v| v == "whole"));
     let part = if vram_most != u64::MAX {
         if host_idle.is_some() { PART } else { 0 }
-    } else if flush != 0 || whole || (vram_idle_ms < 60_000 && host_idle.is_none()) {
+    } else if flush != 0 || whole {
         usize::MAX
     } else {
         PART
     };
     let from = if part == PART { FROM.load(Relaxed) } else { 0 };
     let mut looked = 0;
-    let began = std::time::Instant::now();
     let age_iter = by_age.iter().map(|&(_, at)| (true, at));
     let part_iter = all.range(from..).take(part).copied().map(|at| (false, at));
     for (from_age, at) in age_iter.chain(part_iter) {
-        if from_age && vram_bytes >= vram_most {
-            continue;
-        }
-        if !from_age {
+        if from_age {
+            if vram_bytes >= vram_most {
+                continue;
+            }
+            if flush == 0 && went >= 64 && look_budget().is_some_and(|b| began.elapsed() >= b) {
+                break;
+            }
+        } else {
             if vram_bytes >= vram_most && host_idle.is_none() {
                 break;
             }
-            // Under host memory pressure a look goes on from where the last one
-            // stopped instead of holding the table for as long as it takes: with
-            // over 200,000 copies, looks took 85 ms on average, once a second,
-            // on the submitting thread (issue #3512).
             if flush == 0
-                && host_idle.is_some()
                 && (part == PART || vram_most != u64::MAX)
-                && looked > 0
+                && looked >= 256
                 && look_budget().is_some_and(|b| began.elapsed() >= b)
             {
                 if part == PART {
@@ -3381,20 +3396,37 @@ pub(crate) fn let_go_idle() {
             } else {
                 vram_bytes += host.bytes;
             }
-            crate::host::retire(host);
+            deferred_retire.push((host, None));
         }
     }
     // Every 5 s, also reclaim placed render targets / UAVs whose title memory
     // has been unmapped and which have been idle and unreferenced for 30 s.
+    // Bounded by cursor `RT_FROM` (`RT_PART` entries + `look_budget()`) so
+    // `TEXTURES` is never held across 100k+ entries in one frame.
+    const RT_PART: usize = 4096;
     static NEXT_DEAD_RT_SWEEP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static RT_FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let now_ms = crate::host::now_ms();
     let next_rt = NEXT_DEAD_RT_SWEEP.load(Relaxed);
-    if now_ms >= next_rt
+    if (flush != 0 || look_budget().is_none_or(|b| began.elapsed() < b))
+        && now_ms >= next_rt
         && NEXT_DEAD_RT_SWEEP.compare_exchange(next_rt, now_ms.saturating_add(5_000), Relaxed, Relaxed).is_ok()
     {
         let mut dead_rts = 0u64;
         let mut dead_bytes = 0u64;
-        for &at in all.iter() {
+        let rt_start = if flush != 0 { 0 } else { RT_FROM.load(Relaxed) };
+        let rt_cap = if flush != 0 { usize::MAX } else { RT_PART };
+        let mut rt_seen = 0usize;
+        let mut rt_next = 0usize;
+        for &at in all.range(rt_start..).take(rt_cap) {
+            if flush == 0 && rt_seen >= 256 && look_budget().is_some_and(|b| began.elapsed() >= b) {
+                rt_next = at;
+                break;
+            }
+            rt_seen += 1;
+            if rt_seen == RT_PART {
+                rt_next = at.saturating_add(1);
+            }
             // SAFETY: table lock `all` is held.
             let r = unsafe { &*(at as *const Resource) };
             let used = r.host.used.load(Relaxed);
@@ -3424,27 +3456,39 @@ pub(crate) fn let_go_idle() {
             if let Some((host, twin)) = gone {
                 dead_rts += 1;
                 dead_bytes += host.bytes;
-                crate::host::retire(host);
-                if let Some(twin) = twin {
-                    crate::host::retire(twin);
-                }
+                deferred_retire.push((host, twin));
             }
+        }
+        if flush == 0 {
+            RT_FROM.store(rt_next, Relaxed);
         }
         if dead_rts > 0 {
             tracing::info!(dead_rts, freed_mb = dead_bytes >> 20, "reclaimed unmapped idle render targets");
         }
     }
-    if pool_move_on() {
+    let moved_starts = if pool_move_on() && (flush != 0 || look_budget().is_none_or(|b| began.elapsed() < b)) {
         let draining = crate::pool::pick_draining_blocks(2);
         if !draining.is_empty() {
-            move_out(&draining, &all);
+            move_out(&draining, &all, began)
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+    // The table of textures is let go first: `retire`, `slot_evict`, and
+    // `descriptor::host::moved` take their own locks, and releasing `TEXTURES`
+    // before retiring/notifying eliminates lock nesting and keeps worker lookups unblocked.
+    drop(all);
+    for (host, twin) in deferred_retire {
+        crate::host::retire(host);
+        if let Some(twin) = twin {
+            crate::host::retire(twin);
         }
     }
-    // The table of textures is let go first: `slot_evict` takes it itself,
-    // and a lock taken twice by one thread waits for ever (upstream's patch
-    // 07: the hang of every run with `VICTORY_SLOT_EVICT=1` as soon as the
-    // card passed its line).
-    drop(all);
+    if !moved_starts.is_empty() {
+        crate::descriptor::host::moved(moved_starts);
+    }
     SWEPT_US[0].fetch_add(1, Relaxed);
     SWEPT_US[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     SWEPT_US[2].fetch_max(began.elapsed().as_micros() as u64, Relaxed);
@@ -4351,23 +4395,42 @@ fn pool_move_bytes() -> u64 {
 pub(crate) static MOVED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 #[cfg(windows)]
-fn move_out(draining: &[usize], all: &std::collections::BTreeSet<usize>) {
+fn move_out(
+    draining: &[usize],
+    all: &std::collections::BTreeSet<usize>,
+    began: std::time::Instant,
+) -> Vec<u64> {
     use std::sync::atomic::Ordering::Relaxed;
+    const MOVE_PART: usize = 16384;
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static MOVE_FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let now = crate::host::now_ms();
     if now < NEXT.load(Relaxed) {
-        return;
+        return Vec::new();
     }
     NEXT.store(now + 1000, Relaxed);
     let budget = pool_move_bytes();
     let (mut bytes, mut n) = (0u64, 0u64);
     let mut starts = Vec::new();
     let mut moved_in = vec![false; draining.len()];
-    let mut hit_budget = false;
-    for &at in all.iter() {
-        if bytes >= budget {
-            hit_budget = true;
+    let mut stopped_early = false;
+    let start_at = MOVE_FROM.load(Relaxed);
+    let mut seen = 0usize;
+    let mut next_at = 0usize;
+    for &at in all.range(start_at..).take(MOVE_PART) {
+        if bytes >= budget
+            || (seen >= 256
+                && seen.is_multiple_of(256)
+                && look_budget().is_some_and(|b| began.elapsed() >= b))
+        {
+            stopped_early = true;
+            next_at = at;
             break;
+        }
+        seen += 1;
+        if seen == MOVE_PART {
+            stopped_early = true;
+            next_at = at.saturating_add(1);
         }
         // SAFETY: caller holds the global texture table lock `all`.
         let r = unsafe { &*(at as *const Resource) };
@@ -4398,11 +4461,10 @@ fn move_out(draining: &[usize], all: &std::collections::BTreeSet<usize>) {
         n += 1;
         starts.push(r.data() as u64);
     }
-    // If we scanned every live texture without hitting the byte cap, any
-    // draining block that yielded zero movable textures holds only unmovable
-    // entries (e.g. host-written or twin-backed): release its draining slot so
-    // compaction immediately moves on to other fragmented 64 MiB blocks.
-    if !hit_budget {
+    MOVE_FROM.store(next_at, Relaxed);
+    // Only unmark a draining block as `stuck` when a pass started at `0` and
+    // walked the entire live table to completion without finding any movable texture.
+    if start_at == 0 && !stopped_early {
         let stuck: Vec<usize> = draining
             .iter()
             .zip(&moved_in)
@@ -4413,12 +4475,11 @@ fn move_out(draining: &[usize], all: &std::collections::BTreeSet<usize>) {
         }
     }
     if n == 0 {
-        return;
+        return Vec::new();
     }
     MOVED[0].fetch_add(n, Relaxed);
     MOVED[1].fetch_add(bytes, Relaxed);
     let passes = MOVED[2].fetch_add(1, Relaxed) + 1;
-    crate::descriptor::host::moved(starts);
     if passes == 1 || passes.is_multiple_of(10) {
         tracing::info!(
             frame = crate::frame::current(),
@@ -4430,6 +4491,7 @@ fn move_out(draining: &[usize], all: &std::collections::BTreeSet<usize>) {
             "texture pool: active textures compacted out of sparse blocks (VICTORY_POOL_MOVE=1)"
         );
     }
+    starts
 }
 
 #[cfg(windows)]

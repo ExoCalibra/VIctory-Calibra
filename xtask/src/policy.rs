@@ -10,10 +10,27 @@ use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 
-// (The two largest files of source are the translator's lowering, `crates/victory-shader/src/emit/lower.rs`,
-// 688 KiB, and `crates/victory-gpu/src/host.rs`, 593 KiB, on 2026-11-29.)
-const MAX_FILE_SIZE: usize = 1024 * 1024;
+// Default ceiling for all normal and newly created files (256 KiB).
+// Existing legacy files above 256 KiB are capped individually in
+// `GRANDFATHERED_MAX_SIZE` so they can only shrink over time.
+const MAX_FILE_SIZE: usize = 256 * 1024;
 const MAX_ENCODED_RUN: usize = 512;
+
+/// Shrinking per-file byte ceilings for legacy files that currently exceed
+/// [`MAX_FILE_SIZE`]. Do not add new entries here; split large modules instead.
+const GRANDFATHERED_MAX_SIZE: &[(&str, usize)] = &[
+    ("crates/victory-gpu/src/host.rs", 728 * 1024),
+    ("crates/victory-shader/src/emit/lower.rs", 664 * 1024),
+    ("crates/victory-gpu/src/descriptor/host.rs", 456 * 1024),
+    ("crates/victory-gpu/src/shadow.rs", 408 * 1024),
+    ("crates/victory-shader/src/emit/bitcode/opt.rs", 372 * 1024),
+    ("crates/victory-gpu/src/draw.rs", 364 * 1024),
+    ("crates/victory-formats/src/bcpack_goldens/bc6.rs", 312 * 1024),
+    ("crates/victory-gpu/src/resource.rs", 316 * 1024),
+    ("crates/victory-gpu/src/watch.rs", 308 * 1024),
+    ("crates/victory-shader/src/emit/rayquery.rs", 304 * 1024),
+    ("crates/victory-formats/src/bcpack_goldens/bc7.rs", 260 * 1024),
+];
 
 const ALLOWED_EXTENSIONS: &[&str] = &[
     "rs", "toml", "md", "txt", "lock", "yml", "yaml", "json", "hlsl", "hlsli", "ps1", "cmd", "sh", "py",
@@ -157,9 +174,13 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
     if !allowed {
         problems.push("file type not on the allowlist".to_owned());
     }
-    if content.len() > MAX_FILE_SIZE {
+    let max_size = GRANDFATHERED_MAX_SIZE
+        .iter()
+        .find_map(|&(p, cap)| (p == path).then_some(cap))
+        .unwrap_or(MAX_FILE_SIZE);
+    if content.len() > max_size {
         problems.push(format!(
-            "{} bytes exceeds the {MAX_FILE_SIZE}-byte limit",
+            "{} bytes exceeds the {max_size}-byte limit",
             content.len()
         ));
     }
@@ -170,19 +191,39 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
     }
     if content.contains(&0) {
         problems.push("binary content (NUL bytes)".to_owned());
-    } else if let Some(run) = longest_encoded_run(content)
-        && run > MAX_ENCODED_RUN
-    {
-        problems.push(format!("{run}-character hex/base64 run (embedded data?)"));
     } else {
-        let digits = longest_hex_literal_run(content);
-        if digits > MAX_ENCODED_RUN {
-            problems.push(format!(
-                "{digits} hex digits in one run of \\x/0x literals (embedded data?)"
-            ));
+        if let Some(line_no) = conflict_marker_line(content) {
+            problems.push(format!("git merge conflict marker at line {line_no}"));
+        }
+        if let Some(run) = longest_encoded_run(content)
+            && run > MAX_ENCODED_RUN
+        {
+            problems.push(format!("{run}-character hex/base64 run (embedded data?)"));
+        } else {
+            let digits = longest_hex_literal_run(content);
+            if digits > MAX_ENCODED_RUN {
+                problems.push(format!(
+                    "{digits} hex digits in one run of \\x/0x literals (embedded data?)"
+                ));
+            }
         }
     }
     problems
+}
+
+/// Detects leftover git conflict markers (`<<<<<<< `, `||||||| `, `>>>>>>> `)
+/// at the start of any line without flagging Markdown `=======` headings.
+fn conflict_marker_line(content: &[u8]) -> Option<usize> {
+    for (idx, line) in content.split(|&b| b == b'\n').enumerate() {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.len() >= 8
+            && line[7] == b' '
+            && (line[..7] == [b'<'; 7] || line[..7] == [b'|'; 7] || line[..7] == [b'>'; 7])
+        {
+            return Some(idx + 1);
+        }
+    }
+    None
 }
 
 /// Longest run of characters that could be hex or base64 payload.
@@ -258,10 +299,25 @@ mod tests {
             !check("data.bin", b"hello").is_empty(),
             "extension not allowed"
         );
+        // Spaced short lines so the file-size cap is tested directly rather
+        // than tripping `longest_encoded_run`.
+        let oversized = b"// ok\n".repeat(50_000);
         assert!(
-            !check("a.rs", &vec![b'a'; 600 * 1024]).is_empty(),
-            "too big"
+            !check("crates/new_mod.rs", &oversized).is_empty(),
+            "new file over 256 KiB must be rejected"
         );
+    }
+
+    #[test]
+    fn rejects_git_conflict_markers_but_allows_markdown_headings() {
+        let ours = format!("fn f() {{\n{} HEAD\n    1\n=======\n    2\n{} branch\n}}\n", "<".repeat(7), ">".repeat(7));
+        let problems = check("crates/x/src/lib.rs", ours.as_bytes());
+        assert!(
+            problems.iter().any(|p| p.contains("conflict marker")),
+            "expected conflict marker error, got {problems:?}"
+        );
+        let md = b"Heading\n=======\n\nBody with a << 2 and b >> 3.\n";
+        assert!(check("docs/notes.md", md).is_empty());
     }
 
     #[test]

@@ -3456,6 +3456,8 @@ impl HwRtManager {
         // Pin every dest/src `BlasMemory` on `list` so suballocated `BlasPool`
         // slices cannot be returned until this command list retires past its
         // last GPU fence, even if replaced in `as_map` before submission.
+        let hwrt_meter =
+            crate::cardmeter::begin(&list.list, crate::cardmeter::MeterKey::LayerHwrt);
         let mut wave_mem: Vec<Arc<BlasMemory>> = Vec::with_capacity(wave.len());
         let mut last_kept: usize = 0;
         for r in wave.iter() {
@@ -3487,7 +3489,6 @@ impl HwRtManager {
                 },
             };
 
-
             // SAFETY: open list, live resources kept on `list`, disjoint scratch slices.
             unsafe {
                 list4.BuildRaytracingAccelerationStructure(
@@ -3507,6 +3508,7 @@ impl HwRtManager {
         // One UAV barrier completes all concurrent BLAS builds/refits in this wave.
         // SAFETY: open list.
         unsafe { list4.ResourceBarrier(&[uav_barrier]) };
+        crate::cardmeter::end(&list.list, hwrt_meter);
         STATS[11].fetch_add(1, Ordering::Relaxed);
 
         let mut builds = 0u64;
@@ -4764,6 +4766,8 @@ impl HwRtManager {
             };
             list.keep(&dest_as.buffer);
 
+            let hwrt_meter =
+                crate::cardmeter::begin(&list.list, crate::cardmeter::MeterKey::LayerHwrt);
             // SAFETY: open list, live resources kept on list.
             unsafe {
                 list4.BuildRaytracingAccelerationStructure(
@@ -4795,6 +4799,7 @@ impl HwRtManager {
                     list4.ResourceBarrier(&[uav_barrier]);
                 }
             }
+            crate::cardmeter::end(&list.list, hwrt_meter);
             self.emit_postbuild(list, &list4, dest_as.gpu_va, info.ResultDataMaxSizeInBytes, &b.postbuild);
             self.tlas_version.fetch_add(1, Ordering::Release);
             STATS[13].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);

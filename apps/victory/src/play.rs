@@ -53,9 +53,10 @@ const FSR_FILES: [&str; 2] = ["amd_fidelityfx_loader_dx12.dll", "amd_fidelityfx_
 /// The settings the title is started with (`scripts\play-foxhound.ps1` has
 /// the same, with what each is for).
 const SETTINGS: &[(&str, &str)] = &[
-    // Submission and copy machinery
+    // Submission and copy machinery (synced with scripts/play-foxhound.ps1 Wave 5 Stage 3.5)
     ("VICTORY_THIN", "1"),
     ("VICTORY_JOIN_PARTS", "8"),
+    ("VICTORY_JOIN_LISTS", "96"),
     ("VICTORY_RELAY", "2"),
     ("VICTORY_RELAY_COPY", "1"),
     ("VICTORY_WIDE_BACK", "1"),
@@ -70,72 +71,88 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_AHEAD_NORMAL", "0"),
     ("VICTORY_PRESENT_PACE", "0"),
     ("VICTORY_WAIT_RESIDENT", "textures"),
-    // Not VICTORY_CARD_AWAKE (a compute job kept running between the submissions): measured in
-    // the game it was slower, 17.4 frames a second against 19.0 on an RTX 4070 Ti SUPER, and it
-    // held a menu back (#771). `--set VICTORY_CARD_AWAKE=1` turns it on.
-    ("VICTORY_CARD_BUFFERS_MIN_KB", "64"),
+    // 12 GB VRAM buffer/residency caps & Wave 5 indirect/UAV pooling
+    ("VICTORY_CARD_WINDOWS_MB", "768"),
+    ("VICTORY_CARD_BUFFERS_MIN_KB", "256"),
+    ("VICTORY_RESIDENCY_HIGH", "1"),
+    ("VICTORY_CARD_POOL", "1"),
+    ("VICTORY_CLAMP_SCAN", "1"),
     ("VICTORY_INDIRECT_WINDOW", "1"),
     ("VICTORY_INDIRECT_BATCH", "2"),
+    ("VICTORY_INDIRECT_BATCH_WIDE", "1"),
+    ("VICTORY_INDIRECT_MERGE", "0"),
     ("VICTORY_UPLOAD_AHEAD", "1"),
     ("VICTORY_SHOW_AFTER", "1"),
     ("VICTORY_MAP_THREADS", "1"),
+    ("VICTORY_WIDE_CHUNK", "64"),
+    ("VICTORY_ASK_FIRST", "1"),
+    ("VICTORY_WAIT_SPIN", "250"),
     // A frame's texture passes within 8 ms together; helpers woken at each submission's start
-    // (foxhound 0.2.0-pre.4, from its PR #13; its launcher sets 8 and 1)
     ("VICTORY_TEXSPK_PASS_MS", "8"),
     ("VICTORY_PASSES_HOT", "1"),
-    // The layer's threads a frame waits for, above normal priority (foxhound: cutscene worst second 74.8 -> 63.8 ms)
+    // The layer's threads a frame waits for, above normal priority
     ("VICTORY_HELPER_PRIORITY", "1"),
+    ("VICTORY_SPARE_SCALE", "1"),
+    // Wave 5 Stage 2 CPU/streaming/HWRT tuning
+    ("VICTORY_TITLE_SUBMIT_MERGE", "1"),
+    ("VICTORY_JOIN_BORROW", "1"),
+    ("VICTORY_POOL_MOVE", "1"),
+    ("VICTORY_POOL_MOVE_MB", "256"),
+    ("VICTORY_TITLE_STREAM_RING", "32"),
+    ("VICTORY_TITLE_TEX_JOB_CAPS", "2"),
+    ("VICTORY_DSTORAGE_ORDER", "oldest"),
+    ("VICTORY_DSTORAGE_WAKE", "one"),
+    ("VICTORY_HWRT_BLAS_SHARE_PCT", "10"),
+    ("VICTORY_HWRT_LEASE_SPARE_MB", "64"),
+    ("VICTORY_CARD_ROOM_CAP_MB", "128"),
     // Shader writes into big write-combined copies stay on the card
     ("VICTORY_WC_NO_BACK", "1"),
     ("VICTORY_WC_NO_BACK_MIN_KB", "1024"),
     // The title's page-mapping copies kept without Windows views
     ("VICTORY_SOFT_VIEWS", "copies"),
-    // Textures
+    // Textures: keep 12 GB VRAM safely below DXGI budget (82% room line prevents WDDM PCIe paging)
+    ("VICTORY_ALIAS_TARGETS", "0"),
     ("VICTORY_TEXTURE_POOL", "1"),
-    ("VICTORY_RIPE_BLOCKS", "0"),
+    ("VICTORY_RIPE_BLOCKS", "2"),
     ("VICTORY_TEXTURE_NO_WAIT", "1"),
-    ("VICTORY_TEXTURE_CATCHUP", "1"),
-    ("VICTORY_TEXTURE_STAGE_MS", "24"),
+    ("VICTORY_TEXTURE_CATCHUP", "0"),
+    ("VICTORY_TEXTURE_STAGE_MS", "12"),
     ("VICTORY_LEVELS_ON_DEMAND", "0"),
+    ("VICTORY_TEXTURE_ROOM_PERCENT", "82"),
     ("VICTORY_PRELUDE_UPLOADS", "1"),
     ("VICTORY_SHOW_NEW_LATER", "1"),
     ("VICTORY_POOL_SMALL", "0"),
     ("VICTORY_TABLED_REREAD", "1"),
     ("VICTORY_QUEUE_HOST_TEXTURES", "0"),
-    // Descriptor heaps' records
+    // Descriptor heaps' records (8-page batches = -5 ms vs SYNC_FINE=1; 393K dynamic slots)
     ("VICTORY_HEAP_SYNC_FIRST", "1"),
     ("VICTORY_SYNC_IN_PLACE", "1"),
     ("VICTORY_SPANS_QUICK", "1"),
-    ("VICTORY_SYNC_FINE", "1"),
+    ("VICTORY_SYNC_FINE", "0"),
     ("VICTORY_HEAP_SYNC_AT_SUBMIT", "1"),
-    // Light without the title's ray tracing
+    ("VICTORY_DYNAMIC_SLOTS", "393216"),
+    // Light without the title's ray tracing, plus diffuse probe seam smoothing (#2138)
     ("VICTORY_AMBIENT", "0.8"),
     ("VICTORY_AMBIENT_AIR", "1.5"),
-    // (VICTORY_AMBIENT_SPECULAR off: its stand-in reflections took garbage colours, whole
-    // vehicles green or purple, 2026-11-28; F1 REFLECTION ESTIMATE turns it on)
-    // Rays miss every node while the structure builder is off (no garbage
-    // light from unbuilt structures: purple/magenta plants)
+    ("VICTORY_AMBIENT_SPECULAR", "1"),
+    ("VICTORY_AMBIENT_PROBE_EDGES", "1"),
+    // Rays miss every node while the structure builder is off
     ("VICTORY_BVH_MISS", "1"),
-    // NaN and infinity in written colours become 0 (no black blobs spread
-    // by blur and the temporal upscaler)
+    // NaN and infinity in written colours become 0
     ("VICTORY_NAN_SCRUB", "1"),
-    // Pixel programs keep the console's early depth test
+    // Pixel programs keep the console's early depth test; giant >126-VGPR shaders stay unfolded
     ("VICTORY_EARLY_DEPTH", "1"),
-    // Ray tests miss inverted boxes, as the console's own software form of the test does: the
-    // title's builder writes them, and walking them cost a quarter of the frame rate with ray tracing
+    ("VICTORY_WAVE_FOLDED_SKIP", "CS_ShadowRenderTiled,CS_IrradianceCache_Shade,CS_IrradianceCache_IntegrateIrradianceSH,CS_TransmissionVolumetrics,CS_UpdateParticles,lightAtlas,CS_CollisionRaytraced,CS_DefragHeap_ComputeRelocations"),
+    // Ray tests miss inverted boxes
     ("VICTORY_BVH_INVERTED_MISS", "1"),
-    // The structure builder's memory is coherent only in its programs that ask for it (3 of 52),
-    // and its BVH rehydration programs' loops stop at 32 rounds (lanes past a structure's end went
-    // round up to 255 times): with ray tracing, frames over 100 ms while the world loads 9-10 in
-    // place of 28-47
     ("VICTORY_BVH_COHERENT_GLC", "1"),
     ("VICTORY_SHADER_LOOP_LIMIT_OF", "caa78b8ca62bc3d6:32,28918b7150a7aad5:32"),
-    // 默认跳过人脸重定位和热浪过程；启用人脸修复的启动器会只保留热浪跳过。
     // Left out: the face-relocation compute and the heat-haze pass
     ("VICTORY_LEAVE_OUT", "02384a60fda6f2d0,731a39171b568298"),
     // Pipelines the title makes are written down, for `victory warm`
     ("VICTORY_PIPELINE_BOOK", "1"),
     ("VICTORY_PIPELINE_NOW_FIRST", "1"),
+    ("VICTORY_PIPELINE_WORKERS", "6"),
     ("VICTORY_PIPELINE_WAIT_ONCE_MS", "50"),
     ("VICTORY_PIPELINE_COMPUTE_WAIT_MS", "100"),
     ("VICTORY_PIPELINE_COMPUTE_WAIT_ONCE_MS", "100"),
@@ -143,15 +160,17 @@ const SETTINGS: &[(&str, &str)] = &[
     // are taken anew, small buffers share card memory
     ("VICTORY_SLOT_EVICT", "1"),
     ("VICTORY_SLOT_EVICT_ASIDE", "1"),
-    ("VICTORY_SAMPLED_EVICT", "pressure"),
+    ("VICTORY_SAMPLED_EVICT", "0"),
     ("VICTORY_ALLOCATOR_TRIM", "1"),
     ("VICTORY_BUDGET_PACK", "1"),
     // Driving CPU/submit & VRAM pacing stack
     ("VICTORY_TABLE_SAME", "1"),
     ("VICTORY_QUIET_WAITS", "1"),
     ("VICTORY_WAIT_SHARE", "1"),
-    ("VICTORY_UAV_FOLD", "1"),
-    ("VICTORY_LAZY_COMPARE_MB", "64"),
+    ("VICTORY_UAV_FOLD", "0"),
+    ("VICTORY_D3D12_DRED", "faults"),
+    ("VICTORY_TEXTURE_FIRST_UPLOAD_WINDOW_MB", "128"),
+    ("VICTORY_LAZY_COMPARE_MB", "32"),
     ("VICTORY_LAZY_NARROW", "1"),
     ("VICTORY_MAP_ONCE", "1"),
     ("VICTORY_DEFER_LIST_RECYCLE", "1"),
@@ -1148,9 +1167,10 @@ mod tests {
         assert_eq!(get("VICTORY_NATIVE_1440P"), Some("1"));
         assert_eq!((get("VICTORY_DLSS"), get("VICTORY_DLSS_MODE")), (Some("1"), Some("quality")));
         assert_eq!(get("VICTORY_STREAMLINE_DIR"), Some(r"C:\nvidia"));
-        // frame generation off and not made ready: no swap chain of Streamline's, no memory held back
+        // frame generation off and not made ready: no swap chain of Streamline's, baseline 82% VRAM cap
         assert!(!s.contains_key("VICTORY_FRAMEGEN") && !s.contains_key("VICTORY_FRAMEGEN_X"));
-        assert!(!s.contains_key("VICTORY_FSR_FRAMEGEN") && !s.contains_key("VICTORY_TEXTURE_ROOM_PERCENT"));
+        assert!(!s.contains_key("VICTORY_FSR_FRAMEGEN"));
+        assert_eq!(get("VICTORY_TEXTURE_ROOM_PERCENT"), Some("82"));
         // ready, off, with a little memory held back for it, when asked
         let mut o = options();
         o.framegen_ready = true;
@@ -1171,7 +1191,7 @@ mod tests {
         assert_eq!(get("VICTORY_MENU_DLSS"), Some("off"));
         // nor FSR 3 frame generation, off and not made ready
         assert!(!s.contains_key("VICTORY_FSR_FRAMEGEN") && !s.contains_key("VICTORY_FRAMEGEN_X"));
-        assert!(!s.contains_key("VICTORY_TEXTURE_ROOM_PERCENT"));
+        assert_eq!(get("VICTORY_TEXTURE_ROOM_PERCENT"), Some("82"));
         assert_eq!(get("VICTORY_MENU_FG_TYPE"), Some("auto"));
         // nor when asked: made ready without DLSS, the title's own FidelityFX check stopped the
         // game (#331, #459)

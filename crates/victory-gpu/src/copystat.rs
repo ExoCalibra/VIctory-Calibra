@@ -431,9 +431,9 @@ fn big_blocks() -> String {
     if text.is_empty() { "none".into() } else { text.join(", ") }
 }
 
-/// The global allocator (mimalloc) with every block counted in [`OWN`] (two atomic
-/// additions per allocation and per release: diagnostics builds only).
-struct Counting;
+/// Diagnostics wrapper around `mimalloc::MiMalloc` counting every allocation in
+/// [`OWN`] (installed as `#[global_allocator]` by the `victory` binary).
+pub struct Counting;
 
 // SAFETY: every call goes to mimalloc unchanged; only
 // counters are kept beside it.
@@ -477,9 +477,6 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
         moved
     }
 }
-
-#[global_allocator]
-static HEAP: Counting = Counting;
 
 #[cfg(test)]
 mod command_tests {
