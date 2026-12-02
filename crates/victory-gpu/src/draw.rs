@@ -670,6 +670,9 @@ pub(crate) struct State {
     host_pipeline: usize,
     /// Graphics, compute.
     host_roots: [usize; 2],
+    /// `VICTORY_ROOT_ARG_SKIP`: graphics root arguments held on the host list
+    /// since the last `SetGraphicsRootSignature`.
+    root_args: crate::root_args::RootArgs,
     host_heaps: [usize; 2],
     host_heaps_set: bool,
     /// Cached `(console_va, host_gpu_va)` per `SLOT_TLAS_BASE..=SLOT_TLAS_MAX` (`t230..t241`)
@@ -1882,6 +1885,7 @@ impl State {
         self.ambient_tables.clear();
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
+        self.root_args.clear();
         self.host_heaps = [0; 2];
         self.host_heaps_set = false;
         #[cfg(windows)]
@@ -1979,6 +1983,7 @@ impl State {
         self.host_rests = rests;
         self.host_pipeline = 0;
         self.host_roots[0] = 0;
+        self.root_args.clear();
         if crate::mesh_rest::mode() == crate::mesh_rest::Mode::Draw && self.topology_set {
             self.set_topology(list, self.topology);
         }
@@ -2203,6 +2208,7 @@ impl State {
     pub(crate) fn replay(&mut self, list: &HostList) {
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
+        self.root_args.clear();
         self.host_heaps = [0; 2];
         self.host_heaps_set = false;
         #[cfg(windows)]
@@ -2579,6 +2585,7 @@ impl State {
             self.host_heaps = self.heaps;
             self.host_heaps_set = true;
             self.host_roots = [0; 2];
+            self.root_args.clear();
         }
         // The depth target a draw only tests, for the views of it that the
         // draw's shaders read (`readable`).
@@ -2588,6 +2595,9 @@ impl State {
             0
         };
         TESTED_DEPTH.set((tested, false));
+        if !compute && crate::root_args::on() {
+            crate::root_args::report();
+        }
         // A mesh pipeline is not left bound under a pipeline of another
         // kind (`crate::mesh_rest`); one the rest pipeline took the place of
         // is bound again, with its root signature (and the topology, which a
@@ -2604,6 +2614,7 @@ impl State {
                     l.SetComputeRootSignature(&p.root);
                 } else {
                     l.SetGraphicsRootSignature(&p.root);
+                    self.root_args.clear();
                 }
             }
             self.host_roots[usize::from(compute)] = root;
@@ -2690,11 +2701,12 @@ impl State {
                         t.host.user_data.iter().filter(|u| u.root == RootType::Table).map(|u| u.index),
                     );
                 }
+                let skip = !compute && crate::root_args::on() && !self.root_args.constants(param, values);
                 // SAFETY: an open list; `values` covers the parameter.
                 unsafe {
                     if compute {
                         l.SetComputeRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
-                    } else {
+                    } else if !skip {
                         l.SetGraphicsRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
                     }
                 }

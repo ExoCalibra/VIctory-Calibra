@@ -182,6 +182,11 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_TEXTURE_HASH_EVERY", "64"),
     ("VICTORY_TEXTURE_TURN_SPREAD", "1"),
     ("VICTORY_TEXTURE_FAST_QUEUE", "1"),
+    // Calibra Wave 5.1 cherry-picks from Darner: skip redundant root args,
+    // keep buffer views during rewrite, and skip redundant frame-flag writes.
+    ("VICTORY_WRITE_SITES", "auto"),
+    ("VICTORY_KEEP_BUFFERS", "1"),
+    ("VICTORY_ROOT_ARG_SKIP", "1"),
 ];
 
 /// Path settings a start keeps from its surroundings; every other

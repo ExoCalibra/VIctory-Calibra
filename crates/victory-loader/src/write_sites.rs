@@ -280,17 +280,34 @@ pub unsafe fn apply(name: &str, base: usize, size: usize, list: &str) -> usize {
     done
 }
 
-/// [`apply`] with the file `VICTORY_WRITE_SITES` names.
+/// The list [`apply`] takes for the image `name`: one line a place of `known`
+/// (offsets in the image, the known build's two "drawn this frame" flag stores).
+fn known_list(name: &str, known: &[u32]) -> String {
+    known.iter().map(|offset| format!("{name} {offset:x}\n")).collect()
+}
+
+/// [`apply`] with the file `VICTORY_WRITE_SITES` names, or with `auto` the
+/// places `known` (the known build's, from `victory-game`; none for another
+/// build). Unset: nothing, as before.
 ///
 /// # Safety
 /// As [`apply`].
-pub unsafe fn apply_asked(name: &str, base: usize, size: usize) {
+pub unsafe fn apply_asked(name: &str, base: usize, size: usize, known: &[u32]) {
     let Some(file) = std::env::var_os("VICTORY_WRITE_SITES") else {
         return;
     };
-    let Ok(list) = std::fs::read_to_string(Path::new(&file)) else {
-        return;
+    let list = if file == "auto" {
+        known_list(name, known)
+    } else {
+        let Ok(list) = std::fs::read_to_string(Path::new(&file)) else {
+            return;
+        };
+        list
     };
+    if list.is_empty() {
+        tracing::info!(image = name, "VICTORY_WRITE_SITES=auto: no places known for this build");
+        return;
+    }
     // SAFETY: by the caller.
     let places = unsafe { apply(name, base, size, &list) };
     tracing::info!(image = name, places, "writes of the title's that look first (VICTORY_WRITE_SITES)");

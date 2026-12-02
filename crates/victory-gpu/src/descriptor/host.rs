@@ -406,6 +406,11 @@ pub(crate) fn show_new_later() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SHOW_NEW_LATER").is_some_and(|v| v == "1"))
 }
 
+fn keep_buffers() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_KEEP_BUFFERS").is_some_and(|v| v == "1"))
+}
+
 /// Slots [`show_new_later`] holds back now: heap, slot, record. (A slot
 /// held back is held once, not again at each draw that reads it.)
 static NEW_PENDING: std::sync::LazyLock<Mutex<std::collections::HashSet<(usize, u32, u64)>>> =
@@ -5409,6 +5414,19 @@ impl HostHeap {
                         return Some((view, already_tabled));
                     }
                 }
+            }
+            // A buffer view written over a buffer view: the slot goes on
+            // showing the old one until a draw or the pass makes the new
+            // (`VICTORY_KEEP_BUFFERS=1`). Prevents 1-frame foliage/shadow blinking.
+            if later
+                && !self.sampler
+                && !is_texture_view(&view)
+                && keep_buffers()
+                && view_at(shown as u32, (shown >> 32) as u32).is_some_and(|old| !is_texture_view(&old))
+            {
+                drop(held);
+                self.unmake_stale(index, stale);
+                return Some((view, already_tabled));
             }
             // A texture made while lists sent before it may still run: those
             // read this slot by index, and must not find it ([`show_new_later`]).

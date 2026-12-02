@@ -248,7 +248,8 @@ fn learn(rip: usize, same: bool, can_look: bool) {
     if !same || !can_look || stayed != 256 || changed * 4 > stayed {
         return;
     }
-    let Some(file) = std::env::var_os("VICTORY_WRITE_SITES") else {
+    // (`auto` names the known build's places, not a file to write.)
+    let Some(file) = std::env::var_os("VICTORY_WRITE_SITES").filter(|f| f != "auto") else {
         return;
     };
     // (Not here, under a fault of the title's.)

@@ -109,6 +109,7 @@ mod fetchmem;
 pub mod resource;
 pub mod save_share;
 pub mod root;
+mod root_args;
 #[cfg(windows)]
 mod safecopy;
 #[cfg(windows)]

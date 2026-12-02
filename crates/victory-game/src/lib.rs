@@ -17,6 +17,9 @@ pub struct KnownBuild {
     pub key_prompts: Option<prompts::HookOffsets>,
     /// Changes to its code made before it is mapped.
     pub patches: &'static [CodePatch],
+    /// Offsets in the mapped image of flag stores that `VICTORY_WRITE_SITES=auto`
+    /// makes look first (`victory_loader::write_sites`).
+    pub write_sites: &'static [u32],
 }
 
 /// A change to title code: at `rva`, the bytes `expect` (a short signature
@@ -67,6 +70,9 @@ pub const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
             write: UPSCALER_6,
         },
     ],
+    // `or byte [r9+9eh], 1` and `or byte [r9+31h], 80h`: "drawn this frame"
+    // flags raised again at nearly every use, in memory the card reads.
+    write_sites: &[0x4e9_d2ae, 0x4e9_d821],
 }];
 
 /// Looks up a build by the BLAKE3 hash of its executable.
